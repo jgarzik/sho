@@ -269,7 +269,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(P_RT);
                 self.emit_abs_slot(tmp);
                 self.body.call(f);
-                self.body.op(0x1A); // drop
+                self.body.drop_op();
                 self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_THROW);
                 let target_pc = self.nearest_gen_unwind_pc();
                 self.emit_gen_goto(target_pc);

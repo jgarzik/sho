@@ -266,8 +266,8 @@ pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_module_compile(_wasm: &[u8]) -> Result<u32, i32> {
-    Err(-1)
+pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
+    crate::native_wasm::host_module_compile(wasm)
 }
 
 /// Enqueues a non-blocking background Cranelift Tier-2 compilation for `mod_id`
@@ -376,8 +376,8 @@ pub fn host_module_unload(mod_id: u32) -> Result<(), i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_module_unload(_mod_id: u32) -> Result<(), i32> {
-    Err(-1)
+pub fn host_module_unload(mod_id: u32) -> Result<(), i32> {
+    crate::native_wasm::host_module_unload(mod_id)
 }
 
 /// Invokes a live `funcref` slot in `__indirect_function_table` via
@@ -447,11 +447,11 @@ pub fn host_module_call(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_module_call(
-    _table_slot: u32,
-    _args: &[HostModuleVal],
-    _expected_results: usize,
+    table_slot: u32,
+    args: &[HostModuleVal],
+    expected_results: usize,
 ) -> Result<Vec<HostModuleVal>, HostModuleCallError> {
-    Err(HostModuleCallError::Ring(-1))
+    crate::native_wasm::host_module_call(table_slot, args, expected_results)
 }
 
 // ---------------------------------------------------------------------------
@@ -571,8 +571,8 @@ pub fn host_wasm_mem_new(initial: u32, max: Option<u32>) -> Result<u32, i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_mem_new(_initial: u32, _max: Option<u32>) -> Result<u32, i32> {
-    Err(-1)
+pub fn host_wasm_mem_new(initial: u32, max: Option<u32>) -> Result<u32, i32> {
+    crate::native_wasm::host_wasm_mem_new(initial, max)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -594,8 +594,8 @@ pub fn host_wasm_mem_grow(mem_id: u32, delta: u32) -> Result<u32, i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_mem_grow(_mem_id: u32, _delta: u32) -> Result<u32, i32> {
-    Err(-1)
+pub fn host_wasm_mem_grow(mem_id: u32, delta: u32) -> Result<u32, i32> {
+    crate::native_wasm::host_wasm_mem_grow(mem_id, delta)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -614,8 +614,8 @@ pub fn host_wasm_mem_size(mem_id: u32) -> Result<u32, i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_mem_size(_mem_id: u32) -> Result<u32, i32> {
-    Err(-1)
+pub fn host_wasm_mem_size(mem_id: u32) -> Result<u32, i32> {
+    crate::native_wasm::host_wasm_mem_size(mem_id)
 }
 
 /// Maximum bytes per `WASM_CTL_MEM_READ` / `WASM_CTL_MEM_WRITE` ring request
@@ -649,8 +649,8 @@ pub fn host_wasm_mem_read(mem_id: u32, offset: usize, dst: &mut [u8]) -> Result<
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_mem_read(_mem_id: u32, _offset: usize, _dst: &mut [u8]) -> Result<(), i32> {
-    Err(-1)
+pub fn host_wasm_mem_read(mem_id: u32, offset: usize, dst: &mut [u8]) -> Result<(), i32> {
+    crate::native_wasm::host_wasm_mem_read(mem_id, offset, dst)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -679,8 +679,8 @@ pub fn host_wasm_mem_write(mem_id: u32, offset: usize, src: &[u8]) -> Result<(),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_mem_write(_mem_id: u32, _offset: usize, _src: &[u8]) -> Result<(), i32> {
-    Err(-1)
+pub fn host_wasm_mem_write(mem_id: u32, offset: usize, src: &[u8]) -> Result<(), i32> {
+    crate::native_wasm::host_wasm_mem_write(mem_id, offset, src)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -712,12 +712,12 @@ pub fn host_wasm_table_new(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_wasm_table_new(
-    _elem_tag: u8,
-    _initial: u32,
-    _max: Option<u32>,
-    _init: HostModuleVal,
+    elem_tag: u8,
+    initial: u32,
+    max: Option<u32>,
+    init: HostModuleVal,
 ) -> Result<u32, i32> {
-    Err(-1)
+    crate::native_wasm::host_wasm_table_new(elem_tag, initial, max, init)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -740,8 +740,8 @@ pub fn host_wasm_table_get(table_id: u32, index: u32) -> Result<HostModuleVal, i
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_table_get(_table_id: u32, _index: u32) -> Result<HostModuleVal, i32> {
-    Err(-1)
+pub fn host_wasm_table_get(table_id: u32, index: u32) -> Result<HostModuleVal, i32> {
+    crate::native_wasm::host_wasm_table_get(table_id, index)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -764,8 +764,8 @@ pub fn host_wasm_table_set(table_id: u32, index: u32, val: HostModuleVal) -> Res
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_table_set(_table_id: u32, _index: u32, _val: HostModuleVal) -> Result<(), i32> {
-    Err(-1)
+pub fn host_wasm_table_set(table_id: u32, index: u32, val: HostModuleVal) -> Result<(), i32> {
+    crate::native_wasm::host_wasm_table_set(table_id, index, val)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -788,8 +788,8 @@ pub fn host_wasm_table_grow(table_id: u32, delta: u32, init: HostModuleVal) -> R
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_table_grow(_table_id: u32, _delta: u32, _init: HostModuleVal) -> Result<u32, i32> {
-    Err(-1)
+pub fn host_wasm_table_grow(table_id: u32, delta: u32, init: HostModuleVal) -> Result<u32, i32> {
+    crate::native_wasm::host_wasm_table_grow(table_id, delta, init)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -808,8 +808,8 @@ pub fn host_wasm_table_size(table_id: u32) -> Result<u32, i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_table_size(_table_id: u32) -> Result<u32, i32> {
-    Err(-1)
+pub fn host_wasm_table_size(table_id: u32) -> Result<u32, i32> {
+    crate::native_wasm::host_wasm_table_size(table_id)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -833,12 +833,8 @@ pub fn host_wasm_global_new(val_tag: u8, mutable: bool, init: HostModuleVal) -> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_global_new(
-    _val_tag: u8,
-    _mutable: bool,
-    _init: HostModuleVal,
-) -> Result<u32, i32> {
-    Err(-1)
+pub fn host_wasm_global_new(val_tag: u8, mutable: bool, init: HostModuleVal) -> Result<u32, i32> {
+    crate::native_wasm::host_wasm_global_new(val_tag, mutable, init)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -860,8 +856,8 @@ pub fn host_wasm_global_get(global_id: u32) -> Result<HostModuleVal, i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_global_get(_global_id: u32) -> Result<HostModuleVal, i32> {
-    Err(-1)
+pub fn host_wasm_global_get(global_id: u32) -> Result<HostModuleVal, i32> {
+    crate::native_wasm::host_wasm_global_get(global_id)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -883,8 +879,8 @@ pub fn host_wasm_global_set(global_id: u32, val: HostModuleVal) -> Result<(), i3
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_global_set(_global_id: u32, _val: HostModuleVal) -> Result<(), i32> {
-    Err(-1)
+pub fn host_wasm_global_set(global_id: u32, val: HostModuleVal) -> Result<(), i32> {
+    crate::native_wasm::host_wasm_global_set(global_id, val)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -930,8 +926,8 @@ pub fn host_wasm_func_sig(table_slot: u32) -> Result<(u32, Vec<u8>, Vec<u8>), i3
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_func_sig(_table_slot: u32) -> Result<(u32, Vec<u8>, Vec<u8>), i32> {
-    Err(-1)
+pub fn host_wasm_func_sig(table_slot: u32) -> Result<(u32, Vec<u8>, Vec<u8>), i32> {
+    crate::native_wasm::host_wasm_func_sig(table_slot)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -975,7 +971,7 @@ pub fn host_wasm_externref_live_ids() -> Result<Vec<u64>, i32> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_wasm_externref_live_ids() -> Result<Vec<u64>, i32> {
-    Err(-1)
+    crate::native_wasm::host_wasm_externref_live_ids()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -995,8 +991,8 @@ pub fn host_wasm_res_free(kind: u64, res_id: u32) -> Result<(), i32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_wasm_res_free(_kind: u64, _res_id: u32) -> Result<(), i32> {
-    Ok(())
+pub fn host_wasm_res_free(kind: u64, res_id: u32) -> Result<(), i32> {
+    crate::native_wasm::host_wasm_res_free(kind, res_id)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1082,11 +1078,11 @@ pub fn host_wasm_instantiate(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn host_wasm_instantiate(
-    _mod_id: u32,
-    _imports: &[HostWasmImport],
-    _expected_exports: usize,
+    mod_id: u32,
+    imports: &[HostWasmImport],
+    expected_exports: usize,
 ) -> Result<Vec<HostWasmExport>, HostModuleCallError> {
-    Err(HostModuleCallError::Ring(-1))
+    crate::native_wasm::host_wasm_instantiate(mod_id, imports, expected_exports)
 }
 
 /// Reads current UTC wall-clock epoch milliseconds via `sho.ring_enter` (`OP_CLOCK_NOW`).
@@ -1204,28 +1200,25 @@ pub fn host_timeout_ns(_ns: u64) -> i32 {
     0
 }
 
-/// Uniform 5-parameter register-only native ABI signature for every JS-to-WASM
-/// compiled function:
+/// Uniform 5-parameter register-only native ABI signature for every compiled JS
+/// function:
 /// `(rt_ptr, ret_this, args_base, argc, env_ref) -> status (0 = ok, 1 = throw)`
 /// where `ret_this = (ret_slot as u64) | ((this_slot as u64) << 32)`.
-///
-/// Keeping the parameter count at 5 avoids x86-64 `CallConv::Tail` stack spills
-/// and microcoded callee-pop `ret` instructions on every JS function call.
-pub type CompiledJsFn = extern "C" fn(u32, u64, u32, u32, u32) -> i32;
+pub type CompiledJsFn = extern "C" fn(usize, u64, u32, u32, u32) -> i32;
 
 /// Invokes a dynamically loaded JS-to-WASM function registered in
 /// `__indirect_function_table` at `table_slot` via a single `call_indirect`.
 ///
 /// # Safety
-/// - `rt_ptr` must be the valid linear-memory address of the active `Runtime`
-///   whose outer Rust borrow is dormant for the duration of this call.
+/// - `rt_ptr` must be the valid address of the active `Runtime` whose outer Rust
+///   borrow is dormant for the duration of this call.
 /// - `table_slot` must reference a validated compiled JS function with
 ///   signature [`CompiledJsFn`] (or `0`, which returns `1` without calling).
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
 pub unsafe fn call_compiled_js(
     table_slot: u32,
-    rt_ptr: u32,
+    rt_ptr: usize,
     ret_slot: u32,
     this_slot: u32,
     args_base: u32,
@@ -1243,37 +1236,54 @@ pub unsafe fn call_compiled_js(
     f(rt_ptr, ret_this, args_base, argc, env_ref)
 }
 
-/// Host-target stub for [`call_compiled_js`].
+/// Invokes a native x86-64 Cranelift-compiled JS function registered in
+/// `Runtime::func_table` at `table_slot`.
 ///
 /// # Safety
-/// Matches the `wasm32` signature; never invokes indirect code on host targets.
+/// - `rt_ptr` must be the valid address of the active `Runtime` whose outer Rust
+///   borrow is dormant for the duration of this call.
+/// - `table_slot` must reference a live compiled JS function with signature
+///   [`CompiledJsFn`] (or `0` / null, which returns `1` without calling).
 #[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 pub unsafe fn call_compiled_js(
-    _table_slot: u32,
-    _rt_ptr: u32,
-    _ret_slot: u32,
-    _this_slot: u32,
-    _args_base: u32,
-    _argc: u32,
-    _env_ref: u32,
+    table_slot: u32,
+    rt_ptr: usize,
+    ret_slot: u32,
+    this_slot: u32,
+    args_base: u32,
+    argc: u32,
+    env_ref: u32,
 ) -> i32 {
-    1
+    // SAFETY: Caller guarantees `rt_ptr` points to the active `Runtime` and
+    // `func_table[table_slot]` holds a valid SystemV `CompiledJsFn` entry pointer.
+    let fn_ptr = unsafe {
+        let rt = &*(rt_ptr as *const crate::runtime::Runtime);
+        rt.func_table
+            .get(table_slot as usize)
+            .copied()
+            .unwrap_or(std::ptr::null())
+    };
+    if fn_ptr.is_null() {
+        return 1;
+    }
+    // SAFETY: Non-null entries in `Runtime::func_table` are published W^X
+    // Cranelift entry points matching `CompiledJsFn`.
+    let f: CompiledJsFn = unsafe { std::mem::transmute(fn_ptr) };
+    let ret_this = u64::from(ret_slot) | (u64::from(this_slot) << 32);
+    f(rt_ptr, ret_this, args_base, argc, env_ref)
 }
 
-#[cfg(target_arch = "wasm32")]
-type CompiledJsFast0 = extern "C" fn(u32, u32, u64) -> u64;
-#[cfg(target_arch = "wasm32")]
-type CompiledJsFast1 = extern "C" fn(u32, u32, u64, u64) -> u64;
-#[cfg(target_arch = "wasm32")]
-type CompiledJsFast2 = extern "C" fn(u32, u32, u64, u64, u64) -> u64;
-#[cfg(target_arch = "wasm32")]
-type CompiledJsFast3 = extern "C" fn(u32, u32, u64, u64, u64, u64) -> u64;
+type CompiledJsFast0 = extern "C" fn(usize, u32, u64) -> u64;
+type CompiledJsFast1 = extern "C" fn(usize, u32, u64, u64) -> u64;
+type CompiledJsFast2 = extern "C" fn(usize, u32, u64, u64, u64) -> u64;
+type CompiledJsFast3 = extern "C" fn(usize, u32, u64, u64, u64, u64) -> u64;
 
 /// Invokes a register-ABI compiled JS function (`fast_arity` in `0..=3`) directly
-/// through `__indirect_function_table` without `ShadowStack` argument/return marshaling.
+/// without `ShadowStack` argument/return marshaling.
 ///
 /// # Safety
-/// - `rt_ptr` must be the valid linear-memory address of the active `Runtime`.
+/// - `rt_ptr` must be the valid address of the active `Runtime`.
 /// - `fast_table_slot` must reference a validated compiled JS fast entry point matching `arity`.
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
@@ -1281,7 +1291,7 @@ type CompiledJsFast3 = extern "C" fn(u32, u32, u64, u64, u64, u64) -> u64;
 pub unsafe fn call_compiled_fast(
     fast_table_slot: u32,
     arity: u8,
-    rt_ptr: u32,
+    rt_ptr: usize,
     env_ref: u32,
     this_bits: u64,
     a0: u64,
@@ -1333,23 +1343,59 @@ pub unsafe fn call_compiled_fast(
     }
 }
 
-/// Host-target stub for [`call_compiled_fast`].
+/// Invokes a native x86-64 register-ABI compiled JS function (`fast_arity` in `0..=3`)
+/// through `Runtime::func_table`.
 ///
 /// # Safety
-/// Matches the `wasm32` signature; never invokes indirect code on host targets.
+/// - `rt_ptr` must be the valid address of the active `Runtime`.
+/// - `fast_table_slot` must reference a live compiled JS fast entry point matching `arity`.
 #[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn call_compiled_fast(
-    _fast_table_slot: u32,
-    _arity: u8,
-    _rt_ptr: u32,
-    _env_ref: u32,
-    _this_bits: u64,
-    _a0: u64,
-    _a1: u64,
-    _a2: u64,
+    fast_table_slot: u32,
+    arity: u8,
+    rt_ptr: usize,
+    env_ref: u32,
+    this_bits: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
 ) -> u64 {
-    crate::value::V_EMPTY
+    // SAFETY: Caller guarantees `rt_ptr` points to the active `Runtime`.
+    let fn_ptr = unsafe {
+        let rt = &*(rt_ptr as *const crate::runtime::Runtime);
+        rt.func_table
+            .get(fast_table_slot as usize)
+            .copied()
+            .unwrap_or(std::ptr::null())
+    };
+    if fn_ptr.is_null() {
+        return crate::value::V_EMPTY;
+    }
+    match arity {
+        0 => {
+            // SAFETY: Non-null fast entry slot matches `CompiledJsFast0`.
+            let f: CompiledJsFast0 = unsafe { std::mem::transmute(fn_ptr) };
+            f(rt_ptr, env_ref, this_bits)
+        }
+        1 => {
+            // SAFETY: Non-null fast entry slot matches `CompiledJsFast1`.
+            let f: CompiledJsFast1 = unsafe { std::mem::transmute(fn_ptr) };
+            f(rt_ptr, env_ref, this_bits, a0)
+        }
+        2 => {
+            // SAFETY: Non-null fast entry slot matches `CompiledJsFast2`.
+            let f: CompiledJsFast2 = unsafe { std::mem::transmute(fn_ptr) };
+            f(rt_ptr, env_ref, this_bits, a0, a1)
+        }
+        3 => {
+            // SAFETY: Non-null fast entry slot matches `CompiledJsFast3`.
+            let f: CompiledJsFast3 = unsafe { std::mem::transmute(fn_ptr) };
+            f(rt_ptr, env_ref, this_bits, a0, a1, a2)
+        }
+        _ => crate::value::V_EMPTY,
+    }
 }
 
 #[cfg(test)]

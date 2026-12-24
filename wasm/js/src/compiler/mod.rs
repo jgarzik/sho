@@ -53,7 +53,7 @@ use crate::value::{
     JsValue, TAG_EMPTY, TAG_INTERNAL_I32, TAG_UNDEFINED, V_BOOL_FALSE, V_BOOL_TRUE, V_EMPTY,
     V_INT_BIAS, V_INT_LO, V_TAG_BASE, V_UNDEFINED,
 };
-use crate::wasm_emit::{FuncBody, FuncSig, WasmModuleBuilder, WasmType};
+use crate::wasm_emit::{CodeChunk, FuncBody, FuncSig, WasmModuleBuilder, WasmType};
 
 /// Fixed 5-parameter register-only ABI indices of every compiled JS-to-WASM function:
 /// `(rt_ptr: i32, ret_this: i64, args_base: i32, argc: i32, env_ref: i32) -> i32`,
@@ -106,9 +106,11 @@ pub struct PendingFuncMeta {
     pub name: String,
 }
 
-/// Self-contained compiled WebAssembly module produced from a JS [`Program`].
+/// Self-contained compiled module produced from a JS [`Program`].
 pub struct CompiledProgram {
     pub wasm: Vec<u8>,
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub clif: std::sync::Arc<crate::wasm_emit::ClifModule>,
     pub funcs: Vec<PendingFuncMeta>,
     pub lazy_funcs: Vec<LazyFuncEntry>,
     pub num_exports: u32,
@@ -119,6 +121,20 @@ pub struct CompiledProgram {
     pub template_sites: Vec<(Vec<Option<JsString>>, Vec<JsString>)>,
     pub env_metas: Vec<Vec<(String, bool)>>,
     pub prop_ic_count: u32,
+}
+
+impl CompiledProgram {
+    /// Approximate compiled IR/bytecode size used for cost-aware tier-up and tests.
+    pub fn code_size(&self) -> usize {
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        {
+            self.clif.total_ops() * 2
+        }
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        {
+            self.wasm.len()
+        }
+    }
 }
 
 /// Compiles a parsed [`Program`] directly into a validated WebAssembly binary
@@ -264,8 +280,14 @@ impl<'a> ModuleCompiler<'a> {
                 .set_defined_func_body(d, ic_emit::build_lazy_enter_body(f_overflow));
         }
         let num_exports = self.wasm.export_count();
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        let (wasm, clif) = (Vec::new(), std::sync::Arc::new(self.wasm.finish_clif()));
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        let wasm = self.wasm.finish();
         crate::slab_alloc::with_scratch_paused(|| CompiledProgram {
-            wasm: self.wasm.finish(),
+            wasm,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            clif,
             funcs: self.funcs.clone(),
             lazy_funcs: self.lazy_funcs.clone(),
             num_exports,
@@ -286,7 +308,7 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     pub(super) fn import_rt(&mut self, rt_fn: crate::rt_abi::RtFn) -> u32 {
-        self.wasm.import_func(rt_fn.name(), rt_fn.func_sig())
+        self.wasm.import_rt(rt_fn)
     }
 
     fn intern_portable_sym(&mut self, s: &JsString) -> u32 {
@@ -1291,7 +1313,7 @@ struct FuncCompiler<'a, 'b> {
     pending_label: Option<String>,
 
     // Compiled suspendable state-machine CFG (`is_generator || is_async`)
-    gen_blocks: Vec<Vec<u8>>,
+    gen_blocks: Vec<CodeChunk>,
     gen_cur_bb: usize,
     gen_targets: Vec<GenCtrlTarget>,
     gen_this_slot: u32,
@@ -3393,7 +3415,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_const(0); // `$this` is always slot 0 of the function env
             self.emit_abs_slot(sync_slot);
             self.body.call(f_get);
-            self.body.op(0x1A); // drop
+            self.body.drop_op();
             self.emit_copy_rel_to_this(sync_slot);
             self.body.end();
         }

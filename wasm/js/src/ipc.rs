@@ -203,5 +203,36 @@ pub extern "C" fn __sho_wasm_free(ptr: u32, len: u32) {
 /// imported JavaScript function from `WebAssembly.Instance(..., importObject)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __sho_wasm_js_import(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {
-    crate::wasm_api::invoke_js_import_trampoline(cb_id, buf_ptr, buf_len)
+    if buf_ptr == 0 || buf_len < 8 {
+        return -1;
+    }
+    // SAFETY: `shoken` invoked this JS import trampoline with `buf_ptr` and
+    // `buf_len` pointing to an initialized buffer in guest linear memory.
+    let wire_in: Vec<u8> = unsafe {
+        std::slice::from_raw_parts(buf_ptr as usize as *const u8, buf_len as usize).to_vec()
+    };
+    let argc = u32::from_le_bytes(wire_in[0..4].try_into().unwrap()) as usize;
+    let retc = u32::from_le_bytes(wire_in[4..8].try_into().unwrap()) as usize;
+    if 8 + argc.max(retc) * 16 > wire_in.len() {
+        return -1;
+    }
+    let mut raw_args = Vec::with_capacity(argc);
+    for i in 0..argc {
+        let Some(hv) = crate::host::decode_host_module_val(&wire_in[8 + i * 16..8 + (i + 1) * 16])
+        else {
+            return -1;
+        };
+        raw_args.push(hv);
+    }
+    let Some(host_rets) = crate::wasm_api::invoke_js_import_native(cb_id, &raw_args) else {
+        return -1;
+    };
+    // SAFETY: `buf_ptr..buf_ptr+buf_len` is our allocated scratch buffer.
+    let wire_out =
+        unsafe { std::slice::from_raw_parts_mut(buf_ptr as usize as *mut u8, buf_len as usize) };
+    for (i, hv) in host_rets.into_iter().enumerate() {
+        wire_out[8 + i * 16..8 + (i + 1) * 16]
+            .copy_from_slice(&crate::host::encode_host_module_val(hv));
+    }
+    0
 }

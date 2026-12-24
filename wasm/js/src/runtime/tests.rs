@@ -695,6 +695,16 @@ fn delazified_script_uses_library_tier_up_weight() {
         lazy_source: None,
         lazy_funcs: Vec::new(),
         is_delazified,
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        native_code: None,
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        retired_arenas: Vec::new(),
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        clif_module: None,
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        export_slots: Vec::new(),
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        tier2_pending: None,
     };
     rt.register_script(10, make_script(false));
     rt.register_script(11, make_script(true));

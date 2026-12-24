@@ -471,12 +471,16 @@ impl Runtime {
     /// more calls before paying Cranelift compile cost.
     #[cold]
     #[inline(never)]
-    pub(super) fn maybe_tier_up_script(
+    pub(crate) fn maybe_tier_up_script(
         &mut self,
         script_id: u32,
         is_cross_entry: bool,
         sample_weight: u32,
     ) {
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        if !self.pending_tier2_scripts.is_empty() {
+            self.poll_pending_tier2();
+        }
         let Some(Some(script)) = self.scripts.get_mut(script_id as usize) else {
             return;
         };
@@ -494,14 +498,54 @@ impl Runtime {
         };
         script.hotness = script.hotness.saturating_add(weight);
         if script.hotness >= script.tier_up_threshold {
-            let mod_id = script.mod_id;
-            let retry_hotness = script.tier_up_threshold / 2;
-            match crate::host::host_module_optimize_async(mod_id) {
-                Ok(3) => {
-                    // Background compiler queue busy; retry cleanly on a later call.
-                    script.hotness = retry_hotness;
+            #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+            {
+                let mod_id = script.mod_id;
+                let retry_hotness = script.tier_up_threshold / 2;
+                match crate::host::host_module_optimize_async(mod_id) {
+                    Ok(3) => {
+                        // Background compiler queue busy; retry cleanly on a later call.
+                        script.hotness = retry_hotness;
+                    }
+                    _ => {
+                        script.hotness = u32::MAX;
+                        self.set_script_fast_ok(script_id, 1);
+                        self.dec_unoptimized_scripts();
+                    }
                 }
-                _ => {
+            }
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            {
+                let cost = if !script.is_delazified
+                    && script.funcs.len() <= 8
+                    && script.wasm_bytes <= 64 * 1024
+                {
+                    1
+                } else {
+                    (script.wasm_bytes as usize).max(2)
+                };
+                let clif_opt = if script.tier2_pending.is_none() {
+                    script.clif_module.clone()
+                } else {
+                    None
+                };
+                if let Some(clif) = clif_opt {
+                    let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+                    let job_slot = slot.clone();
+                    let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
+                        let compiled = crate::clif_emit::compile_clif_module(&clif, true).ok();
+                        let _ = job_slot.set(compiled);
+                    });
+                    if submitted {
+                        script.tier2_pending = Some(slot);
+                        script.hotness = u32::MAX;
+                        self.pending_tier2_scripts.push(script_id);
+                        self.set_script_fast_ok(script_id, 1);
+                        self.dec_unoptimized_scripts();
+                    } else {
+                        script.hotness = script.tier_up_threshold / 2;
+                    }
+                } else {
                     script.hotness = u32::MAX;
                     self.set_script_fast_ok(script_id, 1);
                     self.dec_unoptimized_scripts();
@@ -525,6 +569,10 @@ impl Runtime {
         argc: u32,
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        if !self.pending_tier2_scripts.is_empty() {
+            self.poll_pending_tier2();
+        }
         if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
             self.maybe_tier_up_script(script_id, false, 1);
         }
@@ -539,7 +587,7 @@ impl Runtime {
         }
         let env_ref = env.map_or(u32::MAX, |r| r.0);
         self.push_active_script(script_id);
-        let rt_ptr = (self as *mut Runtime) as usize as u32;
+        let rt_ptr = (self as *mut Runtime) as usize;
         // SAFETY: `rt_ptr` points to this dormant `Runtime`, `table_slot` is a
         // validated compiled JS function, and `this_slot` + `args_base..args_base+argc`
         // + `ret_slot` + `env` are all rooted on `self.shadow`.
@@ -749,7 +797,6 @@ impl Runtime {
             if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
                 self.maybe_tier_up_script(script_id, false, 1);
             }
-            #[cfg(target_arch = "wasm32")]
             if self.fast_call_disabled == 0
                 && self.is_script_fast_ok(script_id)
                 && fast_table_slot != u32::MAX
@@ -758,7 +805,7 @@ impl Runtime {
                 if item.as_gc_root().is_some() {
                     self.shadow.set(arg0_slot, item);
                 }
-                let rt_ptr = (self as *mut Runtime) as usize as u32;
+                let rt_ptr = (self as *mut Runtime) as usize;
                 // SAFETY: `fast_table_slot` is a live compiled fast-ABI slot with
                 // arity `fast_arity`, and `rt_ptr` points to this live `Runtime`.
                 let raw = unsafe {
@@ -780,12 +827,10 @@ impl Runtime {
                 on_result(self, i, item, JsValue::from_bits(raw));
                 continue;
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = (fast_table_slot, fast_arity, eff_this_bits, arr_val_bits);
             self.shadow.set(arg0_slot, item);
             self.shadow.set(arg1_slot, JsValue::from_i64(i as i64));
             self.shadow.set(ret_slot, JsValue::UNDEFINED);
-            let rt_ptr = (self as *mut Runtime) as usize as u32;
+            let rt_ptr = (self as *mut Runtime) as usize;
             // SAFETY: `rt_ptr` points to this dormant `Runtime`, `table_slot` is a
             // validated compiled JS function, and all args/this/ret/cb/env are rooted.
             status = unsafe {
@@ -897,7 +942,7 @@ impl Runtime {
         }
         self.call_depth += 1;
         let env_ref = env.map_or(u32::MAX, |r| r.0);
-        let rt_ptr = (self as *mut Runtime) as usize as u32;
+        let rt_ptr = (self as *mut Runtime) as usize;
         // SAFETY: `rt_ptr` points to this dormant `Runtime`, `table_slot` is a
         // validated compiled JS function, and `ret_slot`, `eff_this_slot`,
         // `args_base..args_base+argc`, and `env` (via `callee_slot` or shadow push)
@@ -936,6 +981,10 @@ impl Runtime {
         args: &[JsValue],
         env: Option<GcRef>,
     ) -> JsResult<JsValue> {
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        if !self.pending_tier2_scripts.is_empty() {
+            self.poll_pending_tier2();
+        }
         if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
             self.maybe_tier_up_script(script_id, false, 1);
         }
@@ -963,7 +1012,7 @@ impl Runtime {
         }
         let env_ref = env.map_or(u32::MAX, |r| r.0);
         self.push_active_script(script_id);
-        let rt_ptr = (self as *mut Runtime) as usize as u32;
+        let rt_ptr = (self as *mut Runtime) as usize;
         // SAFETY: `rt_ptr` points to this dormant `Runtime`, and `table_slot`
         // was registered for a validated compiled JS function in `scripts[script_id]`.
         let status = unsafe {

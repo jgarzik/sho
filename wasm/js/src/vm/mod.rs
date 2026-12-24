@@ -70,6 +70,16 @@ pub(crate) fn run_script_tier0(
                 lazy_source: Some(Rc::<str>::from(src)),
                 lazy_funcs: compiled.lazy_entries,
                 is_delazified: false,
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                native_code: None,
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                retired_arenas: Vec::new(),
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                clif_module: None,
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                export_slots: Vec::new(),
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                tier2_pending: None,
             },
         );
         rt.push_active_script(script_id);
@@ -143,6 +153,16 @@ pub(crate) fn run_direct_tier0(
                 lazy_source: Some(Rc::<str>::from(src)),
                 lazy_funcs: compiled.lazy_entries,
                 is_delazified: false,
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                native_code: None,
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                retired_arenas: Vec::new(),
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                clif_module: None,
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                export_slots: Vec::new(),
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                tier2_pending: None,
             },
         );
         rt.push_active_script(script_id);

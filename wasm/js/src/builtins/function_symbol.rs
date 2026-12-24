@@ -531,7 +531,7 @@ pub(super) fn call_function_symbol_native(
                     return Err(JsThrow);
                 }
                 ab.detached = true;
-                ab.data = Vec::new();
+                ab.data = crate::gc::AbBytes::Owned(Vec::new());
                 rt.heap.sync_typed_array_views(r);
                 Ok(JsValue::UNDEFINED)
             } else {

@@ -673,10 +673,143 @@ impl TypedArrayKind {
     }
 }
 
+/// Backing byte storage for [`ArrayBufferData`].
+///
+/// Ordinary JS `ArrayBuffer`s own a heap `Vec<u8>`. On native x86-64, buffers
+/// backing a `WebAssembly.Memory` point directly into `shoken::Store`'s fixed
+/// 8 GiB virtual `LinearMemory` reservation (`External`) for zero-copy views.
+#[derive(Debug)]
+pub enum AbBytes {
+    Owned(Vec<u8>),
+    /// Zero-copy view into a live `shoken::Store` `LinearMemory`.
+    /// Lifetime is anchored by `ArrayBufferData::wasm_memory` (which GC-roots
+    /// the owning `WebAssembly.Memory`) and detached before `memory.grow` or free.
+    External {
+        ptr: *mut u8,
+        len: usize,
+    },
+}
+
+impl Default for AbBytes {
+    #[inline]
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl Clone for AbBytes {
+    fn clone(&self) -> Self {
+        Self::Owned(self.as_slice().to_vec())
+    }
+}
+
+impl From<Vec<u8>> for AbBytes {
+    #[inline]
+    fn from(v: Vec<u8>) -> Self {
+        Self::Owned(v)
+    }
+}
+
+impl AbBytes {
+    #[inline]
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
+
+    #[inline]
+    pub fn as_owned_mut(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Owned(v) => Some(v),
+            Self::External { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match *self {
+            Self::Owned(ref v) => v.as_slice(),
+            Self::External { ptr, len } => {
+                if len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: `ptr..ptr+len` is the committed linear memory of
+                    // the live `WebAssembly.Memory` pinned by `wasm_memory`.
+                    unsafe { std::slice::from_raw_parts(ptr, len) }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match *self {
+            Self::Owned(ref mut v) => v.as_mut_slice(),
+            Self::External { ptr, len } => {
+                if len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: `ptr..ptr+len` is the committed linear memory of
+                    // the live `WebAssembly.Memory`, accessed exclusively while
+                    // JS holds `&mut Runtime` (no concurrent Wasm execution).
+                    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn try_reserve_exact(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        match self {
+            Self::Owned(v) => v.try_reserve_exact(additional),
+            Self::External { .. } => Ok(()),
+        }
+    }
+
+    #[inline]
+    pub fn resize(&mut self, new_len: usize, value: u8) {
+        if let Self::Owned(v) = self {
+            v.resize(new_len, value);
+        }
+    }
+
+    #[inline]
+    pub fn take_owned_vec(&mut self) -> Vec<u8> {
+        match std::mem::take(self) {
+            Self::Owned(v) => v,
+            Self::External { ptr, len } => {
+                if len == 0 {
+                    Vec::new()
+                } else {
+                    // SAFETY: `ptr..ptr+len` is committed linear memory.
+                    unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+                }
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for AbBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for AbBytes {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
 /// Backing byte buffer for ES6/ES2024 `ArrayBuffer` (fixed or resizable).
 #[derive(Clone, Debug)]
 pub struct ArrayBufferData {
-    pub data: Vec<u8>,
+    pub data: AbBytes,
     pub max_byte_length: usize,
     pub resizable: bool,
     pub detached: bool,

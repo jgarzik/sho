@@ -20,7 +20,7 @@ pub use native_fn::{
     TypedArrayFn, WasmFn, WeakRefFn,
 };
 pub use object::{
-    ArrayBufferData, AsyncContextSnapshot, AsyncContextState, AsyncFrameData,
+    AbBytes, ArrayBufferData, AsyncContextSnapshot, AsyncContextState, AsyncFrameData,
     AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData, BoundFnData,
     BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, CompiledFnData,
     DataViewData, ENV_OFF_GC_BARRIER, ENV_OFF_SLOTS_PTR, ENV_SLOT_SHIFT, FAST_BUILTIN_INVALID,

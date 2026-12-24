@@ -13,6 +13,10 @@ pub mod bigint;
 #[cfg(feature = "browser")]
 pub mod browser;
 pub mod builtins;
+#[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+pub mod clif_emit;
+#[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+pub mod clif_ir;
 pub mod compiler;
 pub mod date;
 pub mod error;
@@ -27,6 +31,8 @@ pub mod js_string;
 pub mod json;
 pub mod lexer;
 pub mod modules;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_wasm;
 pub mod node;
 pub mod parser;
 pub mod proxy;
@@ -54,17 +60,15 @@ mod compiler_tests {
     use crate::parser::{parse_module, parse_program};
     use crate::runtime::Runtime;
 
-    fn compile_src(src: &str) -> Vec<u8> {
+    fn compile_src(src: &str) -> crate::compiler::CompiledProgram {
         let mut rt = Runtime::new();
         let prog = parse_program(src, false).unwrap_or_else(|e| panic!("parse failed: {e}"));
-        compile_program_to_wasm(&mut rt, 0, &prog)
-            .unwrap_or_else(|e| panic!("compile failed: {e}"))
-            .wasm
+        compile_program_to_wasm(&mut rt, 0, &prog).unwrap_or_else(|e| panic!("compile failed: {e}"))
     }
 
     #[test]
     fn compiler_emits_valid_wasm_header_for_numeric_loops_and_closures() {
-        let wasm = compile_src(
+        let compiled = compile_src(
             r#"
             function makeAdder(base) {
                 let acc = base;
@@ -78,8 +82,7 @@ mod compiler_tests {
             sum;
             "#,
         );
-        assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
-        assert!(wasm.len() > 64);
+        assert!(compiled.code_size() > 64);
     }
 
     #[test]
@@ -200,12 +203,12 @@ mod compiler_tests {
         ];
         let compiled = crate::compiler::compile_module_to_wasm(&mut rt, 0, &prog_big, &locals)
             .expect("large TLA module must compile");
-        assert!(compiled.wasm.starts_with(b"\0asm"));
+        assert!(compiled.code_size() > 0);
     }
 
     #[test]
     fn compiler_handles_classes_destructuring_switch_and_try_finally() {
-        let wasm = compile_src(
+        let compiled = compile_src(
             r#"
             class Base {
                 constructor(v) { this.v = v; }
@@ -231,7 +234,7 @@ mod compiler_tests {
             out;
             "#,
         );
-        assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+        assert!(compiled.code_size() > 64);
     }
 
     #[test]
@@ -252,9 +255,9 @@ mod compiler_tests {
         assert!(parse_program("const r = /(?<n>\\d+)/d;", false).is_ok());
         assert!(parse_program("function* g() { yield /hi/i; }", false).is_ok());
 
-        // Compile literal into valid WASM module
-        let wasm = compile_src("const r = /(?<w>\\w+)/gi; r;");
-        assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+        // Compile literal into valid compiled module
+        let compiled = compile_src("const r = /(?<w>\\w+)/gi; r;");
+        assert!(compiled.code_size() > 0);
 
         // Early parse-time SyntaxErrors (even in dead code)
         assert!(parse_program("if (false) { /[unclosed/; }", false).is_err());
@@ -376,7 +379,7 @@ mod compiler_tests {
 
     #[test]
     fn compiler_emits_valid_wasm_for_async_await_and_async_generators() {
-        let wasm = compile_src(
+        let compiled = compile_src(
             r#"
             async function fetchAndSum(xs, base = 0) {
                 let total = base;
@@ -405,7 +408,319 @@ mod compiler_tests {
             [fetchAndSum, arrow, gen, Svc];
             "#,
         );
-        assert!(wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
-        assert!(wasm.len() > 256);
+        assert!(compiled.code_size() > 256);
+    }
+}
+
+#[cfg(all(test, not(any(target_arch = "wasm32", feature = "precompile"))))]
+mod native_jit_tests {
+    use crate::abi::{runtime_direct_eval_hook, runtime_eval_hook};
+    use crate::compiler::eval_script_source;
+    use crate::runtime::Runtime;
+    use crate::value::JsValue;
+
+    fn make_native_rt() -> Box<Runtime> {
+        let mut rt = Box::new(Runtime::new());
+        rt.eval_compiler = Some(runtime_eval_hook);
+        rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
+        rt
+    }
+
+    fn eval_str(src: &str) -> String {
+        let mut rt = make_native_rt();
+        let val = eval_script_source(&mut rt, src, false).unwrap_or_else(|_| {
+            let exc = rt.pending_exception;
+            panic!("JS threw: {}", rt.format_display(exc));
+        });
+        rt.run_event_loop().unwrap_or_else(|_| {
+            let exc = rt.pending_exception;
+            panic!("event loop threw: {}", rt.format_display(exc));
+        });
+        rt.format_display(val)
+    }
+
+    #[test]
+    fn native_cranelift_executes_loops_closures_math_and_fast_calls() {
+        let out = eval_str(
+            r#"
+            function makeAdder(base) {
+                let acc = base;
+                return (x) => { acc += x; return acc; };
+            }
+            const add = makeAdder(10);
+            let sum = 0;
+            for (let i = 0; i < 100; i++) {
+                sum += add(i);
+            }
+            function fib(n) {
+                if (n <= 1) return n;
+                return fib(n - 1) + fib(n - 2);
+            }
+            const imul = Math.imul(0x1234567, 0x7654321);
+            const arr = [1, 2, 3, 4, 5].map(x => x * x).filter(x => x > 5);
+            [sum, fib(14), imul, arr.join(",")].join("|");
+            "#,
+        );
+        let expected_imul = 0x1234567i32.wrapping_mul(0x7654321i32);
+        assert_eq!(out, format!("167650|377|{expected_imul}|9,16,25"));
+    }
+
+    #[test]
+    fn native_cranelift_executes_classes_polymorphic_ics_typed_arrays_and_exceptions() {
+        let out = eval_str(
+            r#"
+            class Base {
+                #secret;
+                constructor(v) { this.v = v; this.#secret = v + 100; }
+                getVal() { return this.v + this.#secret; }
+            }
+            class Child extends Base {
+                constructor(v) { super(v * 2); this.tag = "c"; }
+                getVal() { return super.getVal() + 1; }
+            }
+            // Polymorphic property IC across 4 distinct shapes + prototype getter.
+            function readX(o) { return o.x; }
+            const proto = { get x() { return 40; } };
+            const objs = [
+                { x: 1 },
+                { a: 0, x: 2 },
+                { b: 0, c: 0, x: 3 },
+                Object.create(proto),
+            ];
+            let poly = 0;
+            for (let i = 0; i < 20; i++) {
+                poly += readX(objs[i & 3]);
+            }
+            const ta = new Int32Array(16);
+            for (let i = 0; i < ta.length; i++) ta[i] = i * 3;
+            let taSum = 0;
+            for (let i = 0; i < ta.length; i++) taSum += ta[i];
+
+            let caught = 0;
+            try {
+                switch (2) {
+                    case 1: caught = 10; break;
+                    case 2: throw new Error("boom");
+                    default: caught = 20;
+                }
+            } catch (e) {
+                caught = e.message === "boom" ? 7 : -1;
+            } finally {
+                caught += 100;
+            }
+            [new Child(5).getVal(), poly, taSum, caught].join("|");
+            "#,
+        );
+        assert_eq!(out, "121|230|360|107");
+    }
+
+    #[test]
+    fn native_cranelift_executes_generators_async_await_eval_and_delazification() {
+        let out = eval_str(
+            r#"
+            function* gen(n) {
+                for (let i = 1; i <= n; i++) {
+                    yield i * 10;
+                }
+                return 999;
+            }
+            const g = gen(3);
+            const gVals = [];
+            for (;;) {
+                const r = g.next();
+                gVals.push(r.value);
+                if (r.done) break;
+            }
+            let asyncRes = 0;
+            async function compute(a) {
+                const x = await Promise.resolve(a * 2);
+                const y = await Promise.resolve(x + 5);
+                return y;
+            }
+            compute(20).then(v => { asyncRes = v; });
+
+            function outer(k) {
+                let z = 7;
+                return eval("k + z");
+            }
+            globalThis.__out = () => [gVals.join(","), asyncRes, outer(5)].join("|");
+            "ok";
+            "#,
+        );
+        assert_eq!(out, "ok");
+
+        // Run with event loop drain before reading `asyncRes`.
+        let mut rt = make_native_rt();
+        eval_script_source(
+            &mut rt,
+            r#"
+            globalThis.res = 0;
+            async function run() {
+                async function* stream() {
+                    yield await Promise.resolve(10);
+                    yield await Promise.resolve(20);
+                    yield await Promise.resolve(30);
+                }
+                let sum = 0;
+                for await (const v of stream()) sum += v;
+                globalThis.res = sum;
+            }
+            run();
+            "#,
+            false,
+        )
+        .expect("async script should succeed");
+        rt.run_event_loop().expect("event loop should drain");
+        let got = eval_script_source(&mut rt, "globalThis.res", false).expect("read res");
+        assert_eq!(rt.format_display(got), "60");
+    }
+
+    #[test]
+    fn native_webassembly_zero_copy_memory_grow_and_js_import_callbacks() {
+        let out = eval_str(
+            r#"
+            // Minimal valid WASM module:
+            //   (import "env" "mem" (memory 1 4))
+            //   (import "env" "cb" (func $cb (param i32) (result i32)))
+            //   (func (export "touch") (param $off i32) (result i32)
+            //     (local $v i32)
+            //     (local.set $v (i32.load (local.get $off)))
+            //     (i32.store (local.get $off) (call $cb (local.get $v)))
+            //     (i32.load (local.get $off)))
+            const wasmBytes = new Uint8Array([
+                0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+                // Type section: 1 type (i32) -> i32
+                0x01,0x06, 0x01, 0x60, 0x01,0x7f, 0x01,0x7f,
+                // Import section: env.mem (memory 1..4), env.cb (func 0)
+                0x02,0x16, 0x02,
+                  0x03,0x65,0x6e,0x76, 0x03,0x6d,0x65,0x6d, 0x02, 0x01, 0x01, 0x04,
+                  0x03,0x65,0x6e,0x76, 0x02,0x63,0x62,       0x00, 0x00,
+                // Function section: 1 func of type 0
+                0x03,0x02, 0x01, 0x00,
+                // Export section: "touch" -> func 1
+                0x07,0x09, 0x01, 0x05,0x74,0x6f,0x75,0x63,0x68, 0x00, 0x01,
+                // Code section: local i32; local.set 1 (i32.load (local.get 0));
+                //   i32.store (local.get 0) (call 0 (local.get 1)); i32.load (local.get 0)
+                0x0a,0x1b, 0x01, 0x19, 0x01, 0x01,0x7f,
+                  0x20,0x00, 0x28,0x02,0x00, 0x21,0x01,
+                  0x20,0x00, 0x20,0x01, 0x10,0x00, 0x36,0x02,0x00,
+                  0x20,0x00, 0x28,0x02,0x00,
+                0x0b,
+            ]);
+            const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+            const bufBefore = mem.buffer;
+            const view = new Int32Array(bufBefore);
+            view[0] = 21;
+            const mod = new WebAssembly.Module(wasmBytes);
+            const inst = new WebAssembly.Instance(mod, {
+                env: {
+                    mem,
+                    cb: (x) => x * 2 + 1,
+                },
+            });
+            const ret = inst.exports.touch(0);
+            const seenInView = view[0];
+            const oldPages = mem.grow(1);
+            const oldDetached = bufBefore.byteLength;
+            const newLen = mem.buffer.byteLength;
+            const viewAfter = new Int32Array(mem.buffer);
+            const preserved = viewAfter[0];
+            viewAfter[16384] = 77;
+            const grownRet = inst.exports.touch(16384 * 4);
+            [ret, seenInView, oldPages, oldDetached, newLen, preserved, grownRet].join("|");
+            "#,
+        );
+        assert_eq!(out, "43|43|1|0|131072|43|155");
+    }
+
+    #[test]
+    fn native_cranelift_tier2_background_upgrade_patches_func_table_and_preserves_semantics() {
+        let mut rt = make_native_rt();
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        let fn_val = eval_script_source(
+            &mut rt,
+            r#"
+            function hotSum(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s = (s + i) | 0;
+                return s;
+            }
+            hotSum;
+            "#,
+            false,
+        )
+        .expect("compile hotSum");
+        let fn_ref = fn_val.as_object_ref().expect("function object");
+        let (script_id, table_slot) = match rt.heap.get_object(fn_ref).kind {
+            crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) => {
+                (cf.script_id, cf.table_slot)
+            }
+            _ => panic!("expected compiled function"),
+        };
+        let tier1_ptr = rt.func_table[table_slot as usize];
+        assert!(!tier1_ptr.is_null());
+
+        let r1 = rt
+            .call_value(fn_val, JsValue::UNDEFINED, &[JsValue::from_i32(100)])
+            .expect("tier1 call");
+        assert_eq!(r1.as_int(), Some(4950));
+
+        // Force Tier-2 background compilation via threshold crossing.
+        for _ in 0..5 {
+            rt.maybe_tier_up_script(script_id, true, 1);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !rt.pending_tier2_scripts.is_empty() {
+            rt.poll_pending_tier2();
+            if !rt.pending_tier2_scripts.is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for Tier-2 background compile"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        let tier2_ptr = rt.func_table[table_slot as usize];
+        assert!(!tier2_ptr.is_null());
+        assert_ne!(
+            tier1_ptr, tier2_ptr,
+            "Tier-2 promotion should patch func_table slot to newly compiled CodeArena"
+        );
+        let script = rt.scripts[script_id as usize].as_ref().unwrap();
+        assert_eq!(
+            script.retired_arenas.len(),
+            1,
+            "Tier-1 arena must be retained in retired_arenas until script unload"
+        );
+
+        // Invoke again through Tier-2 (now also eligible for fast-ABI dispatch).
+        let r2 = rt
+            .call_value(fn_val, JsValue::UNDEFINED, &[JsValue::from_i32(100)])
+            .expect("tier2 call");
+        assert_eq!(r2.as_int(), Some(4950));
+    }
+
+    #[test]
+    fn native_cranelift_survives_gc_stress() {
+        let mut rt = make_native_rt();
+        rt.heap.gc_stress = true;
+        let val = eval_script_source(
+            &mut rt,
+            r#"
+            function build(n) {
+                const out = [];
+                for (let i = 0; i < n; i++) {
+                    out.push({ idx: i, label: "item-" + i });
+                }
+                return out.reduce((acc, o) => acc + o.idx, 0);
+            }
+            build(40);
+            "#,
+            false,
+        )
+        .expect("gc stress script should succeed");
+        assert_eq!(rt.format_display(val), "780");
+        assert!(rt.heap.collections > 0);
     }
 }

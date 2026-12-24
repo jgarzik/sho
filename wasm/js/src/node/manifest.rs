@@ -461,7 +461,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("parse bundle `{name}` failed: {e}"));
             let compiled = compile_program_portable(idx as u32, &prog)
                 .unwrap_or_else(|e| panic!("portable compile `{name}` failed: {e}"));
-            assert!(compiled.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
+            assert!(compiled.code_size() > 0);
             assert!(!compiled.funcs.is_empty());
 
             let encoded = encode_program_meta(&compiled);

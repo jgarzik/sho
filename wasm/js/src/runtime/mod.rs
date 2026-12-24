@@ -30,7 +30,6 @@ use crate::gc::{
     AsyncContextSnapshot, AsyncContextState, Heap, JsEnv, JsFunction, JsObject, NativeFn,
     ObjectKind, PromiseReaction, PropertyAttrs, ShadowStack, ShapeTable, WeakKey,
 };
-use crate::host::host_module_unload;
 use crate::intern::{
     FIRST_USER_SYMBOL_ID, Interner, SYM_CONFIGURABLE, SYM_CONSTRUCTOR, SYM_ENUMERABLE, SYM_LENGTH,
     SYM_MESSAGE, SYM_NAME, SYM_PROTOTYPE, SYM_VALUE, SYM_WRITABLE, WELL_KNOWN_SYMBOLS,
@@ -412,6 +411,9 @@ pub struct Runtime {
     pub func_table: Vec<*const u8>,
     /// Free-list of recycled `func_table` slot indices from unloaded scripts.
     pub func_table_free: Vec<u32>,
+    /// Native script IDs with an in-flight background Cranelift Tier-2 compile.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub pending_tier2_scripts: Vec<u32>,
     /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
     pub unoptimized_scripts: u32,
     /// Number of leading `scripts` slots reserved for precompiled AOT bundles
@@ -921,6 +923,8 @@ impl Runtime {
             symbol_descriptions[id as usize] = Some(desc.to_owned());
         }
 
+        let func_table = vec![std::ptr::null()];
+        let func_table_ptr = func_table.as_ptr() as usize;
         let mut rt = Self {
             shadow,
             fast_ic_ptrs: 0,
@@ -939,7 +943,7 @@ impl Runtime {
             fast_ta_valid: 0,
             fast_math_imul_fn: crate::gc::FAST_BUILTIN_INVALID,
             script_fast_ok_ptr: 0,
-            func_table_ptr: 0,
+            func_table_ptr,
             heap,
             shapes,
             interner,
@@ -964,8 +968,10 @@ impl Runtime {
             scripts: Vec::new(),
             script_ic_ptrs: Vec::new(),
             script_fast_ok: Vec::new(),
-            func_table: Vec::new(),
+            func_table,
             func_table_free: Vec::new(),
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            pending_tier2_scripts: Vec::new(),
             unoptimized_scripts: 0,
             reserved_aot_scripts: 0,
             tier_up_sample: 0,
@@ -1412,168 +1418,6 @@ impl Runtime {
                 child.parent_export_slots.swap_remove(pos);
             }
             self.free_realm_export(slot);
-        }
-    }
-
-    /// Installs `script` at `script_id` and updates `script_ic_ptrs` /
-    /// `fast_ic_ptrs` so inline compiled JS property ICs resolve its `fast_ics`.
-    pub fn register_script(&mut self, script_id: u32, script: CompiledScript) {
-        let idx = script_id as usize;
-        if self.scripts.len() <= idx {
-            self.scripts.resize(idx + 1, None);
-        }
-        if self.script_ic_ptrs.len() <= idx {
-            self.script_ic_ptrs.resize(idx + 1, 0);
-        }
-        if self.script_fast_ok.len() <= idx {
-            self.script_fast_ok.resize(idx + 1, 0);
-        }
-        let ic_ptr = if script.fast_ics.is_empty() {
-            0
-        } else {
-            script.fast_ics.as_ptr() as usize
-        };
-        let fast_ok = u8::from(script.hotness >= script.tier_up_threshold);
-        self.scripts[idx] = Some(script);
-        self.script_ic_ptrs[idx] = ic_ptr;
-        self.script_fast_ok[idx] = fast_ok;
-        self.fast_ic_ptrs = self.script_ic_ptrs.as_ptr() as usize;
-        self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize;
-    }
-
-    /// Updates the per-script fast-call eligibility flag (`1` once Tier-2/AOT).
-    #[inline]
-    pub fn set_script_fast_ok(&mut self, script_id: u32, flag: u8) {
-        let idx = script_id as usize;
-        if idx >= self.script_fast_ok.len() {
-            self.script_fast_ok.resize(idx + 1, 0);
-            self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize;
-        }
-        self.script_fast_ok[idx] = flag;
-    }
-
-    /// Returns `true` when `script_id` has completed/bypassed Tier-2 hotness
-    /// gating and may be invoked via direct register-ABI `call_indirect`.
-    #[inline]
-    pub fn is_script_fast_ok(&self, script_id: u32) -> bool {
-        self.script_fast_ok
-            .get(script_id as usize)
-            .copied()
-            .unwrap_or(0)
-            != 0
-    }
-
-    /// Clears `script_id` from `scripts` and zeroes its `script_ic_ptrs` entry.
-    pub fn unregister_script(&mut self, script_id: u32) -> Option<CompiledScript> {
-        let idx = script_id as usize;
-        if idx < self.script_ic_ptrs.len() {
-            self.script_ic_ptrs[idx] = 0;
-        }
-        if idx < self.script_fast_ok.len() {
-            self.script_fast_ok[idx] = 0;
-        }
-        self.scripts.get_mut(idx).and_then(Option::take)
-    }
-
-    /// Registers one dynamic script awaiting Tier-2 Cranelift promotion.
-    #[inline]
-    pub fn inc_unoptimized_scripts(&mut self) {
-        self.unoptimized_scripts = self.unoptimized_scripts.saturating_add(1);
-    }
-
-    /// Pushes `script_id` onto the active call stack with O(1) liveness count.
-    #[inline]
-    pub fn push_active_script(&mut self, script_id: u32) {
-        self.active_scripts.push(script_id);
-        let idx = script_id as usize;
-        if idx >= self.active_script_counts.len() {
-            self.active_script_counts.resize(idx + 1, 0);
-        }
-        self.active_script_counts[idx] += 1;
-    }
-
-    /// Pops the top `script_id` from the active call stack.
-    #[inline]
-    pub fn pop_active_script(&mut self) {
-        if let Some(script_id) = self.active_scripts.pop()
-            && let Some(c) = self.active_script_counts.get_mut(script_id as usize)
-        {
-            *c -= 1;
-        }
-    }
-
-    /// O(1) check whether `script_id` is currently active on the call stack.
-    #[inline]
-    pub fn is_script_active(&self, script_id: u32) -> bool {
-        self.active_script_counts
-            .get(script_id as usize)
-            .copied()
-            .unwrap_or(0)
-            != 0
-    }
-
-    /// Marks one dynamic script as promoted or unloaded.
-    #[inline]
-    pub fn dec_unoptimized_scripts(&mut self) {
-        if self.unoptimized_scripts > 0 {
-            self.unoptimized_scripts -= 1;
-        }
-    }
-
-    /// Unloads dynamically compiled script modules that are neither on the active
-    /// call stack nor referenced by any live compiled JS closure.
-    pub fn unload_dead_scripts(&mut self) {
-        if self.scripts.is_empty() {
-            return;
-        }
-        let mut live_ids = Vec::new();
-        self.heap.collect_live_script_ids(&mut live_ids);
-        live_ids.extend_from_slice(&self.active_scripts);
-        live_ids.sort_unstable();
-        live_ids.dedup();
-        // Transitively keep compiled lazy children of live parent scripts alive
-        // so inner closures created repeatedly by a live outer function stay
-        // warm across GC cycles and unload automatically once the parent dies.
-        let mut cursor = 0;
-        while cursor < live_ids.len() {
-            let sid = live_ids[cursor];
-            cursor += 1;
-            if let Some(script) = self.scripts.get(sid as usize).and_then(|s| s.as_ref()) {
-                for lf in &script.lazy_funcs {
-                    if let Some(c) = lf.compiled
-                        && !live_ids.contains(&c.child_script_id)
-                    {
-                        live_ids.push(c.child_script_id);
-                    }
-                }
-            }
-        }
-        live_ids.sort_unstable();
-        live_ids.dedup();
-
-        let mut unloaded_unopt = 0u32;
-        for (idx, slot) in self.scripts.iter_mut().enumerate() {
-            let sid = idx as u32;
-            if let Some(script) = slot
-                && live_ids.binary_search(&sid).is_err()
-            {
-                if script.hotness < script.tier_up_threshold {
-                    unloaded_unopt = unloaded_unopt.saturating_add(1);
-                }
-                if script.mod_id != u32::MAX {
-                    let _ = host_module_unload(script.mod_id);
-                }
-                *slot = None;
-                if idx < self.script_ic_ptrs.len() {
-                    self.script_ic_ptrs[idx] = 0;
-                }
-                if idx < self.script_fast_ok.len() {
-                    self.script_fast_ok[idx] = 0;
-                }
-            }
-        }
-        for _ in 0..unloaded_unopt {
-            self.dec_unoptimized_scripts();
         }
     }
 

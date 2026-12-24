@@ -83,8 +83,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("browser.js parse failed: {e}"));
         let compiled = compile_program_to_wasm(&mut rt, 0, &prog)
             .unwrap_or_else(|e| panic!("browser.js compile failed: {e}"));
-        assert!(compiled.wasm.starts_with(b"\0asm\x01\x00\x00\x00"));
-        assert!(compiled.wasm.len() > 256);
+        assert!(compiled.code_size() > 256);
     }
 
     #[test]

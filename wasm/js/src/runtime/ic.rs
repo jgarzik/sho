@@ -319,6 +319,25 @@ pub struct CompiledScript {
     /// True when this script was materialized by on-demand delazification of a
     /// function from a larger parent script (suppresses 4-call fast tier-up).
     pub is_delazified: bool,
+    /// Native W^X executable machine code arena owning this script's functions.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub native_code: Option<std::sync::Arc<shoken::jit::CodeArena>>,
+    /// Tier-1 arenas kept alive after Tier-2 swap until the script is unloaded
+    /// (in case any Tier-1 frames are still active on the call stack).
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub retired_arenas: Vec<std::sync::Arc<shoken::jit::CodeArena>>,
+    /// Retained native `ClifModule` IR for background Tier-2 optimization
+    /// (dropped once Tier-2 finishes).
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub clif_module: Option<std::sync::Arc<crate::clif_ir::ClifModule>>,
+    /// `Runtime::func_table` slots owned by this script (recycled on unload and
+    /// patched in-place upon Tier-2 promotion).
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub export_slots: Vec<u32>,
+    /// Completion slot for in-flight background Cranelift Tier-2 compilation.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub tier2_pending:
+        Option<std::sync::Arc<std::sync::OnceLock<Option<crate::clif_emit::NativeCompiledModule>>>>,
 }
 
 /// Target of an ES module export entry.
@@ -506,6 +525,283 @@ impl super::Runtime {
                 break;
             }
             cur = pobj.proto();
+        }
+    }
+
+    /// Installs `script` at `script_id` and updates `script_ic_ptrs` /
+    /// `fast_ic_ptrs` so inline compiled JS property ICs resolve its `fast_ics`.
+    pub fn register_script(&mut self, script_id: u32, script: CompiledScript) {
+        let idx = script_id as usize;
+        if self.scripts.len() <= idx {
+            self.scripts.resize(idx + 1, None);
+        }
+        if self.script_ic_ptrs.len() <= idx {
+            self.script_ic_ptrs.resize(idx + 1, 0);
+        }
+        if self.script_fast_ok.len() <= idx {
+            self.script_fast_ok.resize(idx + 1, 0);
+        }
+        let ic_ptr = if script.fast_ics.is_empty() {
+            0
+        } else {
+            script.fast_ics.as_ptr() as usize
+        };
+        let fast_ok = u8::from(script.hotness >= script.tier_up_threshold);
+        self.scripts[idx] = Some(script);
+        self.script_ic_ptrs[idx] = ic_ptr;
+        self.script_fast_ok[idx] = fast_ok;
+        self.fast_ic_ptrs = self.script_ic_ptrs.as_ptr() as usize;
+        self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize;
+    }
+
+    /// Updates the per-script fast-call eligibility flag (`1` once Tier-2/AOT).
+    #[inline]
+    pub fn set_script_fast_ok(&mut self, script_id: u32, flag: u8) {
+        let idx = script_id as usize;
+        if idx >= self.script_fast_ok.len() {
+            self.script_fast_ok.resize(idx + 1, 0);
+            self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize;
+        }
+        self.script_fast_ok[idx] = flag;
+    }
+
+    /// Returns `true` when `script_id` has completed/bypassed Tier-2 hotness
+    /// gating and may be invoked via direct register-ABI `call_indirect`.
+    #[inline]
+    pub fn is_script_fast_ok(&self, script_id: u32) -> bool {
+        self.script_fast_ok
+            .get(script_id as usize)
+            .copied()
+            .unwrap_or(0)
+            != 0
+    }
+
+    /// Allocates a non-zero slot in `func_table`, stores `ptr`, and keeps
+    /// `func_table_ptr` synchronized for inline `call_indirect` dispatch.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub fn alloc_func_table_slot(&mut self, ptr: *const u8) -> u32 {
+        if let Some(slot) = self.func_table_free.pop() {
+            self.func_table[slot as usize] = ptr;
+            return slot;
+        }
+        if self.func_table.is_empty() {
+            self.func_table.push(std::ptr::null());
+        }
+        let slot = self.func_table.len() as u32;
+        self.func_table.push(ptr);
+        self.func_table_ptr = self.func_table.as_ptr() as usize;
+        slot
+    }
+
+    /// Updates an already-allocated `func_table` slot (e.g., on Tier-2 upgrade).
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    #[inline]
+    pub fn patch_func_table_slot(&mut self, slot: u32, ptr: *const u8) {
+        if let Some(entry) = self.func_table.get_mut(slot as usize) {
+            *entry = ptr;
+        }
+    }
+
+    /// Nulls and recycles a previously allocated `func_table` slot.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub fn free_func_table_slot(&mut self, slot: u32) {
+        if slot == 0 {
+            return;
+        }
+        if let Some(entry) = self.func_table.get_mut(slot as usize)
+            && !entry.is_null()
+        {
+            *entry = std::ptr::null();
+            self.func_table_free.push(slot);
+        }
+    }
+
+    /// Installs any completed background Cranelift Tier-2 native compilations
+    /// into `func_table`, retaining Tier-1 arenas in `retired_arenas` until
+    /// script unload so any active Tier-1 call frames remain valid.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub fn poll_pending_tier2(&mut self) {
+        if self.pending_tier2_scripts.is_empty() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < self.pending_tier2_scripts.len() {
+            let sid = self.pending_tier2_scripts[idx];
+            let ready = self
+                .scripts
+                .get(sid as usize)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.tier2_pending.as_ref())
+                .and_then(|cell| {
+                    cell.get().map(|r| {
+                        r.as_ref()
+                            .map(|m| (m.arena.clone(), m.export_offsets.clone()))
+                    })
+                });
+            let Some(outcome) = ready else {
+                // Check if the script was unloaded while Tier-2 was in flight.
+                if self
+                    .scripts
+                    .get(sid as usize)
+                    .and_then(|s| s.as_ref())
+                    .is_none_or(|s| s.tier2_pending.is_none())
+                {
+                    self.pending_tier2_scripts.swap_remove(idx);
+                } else {
+                    idx += 1;
+                }
+                continue;
+            };
+            self.pending_tier2_scripts.swap_remove(idx);
+            let mut patches: Vec<(u32, *const u8)> = Vec::new();
+            if let Some(Some(script)) = self.scripts.get_mut(sid as usize) {
+                script.tier2_pending = None;
+                script.clif_module = None;
+                if let Some((arena, offsets)) = outcome {
+                    if let Some(old) = script.native_code.replace(arena.clone()) {
+                        script.retired_arenas.push(old);
+                    }
+                    let base = arena.base();
+                    for (&slot, &off) in script.export_slots.iter().zip(offsets.iter()) {
+                        // SAFETY: `off.0` is an in-bounds entry offset returned by `compile_clif_module`.
+                        let ptr = unsafe { base.add(off.0) };
+                        patches.push((slot, ptr));
+                    }
+                }
+            }
+            for (slot, ptr) in patches {
+                self.patch_func_table_slot(slot, ptr);
+            }
+        }
+    }
+
+    /// Clears `script_id` from `scripts` and zeroes its `script_ic_ptrs` entry.
+    pub fn unregister_script(&mut self, script_id: u32) -> Option<CompiledScript> {
+        let idx = script_id as usize;
+        if idx < self.script_ic_ptrs.len() {
+            self.script_ic_ptrs[idx] = 0;
+        }
+        if idx < self.script_fast_ok.len() {
+            self.script_fast_ok[idx] = 0;
+        }
+        let removed = self.scripts.get_mut(idx).and_then(Option::take);
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        if let Some(ref script) = removed {
+            for &slot in &script.export_slots {
+                self.free_func_table_slot(slot);
+            }
+        }
+        removed
+    }
+
+    /// Registers one dynamic script awaiting Tier-2 Cranelift promotion.
+    #[inline]
+    pub fn inc_unoptimized_scripts(&mut self) {
+        self.unoptimized_scripts = self.unoptimized_scripts.saturating_add(1);
+    }
+
+    /// Pushes `script_id` onto the active call stack with O(1) liveness count.
+    #[inline]
+    pub fn push_active_script(&mut self, script_id: u32) {
+        self.active_scripts.push(script_id);
+        let idx = script_id as usize;
+        if idx >= self.active_script_counts.len() {
+            self.active_script_counts.resize(idx + 1, 0);
+        }
+        self.active_script_counts[idx] += 1;
+    }
+
+    /// Pops the top `script_id` from the active call stack.
+    #[inline]
+    pub fn pop_active_script(&mut self) {
+        if let Some(script_id) = self.active_scripts.pop()
+            && let Some(c) = self.active_script_counts.get_mut(script_id as usize)
+        {
+            *c -= 1;
+        }
+    }
+
+    /// O(1) check whether `script_id` is currently active on the call stack.
+    #[inline]
+    pub fn is_script_active(&self, script_id: u32) -> bool {
+        self.active_script_counts
+            .get(script_id as usize)
+            .copied()
+            .unwrap_or(0)
+            != 0
+    }
+
+    /// Marks one dynamic script as promoted or unloaded.
+    #[inline]
+    pub fn dec_unoptimized_scripts(&mut self) {
+        if self.unoptimized_scripts > 0 {
+            self.unoptimized_scripts -= 1;
+        }
+    }
+
+    /// Unloads dynamically compiled script modules that are neither on the active
+    /// call stack nor referenced by any live compiled JS closure.
+    pub fn unload_dead_scripts(&mut self) {
+        if self.scripts.is_empty() {
+            return;
+        }
+        let mut live_ids = Vec::new();
+        self.heap.collect_live_script_ids(&mut live_ids);
+        live_ids.extend_from_slice(&self.active_scripts);
+        live_ids.sort_unstable();
+        live_ids.dedup();
+        // Transitively keep compiled lazy children of live parent scripts alive
+        // so inner closures created repeatedly by a live outer function stay
+        // warm across GC cycles and unload automatically once the parent dies.
+        let mut cursor = 0;
+        while cursor < live_ids.len() {
+            let sid = live_ids[cursor];
+            cursor += 1;
+            if let Some(script) = self.scripts.get(sid as usize).and_then(|s| s.as_ref()) {
+                for lf in &script.lazy_funcs {
+                    if let Some(c) = lf.compiled
+                        && !live_ids.contains(&c.child_script_id)
+                    {
+                        live_ids.push(c.child_script_id);
+                    }
+                }
+            }
+        }
+        live_ids.sort_unstable();
+        live_ids.dedup();
+
+        let mut unloaded_unopt = 0u32;
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        let mut slots_to_free: Vec<u32> = Vec::new();
+        for (idx, slot) in self.scripts.iter_mut().enumerate() {
+            let sid = idx as u32;
+            if let Some(script) = slot
+                && live_ids.binary_search(&sid).is_err()
+            {
+                if script.hotness < script.tier_up_threshold {
+                    unloaded_unopt = unloaded_unopt.saturating_add(1);
+                }
+                #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+                if script.mod_id != u32::MAX {
+                    let _ = crate::host::host_module_unload(script.mod_id);
+                }
+                #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+                slots_to_free.extend_from_slice(&script.export_slots);
+                *slot = None;
+                if idx < self.script_ic_ptrs.len() {
+                    self.script_ic_ptrs[idx] = 0;
+                }
+                if idx < self.script_fast_ok.len() {
+                    self.script_fast_ok[idx] = 0;
+                }
+            }
+        }
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        for slot in slots_to_free {
+            self.free_func_table_slot(slot);
+        }
+        for _ in 0..unloaded_unopt {
+            self.dec_unoptimized_scripts();
         }
     }
 }

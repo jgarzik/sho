@@ -4,7 +4,9 @@
 
 use crate::ast::Program;
 use crate::fxhash::FxHashMap as HashMap;
-use crate::host::{host_module_compile, host_module_instantiate, host_module_unload};
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+use crate::host::host_module_compile;
+use crate::host::{host_module_instantiate, host_module_unload};
 use crate::parser::{parse_eval_program_with_lazy, parse_lazy_func_slice, parse_program_with_lazy};
 use crate::runtime::{
     CompiledFuncMeta, CompiledScript, LazyFuncCompiled, Runtime, TemplateSiteEntry,
@@ -67,6 +69,7 @@ fn compute_tier_up_threshold(num_funcs: usize, wasm_bytes: usize) -> u32 {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 fn host_module_compile_with_gc_retry(rt: &mut Runtime, wasm: &[u8]) -> Result<u32, i32> {
     match host_module_compile(wasm) {
         Ok(id) => Ok(id),
@@ -79,6 +82,82 @@ fn host_module_compile_with_gc_retry(rt: &mut Runtime, wasm: &[u8]) -> Result<u3
     }
 }
 
+#[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+fn next_native_mod_id() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 && id != u32::MAX {
+            return id;
+        }
+    }
+}
+
+struct InstantiatedProgram {
+    mod_id: u32,
+    table_slots: Vec<u32>,
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    native_code: Option<std::sync::Arc<shoken::jit::CodeArena>>,
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    clif_module: Option<std::sync::Arc<crate::clif_ir::ClifModule>>,
+}
+
+fn instantiate_compiled_program(
+    rt: &mut Runtime,
+    compiled: &CompiledProgram,
+    keep_clif: bool,
+) -> JsResult<InstantiatedProgram> {
+    #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+    {
+        let _ = keep_clif;
+        let mod_id = match host_module_compile_with_gc_retry(rt, &compiled.wasm) {
+            Ok(id) => id,
+            Err(rc) => {
+                rt.throw_range_error(&format!(
+                    "Failed to compile generated WebAssembly module (status {rc})"
+                ));
+                return Err(JsThrow);
+            }
+        };
+        let mut table_slots = vec![0u32; compiled.num_exports as usize];
+        if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
+            let _ = host_module_unload(mod_id);
+            rt.throw_range_error(&format!(
+                "Failed to instantiate generated WebAssembly module (status {rc})"
+            ));
+            return Err(JsThrow);
+        }
+        Ok(InstantiatedProgram {
+            mod_id,
+            table_slots,
+        })
+    }
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    {
+        let native = match crate::clif_emit::compile_clif_module(&compiled.clif, false) {
+            Ok(m) => m,
+            Err(msg) => {
+                rt.throw_range_error(&format!("Failed to compile native JS module: {msg}"));
+                return Err(JsThrow);
+            }
+        };
+        let base = native.arena.base();
+        let mut table_slots = Vec::with_capacity(native.export_offsets.len());
+        for &off in &native.export_offsets {
+            // SAFETY: `off.0` is an in-bounds function entry offset returned by `compile_clif_module`.
+            let ptr = unsafe { base.add(off.0) };
+            table_slots.push(rt.alloc_func_table_slot(ptr));
+        }
+        Ok(InstantiatedProgram {
+            mod_id: next_native_mod_id(),
+            table_slots,
+            native_code: Some(native.arena),
+            clif_module: keep_clif.then(|| compiled.clif.clone()),
+        })
+    }
+}
+
 fn instantiate_and_run_compiled(
     rt: &mut Runtime,
     script_id: u32,
@@ -88,24 +167,11 @@ fn instantiate_and_run_compiled(
     env: Option<GcRef>,
     mod_ctx: ScriptModuleContext,
 ) -> JsResult<JsValue> {
-    let mod_id = match host_module_compile_with_gc_retry(rt, &compiled.wasm) {
-        Ok(id) => id,
-        Err(rc) => {
-            rt.throw_range_error(&format!(
-                "Failed to compile generated WebAssembly module (status {rc})"
-            ));
-            return Err(JsThrow);
-        }
-    };
-
-    let mut table_slots = vec![0u32; compiled.num_exports as usize];
-    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
-        let _ = host_module_unload(mod_id);
-        rt.throw_range_error(&format!(
-            "Failed to instantiate generated WebAssembly module (status {rc})"
-        ));
-        return Err(JsThrow);
-    }
+    let single_func_only = compiled.funcs.len() == 1 && compiled.lazy_funcs.is_empty();
+    let code_size = compiled.code_size();
+    let inst = instantiate_compiled_program(rt, &compiled, !single_func_only)?;
+    let mod_id = inst.mod_id;
+    let table_slots = inst.table_slots;
 
     let funcs: Vec<CompiledFuncMeta> = compiled
         .funcs
@@ -196,21 +262,17 @@ fn instantiate_and_run_compiled(
             sid
         })
         .collect();
-    let single_func_only = funcs.len() == 1 && compiled.lazy_funcs.is_empty();
     let lazy_source = if compiled.lazy_funcs.is_empty() {
         None
     } else {
         lazy_source
     };
-    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
+    let wasm_bytes = code_size.min(u32::MAX as usize) as u32;
     let (hotness, tier_up_threshold) = if single_func_only {
         (u32::MAX, u32::MAX)
     } else {
         rt.inc_unoptimized_scripts();
-        (
-            0,
-            compute_tier_up_threshold(funcs.len(), compiled.wasm.len()),
-        )
+        (0, compute_tier_up_threshold(funcs.len(), code_size))
     };
     let entry_slot = funcs[0].table_slot;
     let ic_count = compiled.prop_ic_count as usize;
@@ -239,6 +301,16 @@ fn instantiate_and_run_compiled(
             lazy_source,
             lazy_funcs: compiled.lazy_funcs,
             is_delazified: false,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            native_code: inst.native_code,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            retired_arenas: Vec::new(),
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            clif_module: inst.clif_module,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            export_slots: table_slots,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            tier2_pending: None,
         },
     );
 
@@ -247,6 +319,7 @@ fn instantiate_and_run_compiled(
     // If the script defined zero nested functions/closures, its entry function
     // can never escape; unload immediately to recycle table slots & quotas.
     if single_func_only {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
         let _ = host_module_unload(mod_id);
         let _ = rt.unregister_script(script_id);
     }
@@ -442,24 +515,10 @@ pub fn delazify_function(
         }
     };
 
-    let mod_id = match host_module_compile_with_gc_retry(rt, &compiled.wasm) {
-        Ok(id) => id,
-        Err(rc) => {
-            rt.throw_range_error(&format!(
-                "Failed to compile delazified WebAssembly module (status {rc})"
-            ));
-            return Err(JsThrow);
-        }
-    };
-
-    let mut table_slots = vec![0u32; compiled.num_exports as usize];
-    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
-        let _ = host_module_unload(mod_id);
-        rt.throw_range_error(&format!(
-            "Failed to instantiate delazified WebAssembly module (status {rc})"
-        ));
-        return Err(JsThrow);
-    }
+    let code_size = compiled.code_size();
+    let inst = instantiate_compiled_program(rt, &compiled, true)?;
+    let mod_id = inst.mod_id;
+    let table_slots = inst.table_slots;
 
     let funcs: Vec<CompiledFuncMeta> = compiled
         .funcs
@@ -543,8 +602,8 @@ pub fn delazify_function(
     } else {
         Some(src)
     };
-    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
-    let tier_up_threshold = compute_tier_up_threshold(funcs.len(), compiled.wasm.len());
+    let wasm_bytes = code_size.min(u32::MAX as usize) as u32;
+    let tier_up_threshold = compute_tier_up_threshold(funcs.len(), code_size);
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
     rt.register_script(
@@ -572,6 +631,16 @@ pub fn delazify_function(
             lazy_source: child_lazy_source,
             lazy_funcs: compiled.lazy_funcs,
             is_delazified: true,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            native_code: inst.native_code,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            retired_arenas: Vec::new(),
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            clif_module: inst.clif_module,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            export_slots: table_slots,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            tier2_pending: None,
         },
     );
 
@@ -742,6 +811,16 @@ pub fn eval_precompiled_script(
             lazy_source: None,
             lazy_funcs: Vec::new(),
             is_delazified: false,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            native_code: None,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            retired_arenas: Vec::new(),
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            clif_module: None,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            export_slots: Vec::new(),
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            tier2_pending: None,
         },
     );
 
@@ -917,23 +996,10 @@ pub fn compile_and_instantiate_module(
         }
     };
 
-    let mod_id = match host_module_compile_with_gc_retry(rt, &compiled.wasm) {
-        Ok(id) => id,
-        Err(rc) => {
-            rt.throw_range_error(&format!(
-                "Failed to compile generated WebAssembly module (status {rc})"
-            ));
-            return Err(JsThrow);
-        }
-    };
-    let mut table_slots = vec![0u32; compiled.num_exports as usize];
-    if let Err(rc) = host_module_instantiate(mod_id, &mut table_slots) {
-        let _ = host_module_unload(mod_id);
-        rt.throw_range_error(&format!(
-            "Failed to instantiate generated WebAssembly module (status {rc})"
-        ));
-        return Err(JsThrow);
-    }
+    let code_size = compiled.code_size();
+    let inst = instantiate_compiled_program(rt, &compiled, true)?;
+    let mod_id = inst.mod_id;
+    let table_slots = inst.table_slots;
 
     let funcs: Vec<CompiledFuncMeta> = compiled
         .funcs
@@ -1003,8 +1069,8 @@ pub fn compile_and_instantiate_module(
         .collect();
     let init_slot = funcs[0].table_slot;
     let entry_slot = funcs[1].table_slot;
-    let wasm_bytes = compiled.wasm.len().min(u32::MAX as usize) as u32;
-    let tier_up_threshold = compute_tier_up_threshold(funcs.len(), compiled.wasm.len());
+    let wasm_bytes = code_size.min(u32::MAX as usize) as u32;
+    let tier_up_threshold = compute_tier_up_threshold(funcs.len(), code_size);
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
     rt.register_script(
@@ -1039,6 +1105,16 @@ pub fn compile_and_instantiate_module(
             },
             lazy_funcs: compiled.lazy_funcs,
             is_delazified: false,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            native_code: inst.native_code,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            retired_arenas: Vec::new(),
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            clif_module: inst.clif_module,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            export_slots: table_slots,
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            tier2_pending: None,
         },
     );
     Ok((script_id, init_slot, entry_slot))

@@ -265,7 +265,6 @@ impl Runtime {
         // Direct register-ABI fast path for compiled JS callbacks invoked from
         // native builtins (e.g. `Array.prototype.{map,filter,forEach,reduce}`,
         // `Promise` microtask reactions) once Tier-2 promotion has completed.
-        #[cfg(target_arch = "wasm32")]
         if self.fast_call_disabled == 0
             && self.call_depth < MAX_CALL_DEPTH
             && let ObjectKind::Function(JsFunction::Compiled(cf)) =
@@ -279,6 +278,10 @@ impl Runtime {
             let fast_table_slot = cf.fast_table_slot;
             let fast_arity = cf.fast_arity;
             let env_raw = cf.env_raw;
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            if !self.pending_tier2_scripts.is_empty() {
+                self.poll_pending_tier2();
+            }
             let saved_sp = self.shadow.sp();
             self.root_push(callee)?;
             let a0 = args
@@ -290,7 +293,7 @@ impl Runtime {
             let a2 = args.get(2).copied().unwrap_or(JsValue::UNDEFINED).to_bits();
             self.push_active_script(script_id);
             self.call_depth += 1;
-            let rt_ptr = self as *mut Runtime as usize as u32;
+            let rt_ptr = self as *mut Runtime as usize;
             // SAFETY: `fast_table_slot` was produced by the compiler for `fast_arity`,
             // `script_id` is pinned on `active_scripts`, `callee` is rooted on
             // `shadow`, and `rt_ptr` points to this live `Runtime`.
@@ -1207,7 +1210,6 @@ impl Runtime {
             return 1;
         };
 
-        #[cfg(target_arch = "wasm32")]
         if self.fast_call_disabled == 0
             && cf.fast_table_slot != u32::MAX
             && cf.fast_arity <= 3
@@ -1215,6 +1217,10 @@ impl Runtime {
             && (cf.flags & crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK) == 0
             && self.is_script_fast_ok(cf.script_id)
         {
+            #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+            if !self.pending_tier2_scripts.is_empty() {
+                self.poll_pending_tier2();
+            }
             let a0 = if argc >= 1 {
                 self.shadow.get(args_base as usize).to_bits()
             } else {
@@ -1235,7 +1241,7 @@ impl Runtime {
                 self.push_active_script(cf.script_id);
             }
             self.call_depth += 1;
-            let rt_ptr = (self as *mut Runtime) as usize as u32;
+            let rt_ptr = (self as *mut Runtime) as usize;
             // SAFETY: `cf.fast_table_slot` is a validated fast-ABI slot with arity
             // `cf.fast_arity`, `callee_slot`, `inst_slot`, and `args_base..+argc` are
             // rooted on `self.shadow`, and `rt_ptr` points to this live `Runtime`.
@@ -1277,7 +1283,7 @@ impl Runtime {
             self.push_active_script(cf.script_id);
         }
         self.call_depth += 1;
-        let rt_ptr = (self as *mut Runtime) as usize as u32;
+        let rt_ptr = (self as *mut Runtime) as usize;
         // SAFETY: `rt_ptr` points to this live `Runtime`, `cf.table_slot` is a
         // validated compiled JS function, and `callee_slot` (plus its captured `env`),
         // `inst_slot`, `ret_slot`, and `args_base..args_base+argc` are all rooted on

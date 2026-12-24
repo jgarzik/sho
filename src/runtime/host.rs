@@ -1263,4 +1263,47 @@ impl Store {
         self.collect_gc();
         self.gc.live_host_extern_ids()
     }
+
+    /// Returns the `(params, results)` signature of a function handle in this store.
+    pub fn func_sig(&self, h: FuncHandle) -> Option<(Vec<ValType>, Vec<ValType>)> {
+        if h.store_id != self.id {
+            return None;
+        }
+        let entry = self.funcs.get(h.id as usize)?;
+        Some((entry.ty.params.clone(), entry.ty.results.clone()))
+    }
+
+    /// Returns the fixed virtual base pointer and committed byte length of a
+    /// live linear memory handle without forming a whole-memory slice borrow.
+    pub fn memory_raw_parts(&self, h: MemoryHandle) -> Option<(*mut u8, usize)> {
+        if h.store_id != self.id {
+            return None;
+        }
+        let entry = self.memories.get(h.id as usize)?;
+        if entry.released {
+            return None;
+        }
+        Some((entry.mem.base_ptr(), entry.mem.byte_len()))
+    }
+
+    /// Resolves a raw `Val::FuncRef(Some(raw_id))` index into a typed [`FuncHandle`].
+    pub fn func_handle_from_raw(&self, raw_id: u32) -> Option<FuncHandle> {
+        if (raw_id as usize) < self.funcs.len() {
+            Some(FuncHandle {
+                store_id: self.id,
+                id: raw_id,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the raw `Val::FuncRef` index for a [`FuncHandle`] owned by this store.
+    pub fn func_raw_id(&self, h: FuncHandle) -> Option<u32> {
+        if h.store_id == self.id && (h.id as usize) < self.funcs.len() {
+            Some(h.id)
+        } else {
+            None
+        }
+    }
 }

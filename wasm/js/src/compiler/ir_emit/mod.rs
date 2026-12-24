@@ -1815,8 +1815,7 @@ mod tests {
         let prog = parse_program(src, false).unwrap_or_else(|e| panic!("{label} parse: {e:?}"));
         compile_program_portable(0, &prog)
             .unwrap_or_else(|e| panic!("{label} compile: {e:?}"))
-            .wasm
-            .len()
+            .code_size()
     }
 
     #[test]
@@ -1857,8 +1856,27 @@ mod tests {
     }
 
     /// Reads `num_slots` from the `i32.const <num_slots>; local.set 18`
+    /// prologue of the first suspendable function.
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    fn first_gen_num_slots(compiled: &crate::compiler::CompiledProgram) -> u32 {
+        for f in &compiled.clif.funcs {
+            if let [
+                crate::clif_ir::ClifOp::I32Const(val),
+                crate::clif_ir::ClifOp::LocalSet(18),
+                ..,
+            ] = f.ops.as_slice()
+            {
+                return *val as u32;
+            }
+        }
+        panic!("no suspendable function prologue found in ClifModule");
+    }
+
+    /// Reads `num_slots` from the `i32.const <num_slots>; local.set 18`
     /// prologue of the first suspendable function in `wasm`.
-    fn first_gen_num_slots(wasm: &[u8]) -> u32 {
+    #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+    fn first_gen_num_slots(compiled: &crate::compiler::CompiledProgram) -> u32 {
+        let wasm = &compiled.wasm;
         // Scan code section (id = 10) function bodies for `0x41 <sleb128> 0x21 0x12`.
         let mut i = 8usize;
         while i < wasm.len() {
@@ -1896,6 +1914,7 @@ mod tests {
         panic!("no suspendable function prologue found in WASM module");
     }
 
+    #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
     fn read_uleb(bytes: &[u8]) -> (u64, usize) {
         let mut res = 0u64;
         let mut shift = 0u32;
@@ -1909,6 +1928,7 @@ mod tests {
         panic!("truncated uleb128");
     }
 
+    #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
     fn read_sleb(bytes: &[u8]) -> (i64, usize) {
         let mut res = 0i64;
         let mut shift = 0u32;
@@ -1937,7 +1957,7 @@ mod tests {
             format!("(function(){{ let c = 3; async function f(n){{ {body} }} return f; }})();");
         let prog = parse_program(&src_async, false).expect("parse async");
         let slots_async =
-            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile").wasm);
+            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile"));
         assert!(
             slots_async <= 460,
             "async frame bloated to {slots_async} slots (expected <= 460)"
@@ -1952,7 +1972,7 @@ mod tests {
         let src_switch = format!("function* g(x){{ switch(x){{ {cases} }} }}");
         let prog = parse_program(&src_switch, false).expect("parse switch");
         let slots_switch =
-            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile").wasm);
+            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile"));
         assert!(
             slots_switch <= 75,
             "generator switch frame bloated to {slots_switch} slots (expected <= 75)"
@@ -1967,8 +1987,7 @@ mod tests {
         let src_neg =
             format!("(function(){{ let c = 5; function* g(){{ {negs} }} return g; }})();");
         let prog = parse_program(&src_neg, false).expect("parse neg");
-        let slots_neg =
-            first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile").wasm);
+        let slots_neg = first_gen_num_slots(&compile_program_portable(0, &prog).expect("compile"));
         assert!(
             slots_neg <= 60,
             "generator unary neg frame bloated to {slots_neg} slots (expected <= 60)"

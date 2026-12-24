@@ -321,6 +321,31 @@ impl CompiledModule {
         }
     }
 
+    /// Returns the number of declared imports in this module.
+    #[inline]
+    pub fn import_count(&self) -> usize {
+        self.validated().map_or(0, |v| v.module().imports.len())
+    }
+
+    /// Returns `(module, name)` for declared import `imp_idx`.
+    #[inline]
+    pub fn import_name(&self, imp_idx: usize) -> Option<(&str, &str)> {
+        let imp = self.validated()?.module().imports.get(imp_idx)?;
+        Some((imp.module.as_str(), imp.name.as_str()))
+    }
+
+    /// Returns `(params, results)` for declared function import `imp_idx`.
+    #[inline]
+    pub fn import_func_sig(&self, imp_idx: usize) -> Option<(Vec<ValType>, Vec<ValType>)> {
+        let m = self.validated()?.module();
+        let imp = m.imports.get(imp_idx)?;
+        let crate::binary::ImportDesc::Func(tidx) = imp.desc else {
+            return None;
+        };
+        let ft = m.func_type(tidx)?;
+        Some((ft.params.clone(), ft.results.clone()))
+    }
+
     /// Returns `true` if this module is backed by a compile-time static ELF
     /// `.text`/`.rodata` artifact rather than a runtime JIT `mmap`.
     #[inline]

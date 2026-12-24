@@ -1450,8 +1450,7 @@ pub(super) fn build_fast_abi_thunk(
         b.local_get(P_ARGC);
         b.i32_const(i as i32);
         b.i32_gt_u();
-        b.op(0x04); // if (result i64)
-        b.op(0x7E);
+        b.if_i64();
         b.local_get(l_sbase);
         b.local_get(P_ARGS);
         if i > 0 {

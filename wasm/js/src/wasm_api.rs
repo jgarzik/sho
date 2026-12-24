@@ -8,12 +8,11 @@ use crate::builtins::{
 use crate::gc::{ArrayBufferData, JsFunction, JsObject, ObjectKind, PropertyAttrs, WasmFn};
 use crate::host::{
     HostModuleCallError, HostModuleVal, HostWasmExport, HostWasmImport, HostWasmImportKind,
-    decode_host_module_val, encode_host_module_val, host_module_call, host_module_compile,
-    host_module_unload, host_wasm_func_sig, host_wasm_global_get, host_wasm_global_new,
-    host_wasm_global_set, host_wasm_instantiate, host_wasm_mem_grow, host_wasm_mem_new,
-    host_wasm_mem_read, host_wasm_mem_size, host_wasm_mem_write, host_wasm_res_free,
-    host_wasm_table_get, host_wasm_table_grow, host_wasm_table_new, host_wasm_table_set,
-    host_wasm_table_size,
+    host_module_call, host_module_compile, host_module_unload, host_wasm_func_sig,
+    host_wasm_global_get, host_wasm_global_new, host_wasm_global_set, host_wasm_instantiate,
+    host_wasm_mem_grow, host_wasm_mem_new, host_wasm_mem_read, host_wasm_mem_size,
+    host_wasm_mem_write, host_wasm_res_free, host_wasm_table_get, host_wasm_table_grow,
+    host_wasm_table_new, host_wasm_table_set, host_wasm_table_size,
 };
 use crate::intern::{SYM_LENGTH, SYM_MESSAGE, SYM_NAME, SYM_VALUE};
 use crate::runtime::Runtime;
@@ -364,7 +363,7 @@ fn extract_buffer_source(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
                 rt.throw_type_error("ArrayBuffer is detached");
                 return Err(JsThrow);
             }
-            Ok(ab.data.clone())
+            Ok(ab.data.to_vec())
         }
         ObjectKind::DataView(dv) => {
             let Some(len) = crate::typed_array::data_view_live_byte_len(&rt.heap, **dv) else {
@@ -1061,7 +1060,7 @@ fn alloc_wasm_mem_bytes(
     })
 }
 
-fn alloc_wasm_ab(rt: &mut Runtime, data: Vec<u8>, wasm_memory: Option<GcRef>) -> GcRef {
+fn alloc_wasm_ab(rt: &mut Runtime, data: crate::gc::AbBytes, wasm_memory: Option<GcRef>) -> GcRef {
     let max_byte_length = data.len();
     let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
@@ -1072,6 +1071,29 @@ fn alloc_wasm_ab(rt: &mut Runtime, data: Vec<u8>, wasm_memory: Option<GcRef>) ->
         wasm_memory,
     }));
     rt.heap.alloc_object(ab)
+}
+
+fn alloc_wasm_mem_ab_for_host(
+    rt: &mut Runtime,
+    host_id: u32,
+    byte_len: usize,
+    wasm_memory: Option<GcRef>,
+) -> JsResult<GcRef> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((ptr, len)) = crate::native_wasm::host_wasm_mem_raw_parts(host_id) {
+        return Ok(alloc_wasm_ab(
+            rt,
+            crate::gc::AbBytes::External { ptr, len },
+            wasm_memory,
+        ));
+    }
+    let mut data = alloc_wasm_mem_bytes(rt, byte_len, wasm_memory)?;
+    read_host_mem_checked(rt, host_id, &mut data)?;
+    Ok(alloc_wasm_ab(
+        rt,
+        crate::gc::AbBytes::Owned(data),
+        wasm_memory,
+    ))
 }
 
 fn read_host_mem_checked(rt: &mut Runtime, host_id: u32, dst: &mut [u8]) -> JsResult<()> {
@@ -1087,6 +1109,7 @@ fn sync_single_memory_to_host_raw(rt: &Runtime, mem_ref: GcRef) -> Result<(), i3
         && let Some(hid) = m.host_id
         && let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(m.buffer).kind
         && !ab.detached
+        && !ab.data.is_external()
         && !ab.data.is_empty()
     {
         return host_wasm_mem_write(hid, 0, &ab.data);
@@ -1114,18 +1137,18 @@ fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()
     let byte_len = (cur_pages as usize).saturating_mul(65536);
     if cur_pages != old_pages {
         if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind {
-            (ab.detached, ab.wasm_memory, ab.data) = (true, None, Vec::new());
+            (ab.detached, ab.wasm_memory, ab.data) = (true, None, crate::gc::AbBytes::default());
         }
         rt.heap.sync_typed_array_views(old_buf);
-        let mut data = alloc_wasm_mem_bytes(rt, byte_len, Some(mem_ref))?;
-        read_host_mem_checked(rt, hid, &mut data)?;
-        let new_buf = alloc_wasm_ab(rt, data, Some(mem_ref));
+        let new_buf = alloc_wasm_mem_ab_for_host(rt, hid, byte_len, Some(mem_ref))?;
         if let ObjectKind::WasmMemory(m) = &mut rt.heap.get_object_mut(mem_ref).kind {
             (m.pages, m.buffer) = (cur_pages, new_buf);
         }
     } else if byte_len > 0 {
         let failed = match &mut rt.heap.get_object_mut(old_buf).kind {
-            ObjectKind::ArrayBuffer(ab) if !ab.detached && ab.data.len() == byte_len => {
+            ObjectKind::ArrayBuffer(ab)
+                if !ab.detached && !ab.data.is_external() && ab.data.len() == byte_len =>
+            {
                 host_wasm_mem_read(hid, 0, &mut ab.data).is_err()
             }
             _ => false,
@@ -1172,9 +1195,7 @@ fn wrap_host_memory(rt: &mut Runtime, host_id: u32, maximum: Option<u32>) -> JsR
     }
     let pages = host_wasm_mem_size(host_id).unwrap_or(0);
     let byte_len = (pages as usize).saturating_mul(65536);
-    let mut data = alloc_wasm_mem_bytes(rt, byte_len, None)?;
-    read_host_mem_checked(rt, host_id, &mut data)?;
-    let buf_ref = alloc_wasm_ab(rt, data, None);
+    let buf_ref = alloc_wasm_mem_ab_for_host(rt, host_id, byte_len, None)?;
     let mut mem = JsObject::new_ordinary(Some(rt.intrinsics.wasm_memory_proto));
     mem.kind = ObjectKind::WasmMemory(Box::new(WasmMemoryData {
         host_id: Some(host_id),
@@ -1229,92 +1250,59 @@ fn wrap_host_global(rt: &mut Runtime, host_id: u32, val_type: WasmValType, mutab
     g_ref
 }
 
-/// Re-entrant trampoline invoked by `shoken` when user WebAssembly calls a
-/// JS function supplied via `WebAssembly.Instance(..., importObject)`.
-pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {
+pub fn invoke_js_import_native(
+    cb_id: u32,
+    raw_args: &[HostModuleVal],
+) -> Option<Vec<HostModuleVal>> {
     let rt_ptr = ACTIVE_WASM_RT.with(|c| c.get());
-    if rt_ptr.is_null() || buf_ptr == 0 || buf_len < 8 {
-        return -1;
+    if rt_ptr.is_null() {
+        return None;
     }
     // SAFETY: `ActiveWasmRtGuard` guarantees `rt_ptr` points to the exclusively
-    // borrowed `Runtime` suspended inside the synchronous host call on this
-    // single-threaded `wasm32` guest stack.
+    // borrowed `Runtime` suspended inside the synchronous host call on this thread.
     let rt: &mut Runtime = unsafe { &mut *rt_ptr };
-    let Some((cb_fn, sig)) = rt.wasm_import_callbacks.get(&cb_id).cloned() else {
-        return -1;
-    };
-    // SAFETY: `shoken` invoked this JS import trampoline with `buf_ptr` and
-    // `buf_len` pointing to an initialized buffer in guest linear memory.
-    let wire_in: Vec<u8> = unsafe {
-        std::slice::from_raw_parts(buf_ptr as usize as *const u8, buf_len as usize).to_vec()
-    };
-    let argc = u32::from_le_bytes(wire_in[0..4].try_into().unwrap()) as usize;
-    let retc = u32::from_le_bytes(wire_in[4..8].try_into().unwrap()) as usize;
-    if 8 + argc.max(retc) * 16 > wire_in.len() {
-        return -1;
-    }
-
-    let mut raw_args = Vec::with_capacity(argc);
-    for i in 0..argc {
-        let Some(hv) = decode_host_module_val(&wire_in[8 + i * 16..8 + (i + 1) * 16]) else {
-            return -1;
-        };
-        raw_args.push(hv);
-    }
-
-    // Pin incoming `externref` handles across memory sync and argument
-    // unmarshaling so GC triggered by `alloc_bigint` / `synthesize_funcref_wrapper`
-    // or memory resize cannot reclaim an argument before it is rooted.
+    let (cb_fn, sig) = rt.wasm_import_callbacks.get(&cb_id).cloned()?;
     let arg_pins_base = rt.wasm_externref_pins.len();
-    for hv in &raw_args {
+    for hv in raw_args {
         if let HostModuleVal::ExternRef(Some(h)) = *hv {
             rt.wasm_externref_pins.push(h);
         }
     }
-
-    // Pull host memory updates so the JS callback sees writes Wasm just made.
     if sync_all_wasm_memories_from_host(rt).is_err() {
         rt.wasm_externref_pins.truncate(arg_pins_base);
         rt.wasm_import_threw = true;
-        return -1;
+        return None;
     }
-
     let saved = rt.shadow.sp();
     if rt.try_root_push(cb_fn).is_none() {
         rt.wasm_externref_pins.truncate(arg_pins_base);
-        return -1;
+        return None;
     }
-    let mut js_args = Vec::with_capacity(argc);
-    for hv in raw_args {
+    let mut js_args = Vec::with_capacity(raw_args.len());
+    for &hv in raw_args {
         let jv = unmarshal_wasm_val(rt, hv);
         if rt.try_root_push(jv).is_none() {
             rt.wasm_externref_pins.truncate(arg_pins_base);
             rt.shadow.pop_to(saved);
-            return -1;
+            return None;
         }
         js_args.push(jv);
     }
     rt.wasm_externref_pins.truncate(arg_pins_base);
-
-    let call_res = rt.call_value(cb_fn, JsValue::UNDEFINED, &js_args);
-
-    let ret_val = match call_res {
+    let ret_val = match rt.call_value(cb_fn, JsValue::UNDEFINED, &js_args) {
         Ok(v) => v,
         Err(JsThrow) => {
-            // Flush any JS memory writes made before throwing, then preserve
-            // `rt.pending_exception` (including `throw undefined;`).
             flush_wasm_memories_best_effort(rt);
             rt.wasm_import_threw = true;
             rt.shadow.pop_to(saved);
-            return -1;
+            return None;
         }
     };
     if rt.try_root_push(ret_val).is_none() {
         flush_wasm_memories_best_effort(rt);
         rt.shadow.pop_to(saved);
-        return -1;
+        return None;
     }
-
     let saved_pins = rt.wasm_externref_pins.len();
     let encoded_rets: JsResult<Vec<HostModuleVal>> = match sig.results.len() {
         0 => Ok(Vec::new()),
@@ -1327,7 +1315,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
                     rt.wasm_import_threw = true;
                     rt.wasm_externref_pins.truncate(saved_pins);
                     rt.shadow.pop_to(saved);
-                    return -1;
+                    return None;
                 }
             };
             if rt.try_root_push(iter).is_none() || rt.try_root_push(next_fn).is_none() {
@@ -1336,7 +1324,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
                 rt.wasm_import_threw = true;
                 rt.wasm_externref_pins.truncate(saved_pins);
                 rt.shadow.pop_to(saved);
-                return -1;
+                return None;
             }
             let mut vals = Vec::with_capacity(n);
             let mut res = Ok(());
@@ -1378,31 +1366,18 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
         }
     };
     rt.shadow.pop_to(saved);
-
-    // Flush JS memory writes AFTER result conversion (generators / `valueOf`
-    // may write linear memory while producing results) and on error paths too.
     let Ok(host_rets) = encoded_rets else {
         flush_wasm_memories_best_effort(rt);
         rt.wasm_import_threw = true;
         rt.wasm_externref_pins.truncate(saved_pins);
-        return -1;
+        return None;
     };
     if sync_all_wasm_memories_to_host(rt).is_err() {
         rt.wasm_import_threw = true;
         rt.wasm_externref_pins.truncate(saved_pins);
-        return -1;
+        return None;
     }
-    // Note: in-flight returned `externref` pins remain pinned until the outer
-    // `call_wasm_export_fn` / `instantiate_wasm_module_obj` truncates
-    // `wasm_externref_pins` once the host returns control.
-    // SAFETY: `buf_ptr..buf_ptr+buf_len` is our allocated scratch buffer.
-    let wire_out =
-        unsafe { std::slice::from_raw_parts_mut(buf_ptr as usize as *mut u8, buf_len as usize) };
-    for (i, hv) in host_rets.into_iter().enumerate() {
-        let enc = encode_host_module_val(hv);
-        wire_out[8 + i * 16..8 + (i + 1) * 16].copy_from_slice(&enc);
-    }
-    0
+    Some(host_rets)
 }
 
 fn instantiate_wasm_module_obj(
@@ -2002,7 +1977,7 @@ pub fn wasm_module_custom_sections(
             let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
             let max_byte_length = data.len();
             ab_obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
-                data,
+                data: crate::gc::AbBytes::Owned(data),
                 max_byte_length,
                 resizable: false,
                 detached: false,
@@ -2056,7 +2031,6 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         return Err(JsThrow);
     }
     rt.maybe_gc();
-    let data = alloc_wasm_mem_bytes(rt, byte_len, None)?;
     let host_res = match host_wasm_mem_new(pages, maximum) {
         Err(-4) => {
             rt.gc_collect();
@@ -2065,7 +2039,12 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         other => other,
     };
     let host_id = host_alloc_or_fallback(rt, host_res, "Failed to allocate WebAssembly.Memory")?;
-    let buf_ref = alloc_wasm_ab(rt, data, None);
+    let buf_ref = if let Some(hid) = host_id {
+        alloc_wasm_mem_ab_for_host(rt, hid, byte_len, None)?
+    } else {
+        let data = alloc_wasm_mem_bytes(rt, byte_len, None)?;
+        alloc_wasm_ab(rt, crate::gc::AbBytes::Owned(data), None)
+    };
     let mut mem = JsObject::new_ordinary(Some(rt.intrinsics.wasm_memory_proto));
     mem.kind = ObjectKind::WasmMemory(Box::new(WasmMemoryData {
         host_id,
@@ -2166,25 +2145,46 @@ pub fn wasm_memory_grow(
         old_pages
     };
     let new_pages = old_pages.saturating_add(delta);
-    let mut data = match &mut rt.heap.get_object_mut(old_buf).kind {
+    let mut old_data = match &mut rt.heap.get_object_mut(old_buf).kind {
         ObjectKind::ArrayBuffer(ab) => {
             ab.detached = true;
             ab.wasm_memory = None;
             std::mem::take(&mut ab.data)
         }
-        _ => Vec::new(),
+        _ => crate::gc::AbBytes::default(),
     };
     rt.heap.sync_typed_array_views(old_buf);
     let new_bytes = (new_pages as usize).saturating_mul(65536);
-    if new_bytes > data.len() && data.try_reserve_exact(new_bytes - data.len()).is_err() {
-        rt.throw_range_error("WebAssembly.Memory.grow exceeds memory limit");
-        return Err(JsThrow);
-    }
-    data.resize(new_bytes, 0);
-    if let Some(hid) = host_id {
-        read_host_mem_checked(rt, hid, &mut data)?;
-    }
-    let new_buf = alloc_wasm_ab(rt, data, Some(r));
+    #[cfg(not(target_arch = "wasm32"))]
+    let new_buf = if let Some(hid) = host_id
+        && let Some((ptr, len)) = crate::native_wasm::host_wasm_mem_raw_parts(hid)
+    {
+        alloc_wasm_ab(rt, crate::gc::AbBytes::External { ptr, len }, Some(r))
+    } else {
+        let mut data = old_data.take_owned_vec();
+        if new_bytes > data.len() && data.try_reserve_exact(new_bytes - data.len()).is_err() {
+            rt.throw_range_error("WebAssembly.Memory.grow exceeds memory limit");
+            return Err(JsThrow);
+        }
+        data.resize(new_bytes, 0);
+        if let Some(hid) = host_id {
+            read_host_mem_checked(rt, hid, &mut data)?;
+        }
+        alloc_wasm_ab(rt, crate::gc::AbBytes::Owned(data), Some(r))
+    };
+    #[cfg(target_arch = "wasm32")]
+    let new_buf = {
+        let mut data = old_data.take_owned_vec();
+        if new_bytes > data.len() && data.try_reserve_exact(new_bytes - data.len()).is_err() {
+            rt.throw_range_error("WebAssembly.Memory.grow exceeds memory limit");
+            return Err(JsThrow);
+        }
+        data.resize(new_bytes, 0);
+        if let Some(hid) = host_id {
+            read_host_mem_checked(rt, hid, &mut data)?;
+        }
+        alloc_wasm_ab(rt, crate::gc::AbBytes::Owned(data), Some(r))
+    };
     if let ObjectKind::WasmMemory(m) = &mut rt.heap.get_object_mut(r).kind {
         m.pages = new_pages;
         m.buffer = new_buf;

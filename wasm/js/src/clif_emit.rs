@@ -1,0 +1,968 @@
+//! Direct x86-64-v3 Cranelift code generator for native `shomado-js`.
+//!
+//! Lowers [`ClifModule`] directly into W^X executable machine code inside a
+//! [`shoken::jit::CodeArena`] using `CallConv::SystemV`, bypassing WebAssembly
+//! binary encoding, decoding, and validation completely.
+
+use std::sync::Arc;
+
+use shoken::jit::cranelift_codegen::Context;
+use shoken::jit::cranelift_codegen::FinalizedRelocTarget;
+use shoken::jit::cranelift_codegen::binemit::Reloc;
+use shoken::jit::cranelift_codegen::control::ControlPlane;
+use shoken::jit::cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use shoken::jit::cranelift_codegen::ir::immediates::Ieee64;
+use shoken::jit::cranelift_codegen::ir::types::{F32, F64, I32, I64};
+use shoken::jit::cranelift_codegen::ir::{
+    AbiParam, Block, BlockArg, BlockCall, ExtFuncData, ExternalName, FuncRef, InstBuilder,
+    JumpTableData, MemFlagsData, SigRef, Signature, Type, UserExternalName, UserFuncName, Value,
+};
+use shoken::jit::cranelift_codegen::isa::CallConv;
+use shoken::jit::cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use shoken::jit::{CodeArena, CodeOffset, x86_64_v3_fast_isa, x86_64_v3_speed_isa};
+
+use crate::clif_ir::{ClifFunc, ClifModule, ClifOp};
+use crate::wasm_emit::{FuncSig, WasmType};
+
+/// Functions above this instruction count stay on `opt_level=none` even during
+/// Tier-2 optimization to avoid super-linear e-graph compilation latency.
+const LARGE_FUNC_FAST_OPT_OPS: usize = 32_768;
+
+/// Executable native x86-64-v3 machine code for one compiled JS module.
+#[derive(Debug)]
+pub struct NativeCompiledModule {
+    pub arena: Arc<CodeArena>,
+    /// Entry byte offsets inside `arena` for every exported function in export order.
+    pub export_offsets: Vec<CodeOffset>,
+}
+
+#[inline]
+fn clif_ty(ty: WasmType) -> Type {
+    match ty {
+        WasmType::I32 => I32,
+        WasmType::I64 => I64,
+        WasmType::F64 => F64,
+    }
+}
+
+fn build_signature(fs: &FuncSig) -> Signature {
+    let mut sig = Signature::new(CallConv::SystemV);
+    for &p in &fs.params {
+        sig.params.push(AbiParam::new(clif_ty(p)));
+    }
+    for &r in &fs.results {
+        sig.returns.push(AbiParam::new(clif_ty(r)));
+    }
+    sig
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlKind {
+    Func,
+    Block,
+    Loop,
+    If,
+}
+
+struct CtrlFrame {
+    kind: CtrlKind,
+    header_block: Block,
+    else_block: Option<Block>,
+    end_block: Block,
+    result_ty: Option<Type>,
+    stack_height: usize,
+    outer_unreachable: bool,
+    end_reachable: bool,
+    has_else: bool,
+}
+
+struct PendingReloc {
+    site_off: usize,
+    addend: i64,
+    target: RelocTarget,
+}
+
+enum RelocTarget {
+    DefinedFunc(u32),
+    LocalOffset(usize),
+}
+
+fn align_code(code: &mut Vec<u8>) {
+    let rem = code.len() & 15;
+    if rem != 0 {
+        code.resize(code.len() + (16 - rem), 0xCC);
+    }
+}
+
+/// Compiles `module` directly to x86-64-v3 W^X machine code via Cranelift.
+///
+/// When `opt_speed` is `false`, compiles with Tier-1 baseline (`opt_level=none`).
+/// When `opt_speed` is `true`, compiles with Tier-2 optimizing (`opt_level=speed`,
+/// falling back to `none` for monolithic functions above [`LARGE_FUNC_FAST_OPT_OPS`]).
+pub fn compile_clif_module(
+    module: &ClifModule,
+    opt_speed: bool,
+) -> Result<NativeCompiledModule, String> {
+    let fast_isa = x86_64_v3_fast_isa().map_err(|e| format!("fast ISA init failed: {e}"))?;
+    let speed_isa = if opt_speed {
+        x86_64_v3_speed_isa().map_err(|e| format!("speed ISA init failed: {e}"))?
+    } else {
+        fast_isa
+    };
+
+    let mut code = Vec::with_capacity(4096.max(module.total_ops() * 8));
+    let mut func_offsets = vec![0usize; module.funcs.len()];
+    let mut relocs = Vec::new();
+    let mut ctx = Context::new();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut ctrl_plane = ControlPlane::default();
+
+    for (def_idx, func) in module.funcs.iter().enumerate() {
+        ctx.clear();
+        let sig = &module.types[func.type_idx as usize];
+        ctx.func.signature = build_signature(sig);
+        ctx.func.name = UserFuncName::user(0, def_idx as u32);
+
+        let isa = if opt_speed && func.ops.len() <= LARGE_FUNC_FAST_OPT_OPS {
+            speed_isa
+        } else {
+            fast_isa
+        };
+
+        translate_func(
+            module,
+            func,
+            sig,
+            &mut ctx,
+            &mut fb_ctx,
+            isa.frontend_config(),
+        )?;
+
+        align_code(&mut code);
+        let base_off = code.len();
+        func_offsets[def_idx] = base_off;
+
+        ctx.compile(isa, &mut ctrl_plane)
+            .map_err(|e| format!("cranelift compile failed for fn {def_idx}: {e:?}"))?;
+        let compiled = ctx
+            .compiled_code()
+            .expect("compiled_code populated after compile");
+        code.extend_from_slice(compiled.code_buffer());
+
+        for r in compiled.buffer.relocs() {
+            if !matches!(r.kind, Reloc::X86CallPCRel4 | Reloc::X86PCRel4) {
+                return Err(format!("unsupported Cranelift relocation: {:?}", r.kind));
+            }
+            let target = match &r.target {
+                FinalizedRelocTarget::ExternalName(ExternalName::User(name_ref)) => {
+                    let uname = &ctx.func.params.user_named_funcs()[*name_ref];
+                    RelocTarget::DefinedFunc(uname.index)
+                }
+                FinalizedRelocTarget::Func(local_off) => {
+                    RelocTarget::LocalOffset(base_off + (*local_off as usize))
+                }
+                other => {
+                    return Err(format!("unexpected Cranelift reloc target: {other:?}"));
+                }
+            };
+            relocs.push(PendingReloc {
+                site_off: base_off + (r.offset as usize),
+                addend: r.addend,
+                target,
+            });
+        }
+    }
+
+    for r in relocs {
+        let target_off = match r.target {
+            RelocTarget::DefinedFunc(idx) => func_offsets[idx as usize],
+            RelocTarget::LocalOffset(off) => off,
+        };
+        let disp = (target_off as i64)
+            .wrapping_add(r.addend)
+            .wrapping_sub(r.site_off as i64);
+        let disp32 = i32::try_from(disp)
+            .map_err(|_| format!("PC-relative call relocation overflow: {disp}"))?;
+        code[r.site_off..r.site_off + 4].copy_from_slice(&disp32.to_le_bytes());
+    }
+
+    if code.is_empty() {
+        code.push(0xC3);
+    }
+    let arena = Arc::new(
+        CodeArena::publish(&code).map_err(|e| format!("CodeArena publish failed: {e:?}"))?,
+    );
+    let mut export_offsets = Vec::new();
+    for (def_idx, func) in module.funcs.iter().enumerate() {
+        if !func.export_name.is_empty() {
+            export_offsets.push(CodeOffset(func_offsets[def_idx]));
+        }
+    }
+
+    Ok(NativeCompiledModule {
+        arena,
+        export_offsets,
+    })
+}
+
+fn translate_func(
+    module: &ClifModule,
+    func: &ClifFunc,
+    sig: &FuncSig,
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    frontend_config: shoken::jit::cranelift_codegen::isa::TargetFrontendConfig,
+) -> Result<(), String> {
+    let sig_refs: Vec<SigRef> = module
+        .types
+        .iter()
+        .map(|t| ctx.func.import_signature(build_signature(t)))
+        .collect();
+    let mut defined_func_refs: Vec<Option<FuncRef>> = vec![None; module.funcs.len()];
+
+    let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    let entry_block = builder.create_block();
+    builder.append_block_params_for_function_params(entry_block);
+    builder.switch_to_block(entry_block);
+    builder.seal_block(entry_block);
+
+    let total_locals = sig.params.len() + func.locals.len();
+    let mut vars: Vec<Variable> = Vec::with_capacity(total_locals);
+    for (i, &pt) in sig.params.iter().enumerate() {
+        let var = builder.declare_var(clif_ty(pt));
+        let pval = builder.block_params(entry_block)[i];
+        builder.def_var(var, pval);
+        vars.push(var);
+    }
+    for &lt in &func.locals {
+        let cty = clif_ty(lt);
+        let var = builder.declare_var(cty);
+        let zero = match cty {
+            I32 => builder.ins().iconst(I32, 0),
+            I64 => builder.ins().iconst(I64, 0),
+            F64 => builder.ins().f64const(Ieee64::with_bits(0)),
+            _ => unreachable!(),
+        };
+        builder.def_var(var, zero);
+        vars.push(var);
+    }
+
+    let func_ret_ty = sig.results.first().copied().map(clif_ty);
+    let func_exit_block = builder.create_block();
+    if let Some(rty) = func_ret_ty {
+        builder.append_block_param(func_exit_block, rty);
+    }
+
+    let mut ctrls: Vec<CtrlFrame> = vec![CtrlFrame {
+        kind: CtrlKind::Func,
+        header_block: entry_block,
+        else_block: None,
+        end_block: func_exit_block,
+        result_ty: func_ret_ty,
+        stack_height: 0,
+        outer_unreachable: false,
+        end_reachable: false,
+        has_else: false,
+    }];
+    let mut stack: Vec<Value> = Vec::with_capacity(32);
+    let mut unreachable = false;
+    let flags = MemFlagsData::new();
+
+    for op in &func.ops {
+        if unreachable {
+            match op {
+                ClifOp::BlockVoid => {
+                    let b = builder.create_block();
+                    ctrls.push(CtrlFrame {
+                        kind: CtrlKind::Block,
+                        header_block: b,
+                        else_block: None,
+                        end_block: b,
+                        result_ty: None,
+                        stack_height: stack.len(),
+                        outer_unreachable: true,
+                        end_reachable: false,
+                        has_else: false,
+                    });
+                }
+                ClifOp::LoopVoid => {
+                    let b = builder.create_block();
+                    ctrls.push(CtrlFrame {
+                        kind: CtrlKind::Loop,
+                        header_block: b,
+                        else_block: None,
+                        end_block: b,
+                        result_ty: None,
+                        stack_height: stack.len(),
+                        outer_unreachable: true,
+                        end_reachable: false,
+                        has_else: false,
+                    });
+                }
+                ClifOp::IfVoid | ClifOp::IfI32 | ClifOp::IfI64 | ClifOp::IfF64 => {
+                    let b = builder.create_block();
+                    let rty = match op {
+                        ClifOp::IfI32 => Some(I32),
+                        ClifOp::IfI64 => Some(I64),
+                        ClifOp::IfF64 => Some(F64),
+                        _ => None,
+                    };
+                    ctrls.push(CtrlFrame {
+                        kind: CtrlKind::If,
+                        header_block: b,
+                        else_block: None,
+                        end_block: b,
+                        result_ty: rty,
+                        stack_height: stack.len(),
+                        outer_unreachable: true,
+                        end_reachable: false,
+                        has_else: false,
+                    });
+                }
+                ClifOp::Else => {
+                    let frame = ctrls.last_mut().expect("else without if");
+                    if !frame.outer_unreachable {
+                        frame.has_else = true;
+                        let else_b = frame.else_block.take().expect("else block missing");
+                        builder.switch_to_block(else_b);
+                        builder.seal_block(else_b);
+                        stack.truncate(frame.stack_height);
+                        unreachable = false;
+                    }
+                }
+                ClifOp::End => {
+                    let frame = ctrls.pop().expect("end without block");
+                    if !frame.outer_unreachable {
+                        if frame.kind == CtrlKind::If
+                            && !frame.has_else
+                            && let Some(else_b) = frame.else_block
+                        {
+                            builder.switch_to_block(else_b);
+                            builder.seal_block(else_b);
+                            builder.ins().jump(frame.end_block, &[]);
+                            builder.seal_block(frame.end_block);
+                            builder.switch_to_block(frame.end_block);
+                            stack.truncate(frame.stack_height);
+                            unreachable = false;
+                            continue;
+                        }
+                        if frame.kind == CtrlKind::Loop {
+                            builder.seal_block(frame.header_block);
+                        }
+                        builder.seal_block(frame.end_block);
+                        stack.truncate(frame.stack_height);
+                        if frame.end_reachable {
+                            builder.switch_to_block(frame.end_block);
+                            if frame.result_ty.is_some() {
+                                stack.push(builder.block_params(frame.end_block)[0]);
+                            }
+                            unreachable = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match op {
+            ClifOp::BlockVoid => {
+                let end_b = builder.create_block();
+                ctrls.push(CtrlFrame {
+                    kind: CtrlKind::Block,
+                    header_block: end_b,
+                    else_block: None,
+                    end_block: end_b,
+                    result_ty: None,
+                    stack_height: stack.len(),
+                    outer_unreachable: false,
+                    end_reachable: false,
+                    has_else: false,
+                });
+            }
+            ClifOp::LoopVoid => {
+                let header_b = builder.create_block();
+                let end_b = builder.create_block();
+                builder.ins().jump(header_b, &[]);
+                builder.switch_to_block(header_b);
+                ctrls.push(CtrlFrame {
+                    kind: CtrlKind::Loop,
+                    header_block: header_b,
+                    else_block: None,
+                    end_block: end_b,
+                    result_ty: None,
+                    stack_height: stack.len(),
+                    outer_unreachable: false,
+                    end_reachable: false,
+                    has_else: false,
+                });
+            }
+            ClifOp::IfVoid | ClifOp::IfI32 | ClifOp::IfI64 | ClifOp::IfF64 => {
+                let cond = stack.pop().expect("if cond");
+                let then_b = builder.create_block();
+                let else_b = builder.create_block();
+                let end_b = builder.create_block();
+                let rty = match op {
+                    ClifOp::IfI32 => Some(I32),
+                    ClifOp::IfI64 => Some(I64),
+                    ClifOp::IfF64 => Some(F64),
+                    _ => None,
+                };
+                if let Some(ty) = rty {
+                    builder.append_block_param(end_b, ty);
+                }
+                builder.ins().brif(cond, then_b, &[], else_b, &[]);
+                builder.switch_to_block(then_b);
+                builder.seal_block(then_b);
+                ctrls.push(CtrlFrame {
+                    kind: CtrlKind::If,
+                    header_block: then_b,
+                    else_block: Some(else_b),
+                    end_block: end_b,
+                    result_ty: rty,
+                    stack_height: stack.len(),
+                    outer_unreachable: false,
+                    end_reachable: false,
+                    has_else: false,
+                });
+            }
+            ClifOp::Else => {
+                let frame = ctrls.last_mut().expect("else without if");
+                frame.has_else = true;
+                if frame.result_ty.is_some() {
+                    let v = stack.pop().expect("then result");
+                    builder.ins().jump(frame.end_block, &[BlockArg::Value(v)]);
+                } else {
+                    builder.ins().jump(frame.end_block, &[]);
+                }
+                frame.end_reachable = true;
+                let else_b = frame.else_block.take().expect("else block");
+                builder.switch_to_block(else_b);
+                builder.seal_block(else_b);
+                stack.truncate(frame.stack_height);
+            }
+            ClifOp::End => {
+                let mut frame = ctrls.pop().expect("end without block");
+                if frame.result_ty.is_some() {
+                    let v = stack.pop().expect("block result");
+                    builder.ins().jump(frame.end_block, &[BlockArg::Value(v)]);
+                } else {
+                    builder.ins().jump(frame.end_block, &[]);
+                }
+                frame.end_reachable = true;
+                if frame.kind == CtrlKind::If
+                    && !frame.has_else
+                    && let Some(else_b) = frame.else_block
+                {
+                    builder.switch_to_block(else_b);
+                    builder.seal_block(else_b);
+                    builder.ins().jump(frame.end_block, &[]);
+                }
+                if frame.kind == CtrlKind::Loop {
+                    builder.seal_block(frame.header_block);
+                }
+                builder.seal_block(frame.end_block);
+                builder.switch_to_block(frame.end_block);
+                stack.truncate(frame.stack_height);
+                if frame.result_ty.is_some() {
+                    stack.push(builder.block_params(frame.end_block)[0]);
+                }
+            }
+            ClifOp::Br(depth) => {
+                let idx = ctrls.len() - 1 - (*depth as usize);
+                let (target_b, takes_val) = if ctrls[idx].kind == CtrlKind::Loop {
+                    (ctrls[idx].header_block, false)
+                } else {
+                    ctrls[idx].end_reachable = true;
+                    (ctrls[idx].end_block, ctrls[idx].result_ty.is_some())
+                };
+                if takes_val {
+                    let v = stack.pop().expect("br value");
+                    builder.ins().jump(target_b, &[BlockArg::Value(v)]);
+                } else {
+                    builder.ins().jump(target_b, &[]);
+                }
+                unreachable = true;
+            }
+            ClifOp::BrIf(depth) => {
+                let cond = stack.pop().expect("br_if cond");
+                let idx = ctrls.len() - 1 - (*depth as usize);
+                let (target_b, takes_val) = if ctrls[idx].kind == CtrlKind::Loop {
+                    (ctrls[idx].header_block, false)
+                } else {
+                    ctrls[idx].end_reachable = true;
+                    (ctrls[idx].end_block, ctrls[idx].result_ty.is_some())
+                };
+                let cont_b = builder.create_block();
+                if takes_val {
+                    let v = *stack.last().expect("br_if value");
+                    builder
+                        .ins()
+                        .brif(cond, target_b, &[BlockArg::Value(v)], cont_b, &[]);
+                } else {
+                    builder.ins().brif(cond, target_b, &[], cont_b, &[]);
+                }
+                builder.switch_to_block(cont_b);
+                builder.seal_block(cont_b);
+            }
+            ClifOp::BrTable(targets, default) => {
+                let idx_val = stack.pop().expect("br_table index");
+                let resolve = |d: u32, ctrls: &mut [CtrlFrame]| -> Block {
+                    let ti = ctrls.len() - 1 - (d as usize);
+                    if ctrls[ti].kind == CtrlKind::Loop {
+                        ctrls[ti].header_block
+                    } else {
+                        ctrls[ti].end_reachable = true;
+                        ctrls[ti].end_block
+                    }
+                };
+                let def_b = resolve(*default, &mut ctrls);
+                let def_call = builder.func.dfg.block_call(def_b, &[]);
+                let jt_calls: Vec<BlockCall> = targets
+                    .iter()
+                    .map(|&d| {
+                        let tb = resolve(d, &mut ctrls);
+                        builder.func.dfg.block_call(tb, &[])
+                    })
+                    .collect();
+                let jt = builder.create_jump_table(JumpTableData::new(def_call, &jt_calls));
+                builder.ins().br_table(idx_val, jt);
+                unreachable = true;
+            }
+            ClifOp::Return => {
+                if func_ret_ty.is_some() {
+                    let v = stack.pop().expect("return value");
+                    builder.ins().return_(&[v]);
+                } else {
+                    builder.ins().return_(&[]);
+                }
+                unreachable = true;
+            }
+            ClifOp::CallImport(imp_idx) => {
+                let (rt_fn, type_idx) = module.imports[*imp_idx as usize];
+                let param_cnt = module.types[type_idx as usize].params.len();
+                let split = stack.len() - param_cnt;
+                let args: Vec<Value> = stack.drain(split..).collect();
+                let fn_ptr = builder
+                    .ins()
+                    .iconst(I64, rt_fn.native_ptr() as usize as i64);
+                let call = builder
+                    .ins()
+                    .call_indirect(sig_refs[type_idx as usize], fn_ptr, &args);
+                stack.extend_from_slice(builder.inst_results(call));
+            }
+            ClifOp::CallDefined(def_idx) => {
+                let def_i = *def_idx as usize;
+                let type_idx = module.funcs[def_i].type_idx as usize;
+                let param_cnt = module.types[type_idx].params.len();
+                let split = stack.len() - param_cnt;
+                let args: Vec<Value> = stack.drain(split..).collect();
+                let fref = if let Some(fr) = defined_func_refs[def_i] {
+                    fr
+                } else {
+                    let uref = builder
+                        .func
+                        .declare_imported_user_function(UserExternalName::new(0, *def_idx));
+                    let fr = builder.func.import_function(ExtFuncData {
+                        name: ExternalName::User(uref),
+                        signature: sig_refs[type_idx],
+                        colocated: true,
+                        patchable: false,
+                    });
+                    defined_func_refs[def_i] = Some(fr);
+                    fr
+                };
+                let call = builder.ins().call(fref, &args);
+                stack.extend_from_slice(builder.inst_results(call));
+            }
+            ClifOp::CallIndirect(type_idx) => {
+                let slot_i32 = stack.pop().expect("call_indirect slot");
+                let ti = *type_idx as usize;
+                let param_cnt = module.types[ti].params.len();
+                let split = stack.len() - param_cnt;
+                let args: Vec<Value> = stack.drain(split..).collect();
+                let rt_ptr = builder.use_var(vars[0]);
+                let table_ptr =
+                    builder
+                        .ins()
+                        .load(I64, flags, rt_ptr, crate::gc::RT_OFF_FUNC_TABLE_PTR as i32);
+                let slot_u64 = builder.ins().uextend(I64, slot_i32);
+                let byte_off = builder.ins().ishl_imm_u(slot_u64, 3);
+                let entry_addr = builder.ins().iadd(table_ptr, byte_off);
+                let fn_ptr = builder.ins().load(I64, flags, entry_addr, 0);
+                let call = builder.ins().call_indirect(sig_refs[ti], fn_ptr, &args);
+                stack.extend_from_slice(builder.inst_results(call));
+            }
+            ClifOp::Drop => {
+                stack.pop().expect("drop");
+            }
+            ClifOp::Select => {
+                let cond = stack.pop().expect("select cond");
+                let val_false = stack.pop().expect("select false");
+                let val_true = stack.pop().expect("select true");
+                let r = builder.ins().select(cond, val_true, val_false);
+                stack.push(r);
+            }
+            ClifOp::LocalGet(idx) => {
+                let v = builder.use_var(vars[*idx as usize]);
+                stack.push(v);
+            }
+            ClifOp::LocalSet(idx) => {
+                let v = stack.pop().expect("local_set");
+                builder.def_var(vars[*idx as usize], v);
+            }
+            ClifOp::LocalTee(idx) => {
+                let v = *stack.last().expect("local_tee");
+                builder.def_var(vars[*idx as usize], v);
+            }
+            ClifOp::I32Load(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().load(I32, f, a, o)
+                })
+            }
+            ClifOp::I32Load8S(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().sload8(I32, f, a, o)
+                })
+            }
+            ClifOp::I32Load8U(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().uload8(I32, f, a, o)
+                })
+            }
+            ClifOp::I32Load16S(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().sload16(I32, f, a, o)
+                })
+            }
+            ClifOp::I32Load16U(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().uload16(I32, f, a, o)
+                })
+            }
+            ClifOp::I64Load(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().load(I64, f, a, o)
+                })
+            }
+            ClifOp::F32Load(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().load(F32, f, a, o)
+                })
+            }
+            ClifOp::F64Load(off) => {
+                emit_load(&mut builder, &mut stack, flags, *off, |b, f, a, o| {
+                    b.ins().load(F64, f, a, o)
+                })
+            }
+            ClifOp::I32Store(off)
+            | ClifOp::I64Store(off)
+            | ClifOp::F32Store(off)
+            | ClifOp::F64Store(off) => {
+                emit_store(&mut builder, &mut stack, flags, *off, |b, f, v, a, o| {
+                    b.ins().store(f, v, a, o);
+                })
+            }
+            ClifOp::I32Store8(off) => {
+                emit_store(&mut builder, &mut stack, flags, *off, |b, f, v, a, o| {
+                    b.ins().istore8(f, v, a, o);
+                })
+            }
+            ClifOp::I32Store16(off) => {
+                emit_store(&mut builder, &mut stack, flags, *off, |b, f, v, a, o| {
+                    b.ins().istore16(f, v, a, o);
+                })
+            }
+            ClifOp::I32Const(v) => {
+                let r = builder.ins().iconst(I32, i64::from(*v));
+                stack.push(r);
+            }
+            ClifOp::I64Const(v) => {
+                let r = builder.ins().iconst(I64, *v);
+                stack.push(r);
+            }
+            ClifOp::F64Const(bits) => {
+                let r = builder.ins().f64const(Ieee64::with_bits(*bits));
+                stack.push(r);
+            }
+            ClifOp::I32Eqz => {
+                let a = stack.pop().expect("i32.eqz");
+                let c = builder.ins().icmp_imm_s(IntCC::Equal, a, 0);
+                let r = builder.ins().uextend(I32, c);
+                stack.push(r);
+            }
+            ClifOp::I32Eq => emit_icmp(&mut builder, &mut stack, IntCC::Equal),
+            ClifOp::I32Ne => emit_icmp(&mut builder, &mut stack, IntCC::NotEqual),
+            ClifOp::I32LtU => emit_icmp(&mut builder, &mut stack, IntCC::UnsignedLessThan),
+            ClifOp::I32GtU => emit_icmp(&mut builder, &mut stack, IntCC::UnsignedGreaterThan),
+            ClifOp::I32LeU => emit_icmp(&mut builder, &mut stack, IntCC::UnsignedLessThanOrEqual),
+            ClifOp::I32GeU => {
+                emit_icmp(&mut builder, &mut stack, IntCC::UnsignedGreaterThanOrEqual)
+            }
+            ClifOp::I32Clz => {
+                let a = stack.pop().expect("i32.clz");
+                let r = builder.ins().clz(a);
+                stack.push(r);
+            }
+            ClifOp::I32Add | ClifOp::I64Add => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().iadd(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32Sub | ClifOp::I64Sub => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().isub(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32Mul | ClifOp::I64Mul => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().imul(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32DivU => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().udiv(a, b);
+                stack.push(r);
+            }
+            ClifOp::I64RemS => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().srem(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32And | ClifOp::I64And => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().band(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32Or | ClifOp::I64Or => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().bor(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32Xor => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().bxor(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32Shl | ClifOp::I64Shl => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().ishl(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32ShrS => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().sshr(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32ShrU | ClifOp::I64ShrU => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().ushr(a, b);
+                stack.push(r);
+            }
+            ClifOp::I64Eq => emit_icmp(&mut builder, &mut stack, IntCC::Equal),
+            ClifOp::I64Ne => emit_icmp(&mut builder, &mut stack, IntCC::NotEqual),
+            ClifOp::I64LtS => emit_icmp(&mut builder, &mut stack, IntCC::SignedLessThan),
+            ClifOp::I64LtU => emit_icmp(&mut builder, &mut stack, IntCC::UnsignedLessThan),
+            ClifOp::I64GtS => emit_icmp(&mut builder, &mut stack, IntCC::SignedGreaterThan),
+            ClifOp::I64GtU => emit_icmp(&mut builder, &mut stack, IntCC::UnsignedGreaterThan),
+            ClifOp::I64LeS => emit_icmp(&mut builder, &mut stack, IntCC::SignedLessThanOrEqual),
+            ClifOp::I64LeU => emit_icmp(&mut builder, &mut stack, IntCC::UnsignedLessThanOrEqual),
+            ClifOp::I64GeS => emit_icmp(&mut builder, &mut stack, IntCC::SignedGreaterThanOrEqual),
+            ClifOp::I64GeU => {
+                emit_icmp(&mut builder, &mut stack, IntCC::UnsignedGreaterThanOrEqual)
+            }
+            ClifOp::F64Eq => emit_fcmp(&mut builder, &mut stack, FloatCC::Equal),
+            ClifOp::F64Ne => emit_fcmp(&mut builder, &mut stack, FloatCC::NotEqual),
+            ClifOp::F64Lt => emit_fcmp(&mut builder, &mut stack, FloatCC::LessThan),
+            ClifOp::F64Gt => emit_fcmp(&mut builder, &mut stack, FloatCC::GreaterThan),
+            ClifOp::F64Le => emit_fcmp(&mut builder, &mut stack, FloatCC::LessThanOrEqual),
+            ClifOp::F64Ge => emit_fcmp(&mut builder, &mut stack, FloatCC::GreaterThanOrEqual),
+            ClifOp::F64Abs => {
+                let a = stack.pop().expect("f64.abs");
+                let r = builder.ins().fabs(a);
+                stack.push(r);
+            }
+            ClifOp::F64Neg => {
+                let a = stack.pop().expect("f64.neg");
+                let r = builder.ins().fneg(a);
+                stack.push(r);
+            }
+            ClifOp::F64Ceil => {
+                let a = stack.pop().expect("f64.ceil");
+                let r = builder.ins().ceil(a);
+                stack.push(r);
+            }
+            ClifOp::F64Floor => {
+                let a = stack.pop().expect("f64.floor");
+                let r = builder.ins().floor(a);
+                stack.push(r);
+            }
+            ClifOp::F64Trunc => {
+                let a = stack.pop().expect("f64.trunc");
+                let r = builder.ins().trunc(a);
+                stack.push(r);
+            }
+            ClifOp::F64Sqrt => {
+                let a = stack.pop().expect("f64.sqrt");
+                let r = builder.ins().sqrt(a);
+                stack.push(r);
+            }
+            ClifOp::F64Add => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().fadd(a, b);
+                stack.push(r);
+            }
+            ClifOp::F64Sub => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().fsub(a, b);
+                stack.push(r);
+            }
+            ClifOp::F64Mul => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().fmul(a, b);
+                stack.push(r);
+            }
+            ClifOp::F64Div => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().fdiv(a, b);
+                stack.push(r);
+            }
+            ClifOp::F64Min => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().fmin(a, b);
+                stack.push(r);
+            }
+            ClifOp::F64Max => {
+                let (a, b) = pop2(&mut stack);
+                let r = builder.ins().fmax(a, b);
+                stack.push(r);
+            }
+            ClifOp::I32WrapI64 => {
+                let a = stack.pop().expect("i32.wrap_i64");
+                let r = builder.ins().ireduce(I32, a);
+                stack.push(r);
+            }
+            ClifOp::I64ExtendI32S => {
+                let a = stack.pop().expect("i64.extend_i32_s");
+                let r = builder.ins().sextend(I64, a);
+                stack.push(r);
+            }
+            ClifOp::I64ExtendI32U => {
+                let a = stack.pop().expect("i64.extend_i32_u");
+                let r = builder.ins().uextend(I64, a);
+                stack.push(r);
+            }
+            ClifOp::F64ConvertI64S => {
+                let a = stack.pop().expect("f64.convert_i64_s");
+                let r = builder.ins().fcvt_from_sint(F64, a);
+                stack.push(r);
+            }
+            ClifOp::I64TruncF64S => {
+                let a = stack.pop().expect("i64.trunc_f64_s");
+                let r = builder.ins().fcvt_to_sint_sat(I64, a);
+                stack.push(r);
+            }
+            ClifOp::F32DemoteF64 => {
+                let a = stack.pop().expect("f32.demote_f64");
+                let r = builder.ins().fdemote(F32, a);
+                stack.push(r);
+            }
+            ClifOp::F64PromoteF32 => {
+                let a = stack.pop().expect("f64.promote_f32");
+                let r = builder.ins().fpromote(F64, a);
+                stack.push(r);
+            }
+            ClifOp::I64ReinterpretF64 => {
+                let a = stack.pop().expect("i64.reinterpret_f64");
+                let r = builder.ins().bitcast(I64, flags, a);
+                stack.push(r);
+            }
+            ClifOp::F64ReinterpretI64 => {
+                let a = stack.pop().expect("f64.reinterpret_i64");
+                let r = builder.ins().bitcast(F64, flags, a);
+                stack.push(r);
+            }
+        }
+    }
+
+    let root_frame = ctrls.pop().expect("func root frame");
+    if !unreachable {
+        if func_ret_ty.is_some() {
+            let v = stack.pop().expect("func return value");
+            builder.ins().return_(&[v]);
+        } else {
+            builder.ins().return_(&[]);
+        }
+    }
+    builder.seal_block(root_frame.end_block);
+    if root_frame.end_reachable {
+        builder.switch_to_block(root_frame.end_block);
+        if func_ret_ty.is_some() {
+            let v = builder.block_params(root_frame.end_block)[0];
+            builder.ins().return_(&[v]);
+        } else {
+            builder.ins().return_(&[]);
+        }
+    }
+    builder.finalize(frontend_config);
+    Ok(())
+}
+
+#[inline]
+fn pop2(stack: &mut Vec<Value>) -> (Value, Value) {
+    let b = stack.pop().expect("rhs");
+    let a = stack.pop().expect("lhs");
+    (a, b)
+}
+
+#[inline]
+fn emit_icmp(builder: &mut FunctionBuilder<'_>, stack: &mut Vec<Value>, cc: IntCC) {
+    let (a, b) = pop2(stack);
+    let c = builder.ins().icmp(cc, a, b);
+    let r = builder.ins().uextend(I32, c);
+    stack.push(r);
+}
+
+#[inline]
+fn emit_fcmp(builder: &mut FunctionBuilder<'_>, stack: &mut Vec<Value>, cc: FloatCC) {
+    let (a, b) = pop2(stack);
+    let c = builder.ins().fcmp(cc, a, b);
+    let r = builder.ins().uextend(I32, c);
+    stack.push(r);
+}
+
+#[inline]
+fn emit_load(
+    builder: &mut FunctionBuilder<'_>,
+    stack: &mut Vec<Value>,
+    flags: MemFlagsData,
+    offset: u32,
+    f: impl FnOnce(&mut FunctionBuilder<'_>, MemFlagsData, Value, i32) -> Value,
+) {
+    let addr = stack.pop().expect("load addr");
+    let r = if offset <= i32::MAX as u32 {
+        f(builder, flags, addr, offset as i32)
+    } else {
+        let a = builder.ins().iadd_imm_u(addr, i64::from(offset));
+        f(builder, flags, a, 0)
+    };
+    stack.push(r);
+}
+
+#[inline]
+fn emit_store(
+    builder: &mut FunctionBuilder<'_>,
+    stack: &mut Vec<Value>,
+    flags: MemFlagsData,
+    offset: u32,
+    f: impl FnOnce(&mut FunctionBuilder<'_>, MemFlagsData, Value, Value, i32),
+) {
+    let val = stack.pop().expect("store val");
+    let addr = stack.pop().expect("store addr");
+    if offset <= i32::MAX as u32 {
+        f(builder, flags, val, addr, offset as i32);
+    } else {
+        let a = builder.ins().iadd_imm_u(addr, i64::from(offset));
+        f(builder, flags, val, a, 0);
+    }
+}

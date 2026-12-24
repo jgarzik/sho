@@ -31,7 +31,14 @@ pub struct FuncSig {
     pub results: Vec<WasmType>,
 }
 
+#[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+pub use crate::clif_ir::{ClifFunc, ClifModule, ClifOp, CodeChunk, FuncBody, WasmModuleBuilder};
+
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+pub type CodeChunk = Vec<u8>;
+
 /// Mutable instruction stream builder for a single WebAssembly function body.
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 pub struct FuncBody {
     locals: Vec<WasmType>,
     code: Vec<u8>,
@@ -45,6 +52,7 @@ pub struct FuncBody {
     var_inval_locals: Vec<(u32, u32, bool)>,
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 impl FuncBody {
     pub fn new() -> Self {
         Self {
@@ -179,6 +187,11 @@ impl FuncBody {
     pub fn if_i32(&mut self) {
         self.op(0x04);
         self.op(WasmType::I32 as u8);
+    }
+
+    pub fn if_i64(&mut self) {
+        self.op(0x04);
+        self.op(WasmType::I64 as u8);
     }
 
     pub fn else_op(&mut self) {
@@ -818,6 +831,7 @@ impl FuncBody {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 impl Default for FuncBody {
     fn default() -> Self {
         Self::new()
@@ -825,6 +839,7 @@ impl Default for FuncBody {
 }
 
 /// WebAssembly binary module builder linking against `"env"` (caller's exports).
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 pub struct WasmModuleBuilder {
     types: Vec<FuncSig>,
     import_funcs: Vec<(String, u32)>, // (name, type_idx)
@@ -832,6 +847,7 @@ pub struct WasmModuleBuilder {
     import_table: bool,
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 impl WasmModuleBuilder {
     pub fn new() -> Self {
         Self {
@@ -855,6 +871,10 @@ impl WasmModuleBuilder {
         let idx = self.types.len() as u32;
         self.types.push(sig);
         idx
+    }
+
+    pub fn import_rt(&mut self, rt_fn: crate::rt_abi::RtFn) -> u32 {
+        self.import_func(rt_fn.name(), rt_fn.func_sig())
     }
 
     /// Imports `"env".<name>` with `sig`, returning its WASM function index.
@@ -977,23 +997,27 @@ impl WasmModuleBuilder {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 impl Default for WasmModuleBuilder {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 fn push_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.push(id);
     push_uleb32(out, payload.len() as u32);
     out.extend_from_slice(payload);
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 fn push_str(out: &mut Vec<u8>, s: &str) {
     push_uleb32(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 pub fn push_uleb32(out: &mut Vec<u8>, mut v: u32) {
     loop {
         let mut byte = (v & 0x7F) as u8;
@@ -1008,6 +1032,7 @@ pub fn push_uleb32(out: &mut Vec<u8>, mut v: u32) {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 pub fn push_sleb32(out: &mut Vec<u8>, mut v: i32) {
     loop {
         let byte = (v & 0x7F) as u8;
@@ -1022,6 +1047,7 @@ pub fn push_sleb32(out: &mut Vec<u8>, mut v: i32) {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
 pub fn push_sleb64(out: &mut Vec<u8>, mut v: i64) {
     loop {
         let byte = (v & 0x7F) as u8;

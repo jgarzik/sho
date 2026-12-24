@@ -95,7 +95,7 @@ fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResul
     let len = data.len();
     let mut ab_obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     ab_obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
-        data,
+        data: crate::gc::AbBytes::Owned(data),
         max_byte_length: len,
         resizable: false,
         detached: false,
@@ -245,7 +245,7 @@ pub(crate) fn extract_bytes(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>>
                 };
                 return Ok(bytes);
             }
-            ObjectKind::ArrayBuffer(ab) if !ab.detached => return Ok(ab.data.clone()),
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => return Ok(ab.data.to_vec()),
             ObjectKind::SharedArrayBuffer(sab) => return Ok(sab.data.clone()),
             _ => {}
         }

@@ -664,16 +664,15 @@ fn try_resize_buf(rt: &mut Runtime, buf_ref: GcRef, target_len: usize, err: &str
         if pass == 1 {
             rt.gc_collect();
         }
-        let data = match &mut rt.heap.get_object_mut(buf_ref).kind {
-            ObjectKind::ArrayBuffer(ab) if !ab.detached => &mut ab.data,
-            ObjectKind::SharedArrayBuffer(sab) => &mut sab.data,
-            _ => break,
+        let Some(data) = (match &mut rt.heap.get_object_mut(buf_ref).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => ab.data.as_owned_mut(),
+            ObjectKind::SharedArrayBuffer(sab) => Some(&mut sab.data),
+            _ => None,
+        }) else {
+            break;
         };
-        if target_len <= isize::MAX as usize
-            && data
-                .try_reserve_exact(target_len.saturating_sub(data.len()))
-                .is_ok()
-        {
+        let extra = target_len.saturating_sub(data.len());
+        if target_len <= isize::MAX as usize && data.try_reserve_exact(extra).is_ok() {
             data.resize(target_len, 0);
             rt.heap.sync_typed_array_views(buf_ref);
             return Ok(());
@@ -727,7 +726,7 @@ fn alloc_array_buffer_with_max(
     };
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
-        data,
+        data: crate::gc::AbBytes::Owned(data),
         max_byte_length: max_byte_len,
         resizable,
         detached: false,
