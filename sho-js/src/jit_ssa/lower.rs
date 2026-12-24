@@ -1448,6 +1448,31 @@ fn build_ssa_fast_body(
                     }
                     fb.ins().iconst(I8, 1)
                 }
+                SsaOp::LoopTickCheckIv(iv) => {
+                    let masked = fb
+                        .ins()
+                        .band_imm_s(vals[iv], i64::from(LOOP_CHECK_STRIDE - 1));
+                    let expired = fb.ins().icmp_imm_s(IntCC::Equal, masked, 0);
+                    let poll_bb = fb.create_block();
+                    let cont_bb = fb.create_block();
+                    fb.set_cold_block(poll_bb);
+                    fb.ins().brif(expired, poll_bb, &[], cont_bb, &[]);
+
+                    fb.switch_to_block(poll_bb);
+                    let call = fb.ins().call(tramp_loop, &[rt_ptr]);
+                    let threw = fb.inst_results(call)[0];
+                    let is_err = fb.ins().icmp_imm_s(IntCC::NotEqual, threw, 0);
+                    let err_bb = fb.create_block();
+                    fb.set_cold_block(err_bb);
+                    fb.ins().brif(is_err, err_bb, &[], cont_bb, &[]);
+
+                    fb.switch_to_block(err_bb);
+                    let empty = fb.ins().iconst(I64, V_EMPTY as i64);
+                    fb.ins().return_(&[empty]);
+
+                    fb.switch_to_block(cont_bb);
+                    fb.ins().iconst(I8, 1)
+                }
             };
 
             if inst.ty.needs_gc_root() {

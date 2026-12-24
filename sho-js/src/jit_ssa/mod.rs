@@ -20,6 +20,9 @@ pub mod ir;
 pub mod lower;
 pub mod opt;
 
+pub(crate) use ast_scan::{
+    collect_direct_callees_in_stmt, collect_mutated_in_stmt as collect_mutated_names_in_stmt,
+};
 pub use build::{
     BuildContext, CalleeTarget, MonoPropHint, build_ssa_func, mono_prop_hints_from_feedback,
 };
@@ -735,5 +738,134 @@ mod tests {
             crate::compiler::eval_script_source(&mut rt, "recurseWithObj({ v: 7 }, 12);", false)
                 .expect("recursive Tier-2 SSA under gc_stress");
         assert_eq!(rt.format_display(res), "91");
+    }
+
+    #[test]
+    fn ssa_compiles_numeric_loop_overflow_respec_and_32k_library_kernels() {
+        let mut rt = Box::new(crate::runtime::Runtime::new());
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function num1m() { let s = 0; for (let i = 0; i < 100000; i++) { s += i; } return s; }
+            function matvec64(mat, vec, out) {
+                let acc = 0.0;
+                for (let r = 0; r < 64; r++) {
+                    const base = r * 64;
+                    let row = 0.0;
+                    for (let c = 0; c < 64; c++) {
+                        row = row + mat[base + c] * vec[c];
+                    }
+                    out[r] = row;
+                    acc = acc + row;
+                }
+                return acc;
+            }
+            function fmix32(h) {
+                h = h | 0;
+                h = h ^ (h >>> 16);
+                h = Math.imul(h, 0x85ebca6b | 0);
+                h = h ^ (h >>> 13);
+                h = Math.imul(h, 0xc2b2ae35 | 0);
+                return (h ^ (h >>> 16)) | 0;
+            }
+            function hashInt32(arr, n, seed) {
+                n = n | 0; seed = seed | 0;
+                var h = seed;
+                for (var i = 0; i < n; i = (i + 1) | 0) {
+                    var k = Math.imul(arr[i], 0xcc9e2d51 | 0);
+                    k = ((k << 15) | (k >>> 17)) | 0;
+                    k = Math.imul(k, 0x1b873593);
+                    h = (h ^ k) | 0;
+                    h = ((h << 13) | (h >>> 19)) | 0;
+                    h = (Math.imul(h, 5) + (0xe6546b64 | 0)) | 0;
+                }
+                return fmix32(h ^ n);
+            }
+            const m = new Float64Array(4096), v = new Float64Array(64), o = new Float64Array(64);
+            const h_in = new Int32Array(64);
+            matvec64(m, v, o);
+            hashInt32(h_in, 64, 42);
+            num1m();
+            "#,
+            false,
+        )
+        .expect("warmup");
+        force_tier2_all(&mut rt);
+        let names: Vec<String> = rt
+            .ssa_tier2_metas
+            .values()
+            .map(|m| m.ssa_func.name.clone())
+            .collect();
+        assert!(
+            names.contains(&"num1m".to_owned()),
+            "num1m missing from SSA metas: {names:?}"
+        );
+        assert!(
+            names.contains(&"matvec64".to_owned()),
+            "matvec64 missing from SSA metas: {names:?}"
+        );
+        assert!(
+            names.contains(&"hashInt32".to_owned()),
+            "hashInt32 missing from SSA metas: {names:?}"
+        );
+        let r = crate::compiler::eval_script_source(&mut rt, "num1m()", false).expect("num1m 2");
+        assert_eq!(rt.format_display(r), "4999950000");
+        let r2 = crate::compiler::eval_script_source(&mut rt, "num1m()", false).expect("num1m 3");
+        assert_eq!(rt.format_display(r2), "4999950000");
+
+        // Verify wrapping `(a + b) | 0` emits zero `I32AddChecked` in `hashInt32`,
+        // and `matvec64` hoists `LoadTaPtr` out of the outer loop and eliminates
+        // inner-loop `BoundsCheck` on `mat[base + c]`.
+        let hash_meta = rt
+            .ssa_tier2_metas
+            .values()
+            .find(|m| m.ssa_func.name == "hashInt32")
+            .expect("hashInt32 SSA meta");
+        let has_checked_add = hash_meta
+            .ssa_func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .any(|i| matches!(i.op, SsaOp::I32AddChecked { .. }));
+        assert!(
+            !has_checked_add,
+            "wrapping `(a + b) | 0` in hashInt32 must emit zero I32AddChecked"
+        );
+
+        let mv_meta = rt
+            .ssa_tier2_metas
+            .values()
+            .find(|m| m.ssa_func.name == "matvec64")
+            .expect("matvec64 SSA meta");
+        let remaining_bounds_checks = mv_meta
+            .ssa_func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.op, SsaOp::BoundsCheck { .. }))
+            .count();
+        assert_eq!(
+            remaining_bounds_checks, 0,
+            "matvec64 must eliminate all inner/outer loop BoundsCheck instructions"
+        );
+
+        // Passing a too-short `Float64Array(100)` must trigger preheader
+        // `GuardLoopBound` deopt on `r = 1` (after `out[0]` was written!) and
+        // still return `NaN` with exact JS semantics.
+        let oob = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            const sm = new Float64Array(100);
+            sm.fill(1.0);
+            const sv = new Float64Array(64);
+            sv.fill(2.0);
+            const so = new Float64Array(64);
+            const res = matvec64(sm, sv, so);
+            String(Number.isNaN(res)) + "|" + so[0];
+            "#,
+            false,
+        )
+        .expect("short matvec64 mid-function deopt");
+        assert_eq!(rt.format_display(oob), "true|128");
     }
 }

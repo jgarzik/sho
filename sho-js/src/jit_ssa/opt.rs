@@ -224,6 +224,19 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                         continue;
                     }
                 }
+                SsaOp::GuardGeZeroI32 { val, .. } => {
+                    if let Some((_, SsaOp::ConstI32(c))) = defs.get(val)
+                        && *c >= 0
+                    {
+                        continue;
+                    }
+                    if let Some((_, SsaOp::I32Ushr(_, sh))) = defs.get(val)
+                        && let Some((_, SsaOp::ConstI32(s))) = defs.get(sh)
+                        && (*s & 31) != 0
+                    {
+                        continue;
+                    }
+                }
                 _ => {}
             }
 
@@ -362,6 +375,15 @@ fn try_fold_const(op: &SsaOp, defs: &HashMap<ValId, (BlockId, SsaOp)>) -> Option
             Some(SsaOp::ConstI32(r as i32))
         }
         SsaOp::I32ToF64(a) => Some(SsaOp::ConstF64(f64::from(get_i32(a)?).to_bits())),
+        SsaOp::F64ToI32Trunc(a) => {
+            let n = get_f64(a)?;
+            let i = if !n.is_finite() || n == 0.0 {
+                0i32
+            } else {
+                n.trunc().rem_euclid(4_294_967_296.0) as u32 as i32
+            };
+            Some(SsaOp::ConstI32(i))
+        }
         SsaOp::F64Add(a, b) => Some(SsaOp::ConstF64((get_f64(a)? + get_f64(b)?).to_bits())),
         SsaOp::F64Sub(a, b) => Some(SsaOp::ConstF64((get_f64(a)? - get_f64(b)?).to_bits())),
         SsaOp::F64Mul(a, b) => Some(SsaOp::ConstF64((get_f64(a)? * get_f64(b)?).to_bits())),
@@ -681,7 +703,9 @@ fn find_natural_loops(func: &SsaFunc, dom: &DomTree) -> Vec<NaturalLoop> {
 /// preheader.
 pub fn opt_licm(func: &mut SsaFunc) {
     let dom = DomTree::compute(func);
-    let loops = find_natural_loops(func, &dom);
+    let mut loops = find_natural_loops(func, &dom);
+    // Process innermost loops first so invariants hoist cleanly across nested loops.
+    loops.sort_by_key(|lp| (lp.blocks.len(), lp.header.0));
 
     for lp in loops {
         let mut loop_writes: Vec<AliasClass> = Vec::new();
@@ -911,7 +935,8 @@ pub fn opt_bce(func: &mut SsaFunc) {
         }
 
         // Proved `0 <= iv_val < limit_val` throughout `body_bb`-dominated loop blocks!
-        // 1. Downgrade `I32AddChecked(iv, 1)` to unchecked `I32Add(iv, 1)`.
+        // 1. Downgrade `I32AddChecked(iv, 1)` to unchecked `I32Add(iv, 1)`, and
+        //    replace stack-counter `LoopTickCheck` with register-only `LoopTickCheckIv(iv)`.
         if let Some(inc_id) = checked_inc_id {
             for &bb in &lp.blocks {
                 for inst in &mut func.blocks[bb.0 as usize].insts {
@@ -924,18 +949,98 @@ pub fn opt_bce(func: &mut SsaFunc) {
                 }
             }
         }
+        for &tail in &lp.tails {
+            for inst in &mut func.blocks[tail.0 as usize].insts {
+                if matches!(inst.op, SsaOp::LoopTickCheck) {
+                    inst.op = SsaOp::LoopTickCheckIv(iv_val);
+                }
+            }
+        }
 
-        // Check if `limit_val` is directly `U32ToI32(limit_len_u32)`.
+        // Check if `limit_val` is directly `U32ToI32(limit_len_u32)`, or a positive constant.
         let limit_exact_len_u32 = match defs.get(&limit_val) {
             Some(SsaOp::U32ToI32(u)) => Some(*u),
             _ => None,
         };
+        let limit_is_pos_const = matches!(defs.get(&limit_val), Some(SsaOp::ConstI32(c)) if *c > 0);
 
-        // 2. Eliminate `GuardGeZeroI32(iv_val)` and `BoundsCheck(I32ToU32(iv_val), len)`
+        // 2. Eliminate `GuardGeZeroI32(iv_val)` and `BoundsCheck(I32ToU32(iv_val | base+iv_val), len)`
         //    in all blocks of `lp` dominated by `body_bb`.
         let mut hoisted_bounds: HashSet<ValId> = HashSet::default();
+        let mut hoisted_offset_bounds: HashSet<(ValId, ValId)> = HashSet::default();
+        let mut proven_nonneg_sums: HashSet<ValId> = HashSet::default();
         let mut sorted_blocks: Vec<BlockId> = lp.blocks.iter().copied().collect();
         sorted_blocks.sort();
+
+        // Pre-scan for `BoundsCheck(I32ToU32(base + iv), len)` where `base` is
+        // loop-invariant and `limit_val` is a positive constant so we can hoist
+        // `(GuardGeZeroI32(base), end = base + limit, GuardLoopBound(end, len))`
+        // into `lp.preheader` and also drop `GuardGeZeroI32(base + iv)` inside `lp`.
+        if limit_is_pos_const {
+            let mut to_hoist: Vec<(ValId, ValId)> = Vec::new();
+            for &bb in &sorted_blocks {
+                if !dom.dominates(body_bb, bb) {
+                    continue;
+                }
+                for inst in &func.blocks[bb.0 as usize].insts {
+                    if let SsaOp::BoundsCheck { idx, len, .. } = inst.op
+                        && !defined_in_loop.contains(&len)
+                        && let Some(&SsaOp::I32ToU32(sum_id)) = defs.get(&idx)
+                    {
+                        let base_opt = match defs.get(&sum_id) {
+                            Some(SsaOp::I32Add(a, b))
+                            | Some(SsaOp::I32AddChecked { lhs: a, rhs: b, .. }) => {
+                                if *a == iv_val && !defined_in_loop.contains(b) {
+                                    Some(*b)
+                                } else if *b == iv_val && !defined_in_loop.contains(a) {
+                                    Some(*a)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(base) = base_opt {
+                            if hoisted_offset_bounds.insert((base, len)) {
+                                to_hoist.push((base, len));
+                            }
+                            proven_nonneg_sums.insert(sum_id);
+                        }
+                    }
+                }
+            }
+            for (base, len) in to_hoist {
+                let d1 = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
+                func.emit(
+                    lp.preheader,
+                    SsaType::Bool,
+                    SsaOp::GuardGeZeroI32 {
+                        val: base,
+                        deopt: d1,
+                    },
+                );
+                let d2 = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
+                let end = func.emit(
+                    lp.preheader,
+                    SsaType::Int32,
+                    SsaOp::I32AddChecked {
+                        lhs: base,
+                        rhs: limit_val,
+                        deopt: d2,
+                    },
+                );
+                let d3 = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
+                func.emit(
+                    lp.preheader,
+                    SsaType::Bool,
+                    SsaOp::GuardLoopBound {
+                        limit_i32: end,
+                        len_u32: len,
+                        deopt: d3,
+                    },
+                );
+            }
+        }
 
         for &bb in &sorted_blocks {
             if !dom.dominates(body_bb, bb) {
@@ -945,8 +1050,20 @@ pub fn opt_bce(func: &mut SsaFunc) {
             let mut kept = Vec::with_capacity(insts.len());
             for inst in insts {
                 match inst.op {
-                    SsaOp::GuardGeZeroI32 { val, .. } if val == iv_val => {
-                        // Provably `iv_val >= 0`.
+                    SsaOp::GuardGeZeroI32 { val, .. }
+                        if val == iv_val || proven_nonneg_sums.contains(&val) =>
+                    {
+                        // Provably `>= 0`.
+                        continue;
+                    }
+                    SsaOp::BoundsCheck { idx, len, .. }
+                        if !defined_in_loop.contains(&len)
+                            && matches!(
+                                defs.get(&idx),
+                                Some(SsaOp::I32ToU32(v)) if proven_nonneg_sums.contains(v)
+                            ) =>
+                    {
+                        // Covered by preheader `GuardGeZeroI32(base) + GuardLoopBound(base + limit, len)`.
                         continue;
                     }
                     SsaOp::BoundsCheck { idx, len, .. }

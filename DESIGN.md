@@ -1,45 +1,57 @@
 # Architecture and design
 
-`sho` separates the trusted native execution kernel (`shoken`) from modular
-WebAssembly browser and runtime components (`shomado`, under `wasm/`) and
-end-user applications (`shojs` and `websho`). The kernel knows nothing about
-JavaScript or browser protocols; those live as isolated WebAssembly
-components.
+`sho` separates the trusted native execution kernel (`shoken`) from the native
+x86-64-v3 JavaScript engine (`sho-js`), modular WebAssembly browser and runtime
+components (`shomado`, under `wasm/`), and end-user applications (`shojs` and
+`websho`). The kernel knows nothing about JavaScript or browser protocols;
+JavaScript runs natively inside the `shojs` or `websho` renderer process with
+direct Cranelift JIT compilation while untrusted parsers, media codecs, and
+WASI/WebAssembly modules run inside isolated WebAssembly domains.
 
 ## Product family and boundaries
 
-Four deliverables share one native engine and one guest completion-ring ABI:
+Five deliverables share one native engine and one capability completion-ring ABI:
 
 - **`shoken` (root crate `shoken`):** Reusable `>= x86-64-v3` WebAssembly
   Core 3.0 JIT/AOT engine and high-performance native async I/O microkernel
   (Linux 6.6+ `io_uring` today, Windows `IOCP + RIO` planned). Keeps
   hardware- and OS-coupled primitives (baseline T1 JIT, Cranelift AOT/T2, SMP
-  fibers, native async I/O, capability enforcement) native rather than
-  extracting them into guest WASM. Pure Rust (`libc` + `cranelift-codegen`/
-  `cranelift-frontend`), default-deny on all capabilities.
+  fibers, native async I/O, `NativeRing` for direct Rust callers, capability
+  enforcement) native rather than extracting them into guest WASM. Pure Rust
+  (`libc` + `cranelift-codegen`/`cranelift-frontend`), default-deny on all
+  capabilities.
+- **`sho-js` (`sho-js/`, rlib):** Native pure-Rust ECMAScript 2025+/ES2026
+  runtime and multi-tier JIT engine targeting `>= x86-64-v3` directly via
+  `shoken`'s Cranelift backend (`clif_emit` Tier-1/Tier-2 + Rank-2 JS-semantic
+  SSA IR `jit_ssa`), removing WASM linear-memory indirection and `wasm32`
+  address-space overhead while preserving Node.js (`shojs`) and per-site OS
+  process + `seccomp-bpf` (`websho`) security boundaries.
 - **`shomado` (`wasm/`):** Collection of modular `.wasm` components
-  (`shomado-unicode`, `shomado-regexp`, `shomado-wasi`, `shomado-js`,
-  `shomado-dom`, `shomado-html`, `shomado-css`, `shomado-layout`,
-  `shomado-font`, `shomado-image`, `shomado-raster`, and planned
-  browser/stdlib modules such as `crypto`, `streams`, `fetch`, `storage`, and
-  `webidl`). Decomposition follows efficiency: extract cohesive
-  browser/JS subsystems into separate `.wasm` modules (~80%+ of the browser
-  stack) without splitting tight hot loops across linear memories
-  unnecessarily. Modules default to zero-dependency pure Rust on
-  `wasm32-unknown-unknown` (see [doc/wasm-modules.md](doc/wasm-modules.md) and
+  (`shomado-unicode`, `shomado-regexp`, `shomado-wasi`, `shomado-dom`,
+  `shomado-html`, `shomado-css`, `shomado-layout`, `shomado-font`,
+  `shomado-image`, `shomado-raster`, and planned browser/stdlib modules such
+  as `crypto`, `streams`, `fetch`, `storage`, and `webidl`). Decomposition
+  follows efficiency and isolation: keep untrusted decoders (`image`, `font`,
+  `raster`) and WASI/document subsystems in separate `.wasm` modules without
+  splitting tight JS hot loops across linear memories unnecessarily. Modules
+  default to zero-dependency pure Rust on `wasm32-unknown-unknown` (see
+  [doc/wasm-modules.md](doc/wasm-modules.md) and
   [doc/document-engine.md](doc/document-engine.md)).
 - **`shojs` (`shojs/`, binary `shojs`):** Near-term Node.js-compatible CLI
-  runtime linking `shoken` and `shomado`. Grants Node-compatible host
+  runtime linking `shoken` (`NativeRing`), native `sho-js`, and AOT-embedded
+  `shomado` modules (`unicode`, `regexp`, `wasi`). Grants Node-compatible host
   capabilities by default so real scripts and HTTP servers run as drop-in
   stand-ins for A/B testing against Node.js/V8, while exposing opt-in
   sandboxing flags (`--deny-*`, `--allow-*`, `--fuel`) backed by `shoken`'s
   default-deny `CapTable`.
 - **`websho` (`websho/`, binary `websho`):** Default-deny headless web browser
-  assembled from `shoken` and AOT-embedded `shomado` modules (`unicode`,
-  `regexp`, `dom`, `html`, `css`, `font`, `image`, `layout`, `raster`, and
-  `js --features browser`), exposing a one-shot CLI (including `--screenshot`)
-  and an RFC 6455 WebSocket + Protocol Buffers v1 remote control server
-  (`interfaces/websho/v1/browser.proto`).
+  combining a privileged broker process, a `seccomp-bpf`-sandboxed per-site
+  child renderer process (linking native `sho-js --features browser` and
+  `shomado` document/layout modules), and a host `Compositor` running
+  AOT-embedded `shomado-font`, `shomado-image`, and `shomado-raster` in
+  isolated `shoken` WASM domains, exposing a one-shot CLI (including
+  `--screenshot`) and an RFC 6455 WebSocket + Protocol Buffers v1 remote
+  control server (`interfaces/websho/v1/browser.proto`).
 
 ## System overview
 
@@ -47,18 +59,21 @@ Four deliverables share one native engine and one guest completion-ring ABI:
               shojs / websho / downstream Rust embedders
                                   |
            Curated WasmKit facade (Engine, Module, Store,
-                  Kernel, CompletionRing, shoken::aot)
+                  Kernel, CompletionRing, NativeRing, shoken::aot)
                                   |
    +-------------------------------------------------------------+
-   | OS process boundary (macro isolation)                       |
+   | OS process boundary (macro isolation: seccomp-bpf renderer) |
    |                                                             |
-   |  +-------------------------------------------------------+  |
-   |  | shomado WASM components (micro isolation: SFI)        |  |
-   |  | js | wasi | regexp | unicode | dom | html | css       |  |
-   |  +-------------------------------------------------------+  |
-   |                             |                               |
-   |   Shared contracts: `sho-abi` (ring/broker/SHCP/DOM)        |
-   |        Sole persistent guest ABI: `sho.ring_enter`          |
+   |  +------------------------+  +---------------------------+  |
+   |  | native sho-js (x64-v3) |  | shomado WASM components   |  |
+   |  | T0 VM -> T1 clif_emit  |  | (micro isolation: SFI)    |  |
+   |  | -> T2 JS-SSA (jit_ssa) |  | wasi | regexp | unicode   |  |
+   |  |                        |  | dom | html | css | layout |  |
+   |  |                        |  | font | image | raster     |  |
+   |  +-----------+------------+  +-------------+-------------+  |
+   |              |                             |                |
+   |   NativeRing (in-process)     sho.ring_enter (guest ABI)    |
+   |         Shared contracts: `sho-abi` (ring/broker/SHCP/DOM)  |
    |   (LOG, IPC, TIMEOUT, MODULE/WASM_CTL, FS, NET, DNS, PROC)  |
    |                             |                               |
    |  +-------------------------------------------------------+  |
@@ -376,9 +391,16 @@ sharing wire contracts from a single source of truth:
   validate`), and kernel modules stay crate-private (`binary` is
   `#[doc(hidden)]` for the AST fuzz oracle).
 - **`shojs` (`shojs/`, binary `shojs`):** Node-compatible CLI linking `shoken`
-  and pure-Rust crypto/TLS/zlib crates (zero C/`*-sys`).
-  - Compiles `wasm/{unicode,regexp,wasi,js}` and 14 lazy Node/Web JS runtime
-    bundles into Cranelift AOT ELF sections at build time.
+  (`NativeRing`), native `sho-js`, and pure-Rust crypto/TLS/zlib crates (zero
+  C/`*-sys`).
+  - Compiles `wasm/{unicode,regexp,wasi}` into Cranelift AOT ELF sections at
+    build time and embeds 14 lazy Node/Web JS runtime bundles directly in
+    native `sho-js`.
+  - Executes JS directly on native 64-bit x86-64-v3 via `sho-js` (with
+    `WebAssembly.*` APIs routed directly to `shoken::Engine` / `Store`) and
+    dispatches all FS/NET/DNS/PROC/IPC/clock operations through
+    `shoken::NativeRing` honoring `CapTable` policies without WASM linear
+    memory staging.
   - Parses CLI execution modes upfront into a typed `RunMode` enum (`main.rs`)
     and splits execution into `runner/{mod,workers,wasi,esm_repl,
     test_runner}.rs`, `sandbox.rs`, `code_cache.rs` (HMAC-SHA256 disk cache),
@@ -403,18 +425,21 @@ sharing wire contracts from a single source of truth:
     `MessageChannel`/`MessagePort`, `node:worker_threads`, WASI 0.2/0.3 HTTP
     serving (`--serve`), WIT validation (`--wit`), and an interactive REPL.
 - **`websho` (`websho/`, binary `websho`):** Sandboxed pure-Rust headless
-  browser linking `shoken` with AOT-compiled `shomado` document, scripting,
-  and visual modules (`unicode`, `regexp`, `dom`, `html`, `css`, `font`,
-  `image`, `layout`, `raster`, and `js` built with `--features browser`).
-  - Runs every page inside a default-deny `shoken` domain (`dom`, `html`,
-    `css`, `font`, `layout`, `js`, 1 MiB fiber stack) holding zero filesystem,
-    process, environment, or raw-socket capabilities; all guest network
-    (`SVC_BROWSER_FETCH`), cookie (`SVC_BROWSER_COOKIE`), origin storage
-    (`SVC_BROWSER_STORAGE`), console (`SVC_BROWSER_CONSOLE`), navigation
-    (`SVC_BROWSER_NAVIGATE`), bundled font (`SVC_BROWSER_FONT`), isolated image
-    decode (`SVC_BROWSER_IMAGE`), and display-list paint handoff
-    (`SVC_BROWSER_PAINT`) operations flow through `BrowserServiceBroker`
-    (`OP_IPC_CALL`).
+  browser combining a privileged host broker + WASM compositor with a
+  `seccomp-bpf`-isolated per-site child renderer process (`renderer_proc.rs` /
+  `seccomp.rs`) running native `sho-js --features browser` alongside
+  AOT-compiled `shomado` document and visual modules (`unicode`, `regexp`,
+  `dom`, `html`, `css`, `font`, `image`, `layout`, `raster`).
+  - Spawns each untrusted site renderer as a dedicated child process locked
+    down with `PR_SET_NO_NEW_PRIVS` and a strict allowlist Linux `seccomp-bpf`
+    filter (no filesystem, network, process-spawn, or ambient syscalls;
+    communicating solely over an inherited `AF_UNIX` `SOCK_SEQPACKET` broker
+    pipe). All guest network (`SVC_BROWSER_FETCH`), cookie
+    (`SVC_BROWSER_COOKIE`), origin storage (`SVC_BROWSER_STORAGE`), console
+    (`SVC_BROWSER_CONSOLE`), navigation (`SVC_BROWSER_NAVIGATE`), bundled font
+    (`SVC_BROWSER_FONT`), isolated image decode (`SVC_BROWSER_IMAGE`), and
+    display-list paint handoff (`SVC_BROWSER_PAINT`) operations flow through
+    `BrowserServiceBroker`.
   - Separates pixel-handling from the renderer via a host `Compositor`
     (`compositor.rs`): each untrusted image decodes in a fresh disposable
     `shomado_image` `Store` and uploads into a lazy per-page
@@ -464,8 +489,9 @@ sharing wire contracts from a single source of truth:
   (see [doc/visual-pipeline.md](doc/visual-pipeline.md)). `raster` depends on
   layout only through the serialized display list, and `image` imports nothing
   so each untrusted file can decode in a disposable store.
-- **`wasm/js`:** Standalone `wasm32-unknown-unknown` compiled JS-to-WASM
-  engine (`cdylib` + `rlib`):
+- **`sho-js` (`sho-js/`, native `rlib`):** Native `>= x86-64-v3` pure-Rust
+  JS engine compiling directly to W^X Cranelift machine code without a WASM
+  guest wrapper:
   - **Value model, allocator, and GC (`gc/`, `runtime/gc_driver.rs`):** 64-bit
     NaN-boxed `JsValue` ABI (`f64`, `Int50`, WTF-16 strings, `BigInt`), dense
     typed GC arenas, hashed hidden-class shapes with dictionary-mode fallback,
@@ -473,43 +499,60 @@ sharing wire contracts from a single source of truth:
     with cached `(data_ptr, live_len)` synced on buffer detach/resize,
     O(1) interned canonical array-index caching, small-object slab allocator
     with 2 MiB compiler scratch bump arena, fallible `ArrayBuffer`/
-    `WebAssembly.Memory` allocation bounded by `Store::max_memory_pages`
-    (`shojs` default 1 GiB + `--max-memory-mb`), RAII `ShadowScope` /
-    `GcInhibitGuard` rooting, and a two-generation Young/Old tracing GC with
-    compiled inline write barriers, remembered sets, and ephemeron
+    `WebAssembly.Memory` allocation bounded by `--max-memory-mb` (`shojs`
+    default 1 GiB), RAII `ShadowScope` / `GcInhibitGuard` rooting, and a
+    two-generation Young/Old tracing GC with compiled inline write barriers,
+    remembered sets, Cranelift `user_stack_maps` native frame walking for
+    Tier-2 JS-SSA frames (`trace_ssa_stack_maps`), and ephemeron
     `WeakMap`/`WeakSet`, `WeakRef`, and `FinalizationRegistry`.
-  - **Host extension interface (`ext.rs`) and opt-in Node host (`node/`):**
-    Core JS runtime and compiler hold zero `crate::node` references,
-    communicating with optional host layers strictly through
-    `HostRuntimeHooks`, opaque `HostState` (traced via GC hooks),
-    `HostClassId` objects, and the per-`Runtime` `AsyncContext` register
-    (`AsyncContextSnapshot`, propagated across Promises, microtasks, timers,
-    and host async continuations); Node globals, declarative `node/manifest.rs`
-    bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
-  - **Parser, Tier-0 VM, and compiler (`parser/`, `vm/`, `compiler/`):**
-    Streaming on-demand lexer feeding an iterative Pratt/statement parser
-    (`parser/{mod,stmt,expr,validate}.rs`, `MAX_PARSE_DEPTH = 128` true-nesting
-    guard) with ESM top-level `await`; selective Tier-0 stack bytecode VM for
-    cold scripts, direct `eval`, and lazy functions with automatic hotness
-    promotion to compiled WASM; single-parser `PreParser` lazy compilation
-    (32 KiB / 48-token default), compile-time `RtFn` import table
-    (`rt_abi.rs`), typed `CompileError` (`error.rs`), flat-arena typed
-    expression IR (`ir.rs`) lowering every `ast::Expr` exhaustively into a
-    single `ValRepr`-polymorphic WASM emitter
-    (`ir_emit/{mod,assign,cold,class}.rs`), safe function-scoped `var` and
-    dynamic-bound loop numeric unboxing (`num_analysis.rs`), inline
-    `TypedArray` loads/stores (`elem_inline.rs`), inline `Math.*` / aliased
-    `Math.imul` / `~x` / `+x` (`math_inline.rs`), pre-built-shape inline pure
-    class field initializers and zero-copy constructors, loop-invariant
-    property-shape CSE, monomorphic and unrolled out-of-line 4-way polymorphic
-    property ICs (`ic_poly.rs`: own data, proto data, ES module namespace live
-    bindings, cross-script compiled getters, `TypedArray` prototypes, and
-    inline shape-transition SETs), per-script `script_fast_ok` cross-script
-    register-ABI `call_indirect`, per-function `FLAG_USES_NEW_TARGET`
-    tracking, outlined numeric/bitwise `$__binop_slow` stubs, and
-    cost-prioritized background Tier-2 Cranelift + mid-loop OSR promotion
-    (with `opt_level=none` fallback above 32,768 WASM instructions to prevent
-    monolithic-function worker starvation).
+  - **Host extension interface (`ext.rs`, `host.rs`) and opt-in Node host
+    (`node/`):** Core JS runtime and compiler hold zero `crate::node`
+    references, communicating with optional host layers strictly through
+    `HostRuntimeHooks`, `JsHost` (`NativeRing` / broker IPC), opaque
+    `HostState` (traced via GC hooks), `HostClassId` objects, and the
+    per-`Runtime` `AsyncContext` register (`AsyncContextSnapshot`, propagated
+    across Promises, microtasks, timers, and host async continuations); Node
+    globals, declarative `node/manifest.rs` bundles, and `node/*` modules
+    remain inactive for pure ECMA-262 embedders.
+  - **Parser, Tier-0 VM, direct Cranelift Tier-1/Tier-2 (`clif_emit`), and
+    Rank-2 JS-semantic SSA IR (`jit_ssa`):**
+    - Streaming on-demand lexer feeding an iterative Pratt/statement parser
+      (`parser/{mod,stmt,expr,validate}.rs`, `MAX_PARSE_DEPTH = 128`
+      true-nesting guard) with ESM top-level `await`; single-parser
+      `PreParser` lazy compilation (32 KiB / 48-token default); selective
+      Tier-0 stack bytecode VM (`vm/`) for cold scripts, direct `eval`, and
+      lazy functions collecting `FunctionFeedback` (`feedback.rs`) before
+      automatic hotness promotion.
+    - **Tier-1 / baseline Tier-2 (`compiler/`, `clif_ir.rs`, `clif_emit.rs`):**
+      Compiles JS AST -> typed expression IR (`ir.rs`) -> `ClifModule` ->
+      direct x86-64-v3 `CallConv::SystemV` W^X machine code via Cranelift
+      (`opt_level=none` for instant Tier-1, `opt_level=speed` with ASLR-safe
+      PC-relative GOT relocations and disk `CodeCache` for Tier-2, falling back
+      to `none` above 32,768 ops), with safe `var`/loop unboxing, inline
+      `TypedArray`/`Math.*`/class-field fast paths, monomorphic and 4-way
+      polymorphic property ICs (`ic_poly.rs`), and `func_table` routing for
+      SSA-promoted sibling callees.
+    - **Rank-2 optimizing JS-semantic SSA IR (`jit_ssa/{ir,ast_scan,build,opt,
+      lower,deopt}.rs`):** Background Tier-2 compiles hot SSA-eligible
+      functions (including delazified functions from >32 KiB libraries) into a
+      typed CFG SSA IR with speculative monomorphic cross-script inlining
+      (guarded by `GuardGlobalCallee` over `global_obj`, `proto_epoch`,
+      `slots_len`, and `table_slot`), parameter/`var`/`let`/asm.js unboxing
+      (wrapping `(a ± b) | 0`, `Math.imul`, `Int32 -> Float64` one-time
+      overflow re-specialization), forward type propagation & constant folding,
+      inner-to-outer JS-alias-aware LICM, counted-loop TypedArray/Array BCE
+      (including nested `base + iv` preheader `GuardLoopBound` hoisting and
+      register-only `LoopTickCheckIv` cooperative polling), and direct
+      Cranelift lowering using disjoint `AliasRegion`s (`rt_vmctx`,
+      `obj_header`, `ta_header`, `ta_data`, `arr_header`, `arr_data`, per-slot
+      `obj_prop`). Fast-ABI SSA frames eliminate `ShadowStack` traffic
+      entirely by marking live `JsValue` registers with
+      `declare_value_needs_stack_map` and linking a 6-instruction
+      `ssa_rt_trampoline` to `Runtime::ssa_exit_frame` for precise GC root
+      walking. Cold deopt side-exits execute zero-overhead pure-prefix entry
+      restarts (`js_rt_ssa_deopt_entry`) or exact post-effect mid-function
+      general-JS SSA continuations (`js_rt_ssa_deopt_mid`, never duplicating
+      side effects) while reverting `func_table` to baseline.
   - **Standard library and explicit boundaries:** Declarative domain builtin
     tables and modular realm installers (`builtins/*`), ES2025 built-ins plus
     foundational ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM`

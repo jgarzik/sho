@@ -138,7 +138,7 @@ impl Runtime {
 
     /// Promotes a hot [`JsFunction::Bytecode`] closure (with `parent_lazy`) to
     /// compiled WASM and patches `fn_ref` in place to [`JsFunction::Compiled`].
-    fn promote_bytecode_fn(
+    pub(crate) fn promote_bytecode_fn(
         &mut self,
         fn_ref: GcRef,
         bf: &crate::vm::BytecodeFnData,
@@ -170,6 +170,62 @@ impl Runtime {
             *slot = JsFunction::Compiled(compiled);
         }
         Ok(compiled)
+    }
+
+    /// Eagerly delazifies a global helper function referenced by a hot Tier-2
+    /// SSA caller so its AST and compiled `table_slot` are available for
+    /// speculative inlining (never leaves a pending exception on failure).
+    pub(crate) fn eagerly_delazify_global_callee(&mut self, name: &str) {
+        let Some(sym) = self.interner.lookup(name) else {
+            return;
+        };
+        let gobj = self.heap.get_object(self.global_obj);
+        let prop = if let Some(dict) = gobj.dict.as_deref() {
+            dict.lookup(sym)
+        } else {
+            self.shapes.lookup(gobj.shape, sym)
+        };
+        let Some(gp) = prop else {
+            return;
+        };
+        if gp.attrs.is_accessor() {
+            return;
+        }
+        let Some(val) = gobj.slots.get(gp.slot as usize).copied() else {
+            return;
+        };
+        let Some(fn_ref) = val.as_object_ref() else {
+            return;
+        };
+        enum Action {
+            Bytecode(Box<crate::vm::BytecodeFnData>, u32, u32),
+            LazyCompiled(crate::gc::CompiledFnData),
+        }
+        let action = match &self.heap.get_object(fn_ref).kind {
+            ObjectKind::Function(JsFunction::Bytecode(bf)) => {
+                if let Some((parent_sid, lazy_idx)) = bf.parent_lazy {
+                    Some(Action::Bytecode(bf.clone(), parent_sid, lazy_idx))
+                } else {
+                    None
+                }
+            }
+            ObjectKind::Function(JsFunction::Compiled(cf)) if cf.is_lazy() => {
+                Some(Action::LazyCompiled(*cf))
+            }
+            _ => None,
+        };
+        if let Some(act) = action {
+            let saved_exc = std::mem::replace(&mut self.pending_exception, JsValue::EMPTY);
+            match act {
+                Action::Bytecode(bf, parent_sid, lazy_idx) => {
+                    let _ = self.promote_bytecode_fn(fn_ref, &bf, parent_sid, lazy_idx);
+                }
+                Action::LazyCompiled(cf) => {
+                    let _ = self.ensure_compiled_fn(fn_ref, cf);
+                }
+            }
+            self.pending_exception = saved_exc;
+        }
     }
 
     /// Compiles a lazily pre-parsed function on first invocation (or reuses a
@@ -215,7 +271,25 @@ impl Runtime {
             let res = hook(self, parent_script_id, lazy_idx);
             self.pop_active_script();
             self.shadow.pop_to(saved_sp);
-            res?
+            let compiled = res?;
+            // Preserve parameter/site feedback already collected while this lazy
+            // function executed in Tier-0 bytecode so the very first Tier-1
+            // loop tick sees exact `TypedArray` / `Array` / `Int32` types!
+            let tier0_fb = self
+                .scripts
+                .get(parent_script_id as usize)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.lazy_funcs.get(lazy_idx as usize))
+                .and_then(|e| e.bytecode.as_ref())
+                .and_then(|bm| bm.funcs.first())
+                .map(|f| f.feedback.borrow().clone());
+            if let Some(t0) = tier0_fb
+                && let Some(Some(child)) = self.scripts.get_mut(compiled.child_script_id as usize)
+                && let Some(dst) = child.feedback.funcs.first_mut()
+            {
+                dst.merge_from(&t0);
+            }
+            compiled
         };
 
         let mut patched = cf;

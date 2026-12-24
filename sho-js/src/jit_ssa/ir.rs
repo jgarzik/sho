@@ -361,6 +361,9 @@ pub enum SsaOp {
         args: Vec<ValId>,
     },
     LoopTickCheck,
+    /// Zero-memory cooperative loop poll for counted `+1` induction variables:
+    /// polls runtime every 4096 iterations via `(iv & 4095) == 0` in registers.
+    LoopTickCheckIv(ValId),
 }
 
 impl SsaOp {
@@ -425,6 +428,7 @@ impl SsaOp {
                 | Self::CallSelfFast { .. }
                 | Self::CallDirectFast { .. }
                 | Self::LoopTickCheck
+                | Self::LoopTickCheckIv(_)
         )
     }
 
@@ -526,7 +530,8 @@ impl SsaOp {
             | Self::F64Floor(val)
             | Self::F64Ceil(val)
             | Self::F64Trunc(val)
-            | Self::BoolNot(val) => f(*val),
+            | Self::BoolNot(val)
+            | Self::LoopTickCheckIv(val) => f(*val),
             Self::GuardShape { obj, .. }
             | Self::GuardTypedArray { obj, .. }
             | Self::GuardDenseArray { obj, .. } => f(*obj),
@@ -654,7 +659,8 @@ impl SsaOp {
             | Self::F64Floor(val)
             | Self::F64Ceil(val)
             | Self::F64Trunc(val)
-            | Self::BoolNot(val) => *val = f(*val),
+            | Self::BoolNot(val)
+            | Self::LoopTickCheckIv(val) => *val = f(*val),
             Self::GuardShape { obj, .. }
             | Self::GuardTypedArray { obj, .. }
             | Self::GuardDenseArray { obj, .. } => *obj = f(*obj),

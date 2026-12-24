@@ -306,3 +306,59 @@ adaptive `opt_level` above 32K instructions, and outlining `$__binop_slow`:
 | `let_i_lt_param` / `Uint32Array` kernel (P-core) | 19.5 / 58.0 ms | 0.51 / 2.65 ms | 38x / 21.9x |
 | `new_class_4_fields` / `new_class_ctor_4_args` (P-core) | 218.7 / 102.2 ns | 39.9 / 54.4 ns | 5.5x / 1.88x |
 | `scripts/bench_vs_node.py` (5 workloads) | wins 5/5 | 1.77x–4.82x faster | cold `3.41 ms` |
+
+### Rank 1 (native `sho-js` + `clif_emit`) & Rank 2 (JS-semantic SSA IR `jit_ssa`) wave
+
+Measured on the same Intel Core Ultra 9 285K host (Linux `6.8.0-155-generic`,
+pinned to P-core `cpu2`, `scaling_governor=powersave`, Node.js `v26.15.1`) with
+`tools/bench-js --modes cold,warm,steady --runs 5` after migrating `sho-js` to
+native 64-bit x86-64-v3 direct Cranelift (`clif_emit`), adding `shoken::NativeRing`
+and `websho` `seccomp-bpf` per-site child renderers, and adding the Rank-2
+JS-semantic SSA IR optimizing compiler (`jit_ssa`: feedback vectors, speculative
+monomorphic cross-script inlining, parameter/`var`/`let`/asm.js unboxing,
+wrapping `(a ± b) | 0`, inner-to-outer JS-alias LICM, counted-loop & nested
+`base + iv` BCE, Cranelift `AliasRegion`s, pure-prefix/mid-function deopt, and
+Cranelift `user_stack_maps` GC root walking with zero `ShadowStack` in fast-ABI
+SSA frames). Ratios report `node / sho` (`> 1.0x` means `shojs` is faster,
+`< 1.0x` means `shojs` is slower):
+
+- **Cold CLI (`23/23` wins):** `shojs` beats Node.js on all 23 of 23 cases
+  (`1.25x`–`6.26x` faster, `18.6–20.4 MiB` vs `45.2–56.6 MiB` RSS; `large_cold_bundle_300fn`
+  improved from `52.99 ms` / `0.35x` to `15.40 ms` / `1.27x` faster than Node,
+  and all four ~37 KiB library bundles run `1.59x`–`1.68x` faster than Node).
+- **Steady hot (`jit_ssa` wins):** `recursive_fib_24` (`0.2506 ms`, `1.43x` faster
+  than Node, up from `0.88 ms` / `0.41x`), `try_catch_hot_and_throw` (`0.2437 ms`,
+  `1.79x` faster than Node), `lib_typed_array_crypto_32k` (`0.0559 ms`, `1.80x`
+  faster than Node, `13.8x` faster than Tier-1), `lib_mono_shapes_pipeline_32k`
+  (`0.0353 ms`, `13.8x` faster than Tier-1), `lib_matrix_f64_32k` (`0.1631 ms`,
+  `4.3x` faster than Tier-1), `macro_sieve_50k` (`0.3496 ms`, `0.73x`),
+  `macro_json_tree_transform` (`0.7955 ms`, `0.57x`, `2.4x` faster than before),
+  and `large_cold_bundle_300fn` (`0.0298 ms`, `0.46x`, `1.83x` faster than before).
+
+| Benchmark | Cold `sho` | Cold `node` | Cold `node/sho` | Steady `sho` | Steady `node` | Steady `node/sho` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cold_expr_1_plus_2` | 3.10 ms | 19.40 ms | 6.26x | 0.0000 ms | 0.0000 ms | — |
+| `numeric_loop_1m` | 8.40 ms | 26.29 ms | 3.13x | 1.7965 ms | 1.4571 ms | 0.81x |
+| `recursive_fib_24` | 7.82 ms | 21.29 ms | 2.72x | 0.2506 ms | 0.3587 ms | 1.43x |
+| `object_shapes_100k` | 8.76 ms | 19.67 ms | 2.24x | 0.2795 ms | 0.0493 ms | 0.18x |
+| `array_map_filter_20k` | 7.88 ms | 21.53 ms | 2.73x | 0.2661 ms | 0.0652 ms | 0.25x |
+| `closure_calls_100k` | 5.46 ms | 17.10 ms | 3.13x | 0.4237 ms | 0.0715 ms | 0.17x |
+| `cyclic_gc_10k` | 4.89 ms | 17.65 ms | 3.61x | 0.3504 ms | 0.0020 ms | 0.01x |
+| `eval_compile_unload_200` | 4.37 ms | 14.48 ms | 3.31x | 0.1696 ms | 0.0144 ms | 0.08x |
+| `poly_proto_access_50k` | 8.94 ms | 17.16 ms | 1.92x | 0.6274 ms | 0.0587 ms | 0.09x |
+| `string_concat_slice_20k` | 9.19 ms | 21.80 ms | 2.37x | 1.5452 ms | 0.6989 ms | 0.45x |
+| `json_roundtrip_500` | 7.35 ms | 19.09 ms | 2.60x | 0.5080 ms | 0.2585 ms | 0.51x |
+| `map_set_churn_20k` | 8.50 ms | 19.75 ms | 2.32x | 0.4798 ms | 0.2468 ms | 0.51x |
+| `gen_iter_for_of_20k` | 8.15 ms | 20.60 ms | 2.53x | 0.5404 ms | 0.1397 ms | 0.26x |
+| `promise_microtask_5k` | 6.63 ms | 21.04 ms | 3.17x | 0.7176 ms | 0.2693 ms | 0.38x |
+| `try_catch_hot_and_throw` | 5.21 ms | 20.03 ms | 3.84x | 0.2437 ms | 0.4360 ms | 1.79x |
+| `macro_nbody_f64` | 18.68 ms | 23.43 ms | 1.25x | 3.3686 ms | 0.2668 ms | 0.08x |
+| `macro_json_tree_transform` | 8.94 ms | 18.23 ms | 2.04x | 0.7955 ms | 0.4508 ms | 0.57x |
+| `macro_sieve_50k` | 6.70 ms | 18.93 ms | 2.82x | 0.3496 ms | 0.2540 ms | 0.73x |
+| `large_cold_bundle_300fn` | 15.40 ms | 19.51 ms | 1.27x | 0.0298 ms | 0.0136 ms | 0.46x |
+| `lib_typed_array_crypto_32k` | 13.88 ms | 22.07 ms | 1.59x | 0.0559 ms | 0.1008 ms | 1.80x |
+| `lib_matrix_f64_32k` | 14.27 ms | 23.15 ms | 1.62x | 0.1631 ms | 0.0663 ms | 0.41x |
+| `lib_asmjs_hash_var_32k` | 13.37 ms | 22.25 ms | 1.66x | 0.2945 ms | 0.0622 ms | 0.21x |
+| `lib_mono_shapes_pipeline_32k` | 14.92 ms | 25.07 ms | 1.68x | 0.0353 ms | 0.0217 ms | 0.61x |
+| **Geomean (4 `lib_32k` cases)** | — | — | **1.64x** | — | — | **0.56x** |
+| **Geomean (22 non-startup cases)** | — | — | **2.32x** | — | — | **0.32x** |

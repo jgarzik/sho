@@ -957,6 +957,35 @@ impl<'a> Builder<'a> {
     }
 
     fn lower_binary(&mut self, op: BinOp, left: &Expr, right: &Expr) -> Option<VarBinding> {
+        // Asm.js / wrapping i32 idiom: `(a + b) | 0` and `(a - b) | 0` on two
+        // `Int32` operands are exact in IEEE-754 f64 (`|a ± b| <= 2^32 < 2^53`),
+        // so `ToInt32(a ± b)` is bit-for-bit identical to wrapping `i32` add/sub
+        // with ZERO overflow check and ZERO deopt!
+        if op == BinOp::BitOr
+            && matches!(right, Expr::Number(n) if *n == 0.0)
+            && let Expr::Binary(inner_op @ (BinOp::Add | BinOp::Sub), a, b) = left
+        {
+            let av = self.lower_expr_binding(a)?;
+            let bv = self.lower_expr_binding(b)?;
+            if av.ty == SsaType::Int32 && bv.ty == SsaType::Int32 {
+                let res = if *inner_op == BinOp::Add {
+                    self.emit(SsaType::Int32, SsaOp::I32Add(av.val, bv.val))
+                } else {
+                    self.emit(SsaType::Int32, SsaOp::I32Sub(av.val, bv.val))
+                };
+                return Some(VarBinding::plain(res, SsaType::Int32));
+            }
+            // Fallback: fall through to f64 add/sub + ToInt32.
+            let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
+            let bf = self.coerce_to(bv.val, bv.ty, SsaType::Float64)?;
+            let f = if *inner_op == BinOp::Add {
+                self.emit(SsaType::Float64, SsaOp::F64Add(af, bf))
+            } else {
+                self.emit(SsaType::Float64, SsaOp::F64Sub(af, bf))
+            };
+            let res = self.emit(SsaType::Int32, SsaOp::F64ToI32Trunc(f));
+            return Some(VarBinding::plain(res, SsaType::Int32));
+        }
         let l = self.lower_expr_binding(left)?;
         let r = self.lower_expr_binding(right)?;
         match op {
@@ -1128,9 +1157,7 @@ impl<'a> Builder<'a> {
         };
         let cur = self.vars.get(name)?.clone();
         let delta = if op == UpdateOp::Inc { 1 } else { -1 };
-        let (next_val, next_ty) = if cur.ty == SsaType::Int32
-            && (self.ctx.feedback.deopt_reasons & deopt_reason::INT32_OVERFLOW) == 0
-        {
+        let (next_val, next_ty) = if cur.ty == SsaType::Int32 && self.ctx.feedback.deopt_count < 2 {
             let c1 = self.emit(SsaType::Int32, SsaOp::ConstI32(delta));
             let d = self.make_deopt(deopt_reason::INT32_OVERFLOW);
             let nv = self.emit(

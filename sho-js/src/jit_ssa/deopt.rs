@@ -128,6 +128,10 @@ pub struct SsaTier2Meta {
     pub baseline_std_ptr: *const u8,
     pub baseline_fast_ptr: Option<*const u8>,
     pub is_strict: bool,
+    /// Optional retained AST for one-time re-specialization after an `INT32_OVERFLOW`
+    /// deopt (widening `Int32` accumulators to unboxed `Float64`; dropped immediately
+    /// after the single re-compile).
+    pub respec_ast: Option<Arc<crate::ast::FuncNode>>,
     pub ssa_func: Arc<SsaFunc>,
     pub arena: Arc<CodeArena>,
 }
@@ -180,13 +184,22 @@ pub fn trace_ssa_stack_maps(rt: &Runtime, roots: &mut Vec<GcRoot>) {
 
 /// Records `reason` on `FunctionFeedback` and immediately reverts the
 /// function's `func_table` standard & fast slots back to the baseline Cranelift
-/// pointers so future calls never deopt-loop.
+/// pointers so future calls never deopt-loop. On the first `INT32_OVERFLOW`
+/// deopt of a function carrying `respec_ast`, synchronously re-specializes it
+/// once with `INT32_OVERFLOW` recorded so accumulators compile as unboxed `Float64`.
 fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Option<SsaTier2Meta> {
     let meta = rt.ssa_tier2_metas.get(&meta_key)?.clone();
+    let mut updated_fb = None;
     if let Some(Some(script)) = rt.scripts.get_mut(meta.script_id as usize)
         && let Some(fb) = script.feedback.funcs.get_mut(meta.func_idx as usize)
     {
         fb.record_deopt(reason);
+        if fb.deopt_count == 1
+            && (reason & crate::feedback::deopt_reason::INT32_OVERFLOW) != 0
+            && meta.respec_ast.is_some()
+        {
+            updated_fb = Some(fb.clone());
+        }
     }
     if !meta.baseline_std_ptr.is_null() {
         rt.patch_func_table_slot(meta.table_slot, meta.baseline_std_ptr);
@@ -195,6 +208,46 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
         && !fptr.is_null()
     {
         rt.patch_func_table_slot(fslot, fptr);
+    }
+    if let (Some(fb), Some(ast)) = (updated_fb, meta.respec_ast.as_ref()) {
+        let empty_callees = HashMap::default();
+        let empty_by_id = HashMap::default();
+        let empty_props = HashMap::default();
+        let ctx = crate::jit_ssa::BuildContext {
+            script_id: meta.script_id,
+            func_idx: meta.func_idx,
+            feedback: &fb,
+            callees_by_name: &empty_callees,
+            callees_by_id: &empty_by_id,
+            mono_props: &empty_props,
+        };
+        if let Some(mut new_ssa) = crate::jit_ssa::build_ssa_func(ast, &ctx) {
+            crate::jit_ssa::optimize_ssa_func(&mut new_ssa);
+            if let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&new_ssa, meta.is_strict) {
+                let new_arena = compiled.arena.clone();
+                if let Some(Some(script)) = rt.scripts.get_mut(meta.script_id as usize) {
+                    // Retain prior SSA arena until script unload in case active frames remain.
+                    script.retired_arenas.push(meta.arena.clone());
+                }
+                rt.ssa_stack_maps
+                    .register(meta.script_id, &new_arena, compiled.stack_maps);
+                // SAFETY: `std_offset` and `fast_offset` are valid offsets inside `new_arena`.
+                let std_ptr = unsafe { new_arena.base().add(compiled.std_offset.0) };
+                let fast_ptr = compiled.fast_offset.map(|fo| unsafe {
+                    // SAFETY: `fo.0` is an in-bounds entry offset inside `new_arena`.
+                    new_arena.base().add(fo.0)
+                });
+                let mut new_meta = meta.clone();
+                new_meta.respec_ast = None;
+                new_meta.ssa_func = Arc::new(new_ssa);
+                new_meta.arena = new_arena;
+                rt.ssa_tier2_metas.insert(meta_key, new_meta);
+                rt.patch_func_table_slot(meta.table_slot, std_ptr);
+                if let (Some(fs), Some(fp)) = (meta.fast_table_slot, fast_ptr) {
+                    rt.patch_func_table_slot(fs, fp);
+                }
+            }
+        }
     }
     Some(meta)
 }
@@ -639,7 +692,7 @@ fn eval_ssa_op_general(
             rt.shadow.pop_to(saved_sp);
             r
         }
-        SsaOp::LoopTickCheck => {
+        SsaOp::LoopTickCheck | SsaOp::LoopTickCheckIv(_) => {
             rt.check_loop_interrupt(4096)?;
             Ok(JsValue::TRUE)
         }

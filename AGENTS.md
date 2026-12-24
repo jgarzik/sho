@@ -26,8 +26,9 @@ Rules that are easy to miss:
 - Pin Cargo dependencies to major versions only.
 - Do not hyper-split the core engine into many small crates, and do not extract
   native engine/kernel primitives into guest WASM unnecessarily. Keep the
-  native engine in `shoken`, CLI/app binaries in their app crates (`shojs`,
-  `websho`), and modular guest `.wasm` components under `wasm/<name>`.
+  native WASM/IO engine in `shoken`, the native x86-64-v3 JS engine in
+  `sho-js`, CLI/app binaries in their app crates (`shojs`, `websho`), and
+  modular guest `.wasm` components under `wasm/<name>`.
 - An unimplemented WebAssembly instruction or proposal must fail explicitly,
   never act as a no-op.
 - Always delete dead code. Never hide obsolete code behind conditional

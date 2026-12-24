@@ -602,11 +602,17 @@ impl ScriptFeedback {
         }
     }
 
-    /// Releases retained ASTs once Tier-2 optimization finishes so long-lived
-    /// scripts keep minimal heap footprint.
+    /// Releases large retained ASTs once Tier-2 optimization finishes while
+    /// keeping small (`<= 32` top-level statements) inline-candidate helper ASTs
+    /// available for cross-script speculative inlining.
     pub fn release_asts(&mut self) {
-        self.func_asts.clear();
-        self.func_asts.shrink_to_fit();
+        for slot in &mut self.func_asts {
+            if let Some(ast) = slot
+                && ast.body.len() > 32
+            {
+                *slot = None;
+            }
+        }
     }
 }
 

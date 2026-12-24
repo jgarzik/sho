@@ -106,7 +106,7 @@ pub(super) fn collect_var_decls(stmts: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
-pub(super) fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+pub(crate) fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
     match stmt {
         Stmt::Block(b) => {
             for s in b {
@@ -293,4 +293,103 @@ pub(super) fn count_ast_nodes(stmts: &[Stmt]) -> usize {
         }
     }
     n
+}
+
+/// Collects direct identifier callee names (`foo(...)`) inside `stmt` so Tier-2
+/// promotion can eagerly delazify cold global helper callees (e.g. an epilogue
+/// helper called once after a hot loop) for speculative inlining.
+pub(crate) fn collect_direct_callees_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match stmt {
+        Stmt::Block(b) => {
+            for s in b {
+                collect_direct_callees_in_stmt(s, out);
+            }
+        }
+        Stmt::VarDecl { decls, .. } => {
+            for d in decls {
+                if let Some(init) = &d.init {
+                    collect_direct_callees_in_expr(init, out);
+                }
+            }
+        }
+        Stmt::Expr(e) | Stmt::Return(Some(e)) => collect_direct_callees_in_expr(e, out),
+        Stmt::If { test, cons, alt } => {
+            collect_direct_callees_in_expr(test, out);
+            collect_direct_callees_in_stmt(cons, out);
+            if let Some(a) = alt {
+                collect_direct_callees_in_stmt(a, out);
+            }
+        }
+        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+            collect_direct_callees_in_expr(test, out);
+            collect_direct_callees_in_stmt(body, out);
+        }
+        Stmt::For {
+            init,
+            test,
+            update,
+            body,
+        } => {
+            if let Some(fi) = init.as_deref() {
+                match fi {
+                    ForInit::Expr(e) => collect_direct_callees_in_expr(e, out),
+                    ForInit::Var(_, decls) => {
+                        for d in decls {
+                            if let Some(e) = &d.init {
+                                collect_direct_callees_in_expr(e, out);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(t) = test {
+                collect_direct_callees_in_expr(t, out);
+            }
+            if let Some(u) = update {
+                collect_direct_callees_in_expr(u, out);
+            }
+            collect_direct_callees_in_stmt(body, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_direct_callees_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name) = callee.as_ref() {
+                out.insert(name.clone());
+            } else {
+                collect_direct_callees_in_expr(callee, out);
+            }
+            for a in args {
+                match a {
+                    CallArg::Expr(e) | CallArg::Spread(e) => collect_direct_callees_in_expr(e, out),
+                }
+            }
+        }
+        Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+            collect_direct_callees_in_expr(l, out);
+            collect_direct_callees_in_expr(r, out);
+        }
+        Expr::Unary(_, a) => collect_direct_callees_in_expr(a, out),
+        Expr::Assign { right, .. } => collect_direct_callees_in_expr(right, out),
+        Expr::Conditional { test, cons, alt } => {
+            collect_direct_callees_in_expr(test, out);
+            collect_direct_callees_in_expr(cons, out);
+            collect_direct_callees_in_expr(alt, out);
+        }
+        Expr::Sequence(es) => {
+            for e in es {
+                collect_direct_callees_in_expr(e, out);
+            }
+        }
+        Expr::Member { obj, prop, .. } => {
+            collect_direct_callees_in_expr(obj, out);
+            if let MemberProp::Computed(p) = prop {
+                collect_direct_callees_in_expr(p, out);
+            }
+        }
+        _ => {}
+    }
 }

@@ -285,6 +285,186 @@ fn build_large_cold_bundle_300fn() -> (String, String) {
     (script, setup)
 }
 
+/// Generates ~36 KiB of realistic cold library helper functions (mimicking
+/// real >32 KiB crypto / numerical / utility bundles like libsodium/UOV/Revera)
+/// prefixed onto a hot workload kernel so lazy parsing + selective Tier-2
+/// promotion are measured on realistic library sizes.
+fn build_cold_library_padding(prefix: &str, count: usize) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(count * 360);
+    for i in 0..count {
+        let a = (i * 11 + 3) % 251 + 1;
+        let b = (i * 17 + 7) % 241 + 1;
+        let _ = writeln!(
+            out,
+            "function {prefix}_aux_{i}(buf, off, len) {{\n\
+             \x20 var acc = ({a} ^ off) | 0;\n\
+             \x20 for (var k = 0; k < len; k = (k + 1) | 0) {{\n\
+             \x20   var v = buf[(off + k) & 255] | 0;\n\
+             \x20   acc = (Math.imul(acc ^ v, {b}) + (acc >>> 7)) | 0;\n\
+             \x20 }}\n\
+             \x20 return acc;\n\
+             }}"
+        );
+    }
+    out
+}
+
+/// ~36 KiB TypedArray ARX / `Math.imul` crypto-style stream kernel over 16 KiB buffers.
+fn build_lib_typed_array_crypto_32k() -> (String, String) {
+    let pad = build_cold_library_padding("crypto", 160);
+    let core = r#"
+function rotlMix(x, k) {
+  x = x | 0; k = k | 0;
+  return (((x << k) | (x >>> (32 - k))) ^ Math.imul(x, 0x45d9f3b)) | 0;
+}
+function arxRound(src, dst, n, seed) {
+  n = n | 0; seed = seed | 0;
+  var acc = seed;
+  for (var i = 0; i < n; i = (i + 1) | 0) {
+    var v = (src[i] + acc) | 0;
+    v = rotlMix(v, 7);
+    dst[i] = v;
+    acc = (acc ^ Math.imul(v, 0x27d4eb2d)) | 0;
+  }
+  return acc;
+}
+const __crypto_src = new Int32Array(4096);
+const __crypto_dst = new Int32Array(4096);
+for (let i = 0; i < 4096; i++) __crypto_src[i] = (i * 31 + 17) | 0;
+function __bench() {
+  let h = 0x1234567;
+  for (let r = 0; r < 8; r++) {
+    h = arxRound(__crypto_src, __crypto_dst, 4096, h);
+  }
+  return h;
+}
+"#;
+    let setup = format!("{pad}{core}");
+    let script = format!("(() => {{\n{pad}{core}\nreturn __bench();\n}})()");
+    (script, setup)
+}
+
+/// ~36 KiB `Float64Array` 64x64 matrix multiply + monomorphic config scale kernel.
+fn build_lib_matrix_f64_32k() -> (String, String) {
+    let pad = build_cold_library_padding("linalg", 160);
+    let core = r#"
+function scaleAndDot(a, b, out, cfg) {
+  let sum = 0.0;
+  const f = cfg.alpha;
+  for (let i = 0; i < a.length; i++) {
+    const v = a[i] * f + b[i] * cfg.beta;
+    out[i] = v;
+    sum = sum + v;
+  }
+  return sum;
+}
+function matvec64(mat, vec, out) {
+  let acc = 0.0;
+  for (let r = 0; r < 64; r++) {
+    const base = r * 64;
+    let row = 0.0;
+    for (let c = 0; c < 64; c++) {
+      row = row + mat[base + c] * vec[c];
+    }
+    out[r] = row;
+    acc = acc + row;
+  }
+  return acc;
+}
+const __mat = new Float64Array(4096);
+const __vec = new Float64Array(64);
+const __out = new Float64Array(64);
+const __vecB = new Float64Array(64);
+for (let i = 0; i < 4096; i++) __mat[i] = ((i % 17) - 8) * 0.0625;
+for (let i = 0; i < 64; i++) { __vec[i] = (i + 1) * 0.125; __vecB[i] = 0.5; }
+const __cfg = { alpha: 0.999, beta: 0.001 };
+function __bench() {
+  let total = 0.0;
+  for (let k = 0; k < 20; k++) {
+    total += matvec64(__mat, __vec, __out);
+    total += scaleAndDot(__vec, __vecB, __out, __cfg);
+  }
+  return Math.round(total * 100);
+}
+"#;
+    let setup = format!("{pad}{core}");
+    let script = format!("(() => {{\n{pad}{core}\nreturn __bench();\n}})()");
+    (script, setup)
+}
+
+/// ~36 KiB asm.js-style `Math.imul` / `var` hash pipeline over `Int32Array(8192)`.
+fn build_lib_asmjs_hash_var_32k() -> (String, String) {
+    let pad = build_cold_library_padding("hash", 160);
+    let core = r#"
+function fmix32(h) {
+  h = h | 0;
+  h = h ^ (h >>> 16);
+  h = Math.imul(h, 0x85ebca6b | 0);
+  h = h ^ (h >>> 13);
+  h = Math.imul(h, 0xc2b2ae35 | 0);
+  return (h ^ (h >>> 16)) | 0;
+}
+function hashInt32(arr, n, seed) {
+  n = n | 0; seed = seed | 0;
+  var h = seed;
+  for (var i = 0; i < n; i = (i + 1) | 0) {
+    var k = Math.imul(arr[i], 0xcc9e2d51 | 0);
+    k = ((k << 15) | (k >>> 17)) | 0;
+    k = Math.imul(k, 0x1b873593);
+    h = (h ^ k) | 0;
+    h = ((h << 13) | (h >>> 19)) | 0;
+    h = (Math.imul(h, 5) + (0xe6546b64 | 0)) | 0;
+  }
+  return fmix32(h ^ n);
+}
+const __hash_in = new Int32Array(8192);
+for (let i = 0; i < 8192; i++) __hash_in[i] = (i * 2654435761) | 0;
+function __bench() {
+  var h = 42;
+  for (var r = 0; r < 8; r = (r + 1) | 0) {
+    h = hashInt32(__hash_in, 8192, h);
+  }
+  return h;
+}
+"#;
+    let setup = format!("{pad}{core}");
+    let script = format!("(() => {{\n{pad}{core}\nreturn __bench();\n}})()");
+    (script, setup)
+}
+
+/// ~36 KiB dense `Array` + monomorphic object-shape pipeline over 10k items.
+fn build_lib_mono_shapes_pipeline_32k() -> (String, String) {
+    let pad = build_cold_library_padding("pipe", 160);
+    let core = r#"
+function stepItem(src, dst, cfg) {
+  let acc = 0;
+  const gain = cfg.gain;
+  const bias = cfg.bias;
+  for (let i = 0; i < src.length; i++) {
+    const v = ((src[i] * gain) + bias) | 0;
+    dst[i] = v & 65535;
+    acc = (acc + (v & 65535)) | 0;
+  }
+  return acc;
+}
+const __pipe_src = [];
+const __pipe_dst = [];
+for (let i = 0; i < 10000; i++) { __pipe_src.push((i * 7 + 3) & 1023); __pipe_dst.push(0); }
+const __pipe_cfg = { gain: 3, bias: 11 };
+function __bench() {
+  let s = 0;
+  for (let k = 0; k < 4; k++) {
+    s = (s + stepItem(__pipe_src, __pipe_dst, __pipe_cfg)) | 0;
+  }
+  return s;
+}
+"#;
+    let setup = format!("{pad}{core}");
+    let script = format!("(() => {{\n{pad}{core}\nreturn __bench();\n}})()");
+    (script, setup)
+}
+
 fn all_js_cases() -> &'static [JsCase] {
     static CASES: OnceLock<Vec<JsCase>> = OnceLock::new();
     CASES
@@ -299,6 +479,50 @@ fn all_js_cases() -> &'static [JsCase] {
                 run_expr: "__bench()",
                 steady_iters: 20,
                 expected: "1140442",
+                is_async: false,
+            });
+            let (s1, u1) = build_lib_typed_array_crypto_32k();
+            cases.push(JsCase {
+                name: "lib_typed_array_crypto_32k",
+                category: "lib_32k",
+                script: Box::leak(s1.into_boxed_str()),
+                setup: Box::leak(u1.into_boxed_str()),
+                run_expr: "__bench()",
+                steady_iters: 10,
+                expected: "-2024555296",
+                is_async: false,
+            });
+            let (s2, u2) = build_lib_matrix_f64_32k();
+            cases.push(JsCase {
+                name: "lib_matrix_f64_32k",
+                category: "lib_32k",
+                script: Box::leak(s2.into_boxed_str()),
+                setup: Box::leak(u2.into_boxed_str()),
+                run_expr: "__bench()",
+                steady_iters: 10,
+                expected: "515794",
+                is_async: false,
+            });
+            let (s3, u3) = build_lib_asmjs_hash_var_32k();
+            cases.push(JsCase {
+                name: "lib_asmjs_hash_var_32k",
+                category: "lib_32k",
+                script: Box::leak(s3.into_boxed_str()),
+                setup: Box::leak(u3.into_boxed_str()),
+                run_expr: "__bench()",
+                steady_iters: 10,
+                expected: "15096252",
+                is_async: false,
+            });
+            let (s4, u4) = build_lib_mono_shapes_pipeline_32k();
+            cases.push(JsCase {
+                name: "lib_mono_shapes_pipeline_32k",
+                category: "lib_32k",
+                script: Box::leak(s4.into_boxed_str()),
+                setup: Box::leak(u4.into_boxed_str()),
+                run_expr: "__bench()",
+                steady_iters: 10,
+                expected: "61609568",
                 is_async: false,
             });
             cases

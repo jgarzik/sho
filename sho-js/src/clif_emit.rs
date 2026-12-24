@@ -120,7 +120,24 @@ pub fn compile_clif_module_cached(
     opt_speed: bool,
     cache: Option<&dyn CodeCache>,
 ) -> Result<NativeCompiledModule, String> {
-    let cache_key = if opt_speed {
+    let empty = crate::fxhash::FxHashMap::default();
+    compile_clif_module_with_slot_overrides(module, opt_speed, cache, &empty)
+}
+
+/// Compiles `module` to x86-64-v3 W^X machine code while routing any
+/// intra-module `ClifOp::CallDefined(def_idx)` present in `slot_overrides`
+/// through `Runtime::func_table[table_slot]`.
+///
+/// Used by Tier-2 compilation when sibling functions in the same script have
+/// been promoted to Rank-2 JS-SSA native code so intra-script callers enter
+/// the JS-SSA specialization (and seamlessly revert to baseline on deopt).
+pub fn compile_clif_module_with_slot_overrides(
+    module: &ClifModule,
+    opt_speed: bool,
+    cache: Option<&dyn CodeCache>,
+    slot_overrides: &crate::fxhash::FxHashMap<u32, u32>,
+) -> Result<NativeCompiledModule, String> {
+    let cache_key = if opt_speed && slot_overrides.is_empty() {
         cache.map(|c| {
             let fp = module.encode_fingerprint();
             let hash = c.hash_wasm(&fp);
@@ -175,6 +192,7 @@ pub fn compile_clif_module_cached(
             module,
             func,
             sig,
+            slot_overrides,
             &mut ctx,
             &mut fb_ctx,
             isa.frontend_config(),
@@ -420,6 +438,7 @@ fn translate_func(
     module: &ClifModule,
     func: &ClifFunc,
     sig: &FuncSig,
+    slot_overrides: &crate::fxhash::FxHashMap<u32, u32>,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     frontend_config: shoken::jit::cranelift_codegen::isa::TargetFrontendConfig,
@@ -783,22 +802,39 @@ fn translate_func(
                 let param_cnt = module.types[type_idx].params.len();
                 let split = stack.len() - param_cnt;
                 let args: Vec<Value> = stack.drain(split..).collect();
-                let fref = if let Some(fr) = defined_func_refs[def_i] {
-                    fr
+                let call = if let Some(&table_slot) = slot_overrides.get(def_idx) {
+                    let rt_ptr = builder.use_var(vars[0]);
+                    let table_ptr = builder.ins().load(
+                        I64,
+                        flags,
+                        rt_ptr,
+                        crate::gc::RT_OFF_FUNC_TABLE_PTR as i32,
+                    );
+                    let entry_addr = builder
+                        .ins()
+                        .iadd_imm_u(table_ptr, i64::from(table_slot) * 8);
+                    let fn_ptr = builder.ins().load(I64, flags, entry_addr, 0);
+                    builder
+                        .ins()
+                        .call_indirect(sig_refs[type_idx], fn_ptr, &args)
                 } else {
-                    let uref = builder
-                        .func
-                        .declare_imported_user_function(UserExternalName::new(0, *def_idx));
-                    let fr = builder.func.import_function(ExtFuncData {
-                        name: ExternalName::User(uref),
-                        signature: sig_refs[type_idx],
-                        colocated: true,
-                        patchable: false,
-                    });
-                    defined_func_refs[def_i] = Some(fr);
-                    fr
+                    let fref = if let Some(fr) = defined_func_refs[def_i] {
+                        fr
+                    } else {
+                        let uref = builder
+                            .func
+                            .declare_imported_user_function(UserExternalName::new(0, *def_idx));
+                        let fr = builder.func.import_function(ExtFuncData {
+                            name: ExternalName::User(uref),
+                            signature: sig_refs[type_idx],
+                            colocated: true,
+                            patchable: false,
+                        });
+                        defined_func_refs[def_i] = Some(fr);
+                        fr
+                    };
+                    builder.ins().call(fref, &args)
                 };
-                let call = builder.ins().call(fref, &args);
                 stack.extend_from_slice(builder.inst_results(call));
             }
             ClifOp::CallIndirect(type_idx) => {

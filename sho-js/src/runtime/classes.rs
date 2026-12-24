@@ -489,6 +489,11 @@ impl Runtime {
         let weight = if is_cross_entry {
             if !script.is_delazified && script.funcs.len() <= 8 && script.wasm_bytes <= 64 * 1024 {
                 65_536
+            } else if script.is_delazified
+                && script.funcs.len() == 1
+                && script.wasm_bytes <= 16 * 1024
+            {
+                32_768
             } else {
                 256
             }
@@ -541,6 +546,23 @@ impl Runtime {
                 None
             };
             if let Some(clif) = clif_opt {
+                let export_slots = script.export_slots.clone();
+                // Eagerly delazify any cold global helper functions directly
+                // called by hot functions in this script (e.g. an epilogue
+                // helper like `fmix32` invoked after a hot loop) so Tier-2
+                // JS-SSA can speculatively inline them immediately.
+                let mut referenced_callees = crate::fxhash::FxHashSet::default();
+                for ast in script.feedback.func_asts.iter().flatten() {
+                    for stmt in &ast.body {
+                        crate::jit_ssa::collect_direct_callees_in_stmt(
+                            stmt,
+                            &mut referenced_callees,
+                        );
+                    }
+                }
+                for cname in referenced_callees {
+                    self.eagerly_delazify_global_callee(&cname);
+                }
                 // Collect Rank-2 JS-SSA snapshot data while holding `&mut self`
                 // cleanly (all `Send + 'static` for the background compiler thread).
                 let ssa_job = self.snapshot_ssa_tier2_job(script_id);
@@ -548,10 +570,35 @@ impl Runtime {
                 let job_slot = slot.clone();
                 let cache = self.code_cache.clone();
                 let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
-                    let baseline =
-                        crate::clif_emit::compile_clif_module_cached(&clif, true, cache.as_deref())
-                            .ok();
                     let ssa_funcs = ssa_job.compile_all();
+                    let mut slot_overrides = crate::fxhash::FxHashMap::default();
+                    if !ssa_funcs.is_empty() {
+                        let mut ssa_slots = crate::fxhash::FxHashSet::default();
+                        for e in &ssa_funcs {
+                            ssa_slots.insert(e.table_slot);
+                            if let Some(fs) = e.fast_table_slot {
+                                ssa_slots.insert(fs);
+                            }
+                        }
+                        let mut exp_i = 0usize;
+                        for (def_idx, func) in clif.funcs.iter().enumerate() {
+                            if !func.export_name.is_empty() {
+                                if let Some(&slot) = export_slots.get(exp_i)
+                                    && ssa_slots.contains(&slot)
+                                {
+                                    slot_overrides.insert(def_idx as u32, slot);
+                                }
+                                exp_i += 1;
+                            }
+                        }
+                    }
+                    let baseline = crate::clif_emit::compile_clif_module_with_slot_overrides(
+                        &clif,
+                        true,
+                        cache.as_deref(),
+                        &slot_overrides,
+                    )
+                    .ok();
                     let _ = job_slot.set(crate::runtime::Tier2Bundle {
                         baseline,
                         ssa_funcs,
@@ -625,6 +672,24 @@ impl Runtime {
                 .filter_map(|(k, v)| v.map(|h| (k, h)))
                 .collect();
 
+        // Collect any identifier mutated inside any script function and count
+        // function name occurrences so nested non-mutated unique `FuncDecl`s
+        // (such as recursive `fib`) can safely self-call without shadowing risk.
+        let mut script_mutated = crate::fxhash::FxHashSet::default();
+        for ast in script.feedback.func_asts.iter().flatten() {
+            for stmt in &ast.body {
+                crate::jit_ssa::collect_mutated_names_in_stmt(stmt, &mut script_mutated);
+            }
+        }
+        let mut name_counts: crate::fxhash::FxHashMap<String, u32> =
+            crate::fxhash::FxHashMap::default();
+        for meta in &script.funcs {
+            let n = self.interner.get(meta.name_sym);
+            if !n.is_empty() {
+                *name_counts.entry(n.into_owned()).or_insert(0) += 1;
+            }
+        }
+
         // Snapshot global `FuncDecl` slots so `GuardGlobalCallee` can safely
         // guard speculative inlining & direct self-recursion against global mutation.
         let global_obj = self.heap.get_object(self.global_obj);
@@ -633,9 +698,70 @@ impl Runtime {
         let mut callees_by_id = crate::fxhash::FxHashMap::default();
         let mut targets = Vec::new();
 
+        // Also scan other live scripts (e.g. delazified sibling helpers like
+        // `rotlMix` or `fmix32`) for global functions so cross-script
+        // speculative inlining works seamlessly on >32 KiB lazy-parsed bundles.
+        for (other_sid, other_opt) in self.scripts.iter().enumerate() {
+            let other_sid = other_sid as u32;
+            if other_sid == script_id {
+                continue;
+            }
+            let Some(other) = other_opt.as_ref() else {
+                continue;
+            };
+            for (ofidx, ometa) in other.funcs.iter().enumerate() {
+                if (!other.is_delazified && ofidx == 0)
+                    || ometa.lazy_idx != u32::MAX
+                    || ometa.is_generator
+                    || ometa.is_async
+                {
+                    continue;
+                }
+                let Some(oast) = other.feedback.func_asts.get(ofidx).and_then(|a| a.clone()) else {
+                    continue;
+                };
+                let ofname = self.interner.get(ometa.name_sym).into_owned();
+                if ofname.is_empty() || callees_by_name.contains_key(&ofname) {
+                    continue;
+                }
+                let ogp = if let Some(dict) = global_obj.dict.as_deref() {
+                    dict.lookup(ometa.name_sym)
+                } else {
+                    self.shapes.lookup(global_shape, ometa.name_sym)
+                };
+                if let Some(gp) = ogp
+                    && !gp.attrs.is_accessor()
+                    && let Some(val) = global_obj.slots.get(gp.slot as usize)
+                    && let Some(fref) = val.as_object_ref()
+                    && matches!(
+                        self.heap.get_object(fref).kind,
+                        ObjectKind::Function(JsFunction::Compiled(cf))
+                            if cf.script_id == other_sid && cf.table_slot == ometa.table_slot
+                    )
+                {
+                    let target = crate::jit_ssa::CalleeTarget {
+                        script_id: other_sid,
+                        func_idx: ofidx as u32,
+                        table_slot: ometa.table_slot,
+                        ast: oast,
+                        immutable_binding: false,
+                        global_slot: Some((self.global_obj.0, self.proto_epoch, gp.slot as u16)),
+                    };
+                    callees_by_name.insert(ofname, target.clone());
+                    callees_by_id.insert((other_sid, ofidx as u32), target);
+                }
+            }
+        }
+
         for (fidx, meta) in script.funcs.iter().enumerate() {
-            // Skip script entry wrapper (index 0) and lazy/async/generator functions.
-            if fidx == 0 || meta.lazy_idx != u32::MAX || meta.is_generator || meta.is_async {
+            // Skip script entry wrapper (index 0 on non-delazified scripts) and
+            // lazy/async/generator functions; delazified child scripts store
+            // their user function at index 0.
+            if (!script.is_delazified && fidx == 0)
+                || meta.lazy_idx != u32::MAX
+                || meta.is_generator
+                || meta.is_async
+            {
                 continue;
             }
             let Some(ast) = script.feedback.func_asts.get(fidx).and_then(|a| a.clone()) else {
@@ -664,15 +790,19 @@ impl Runtime {
             } else {
                 None
             };
+            let local_immutable = !fname.is_empty()
+                && global_slot.is_none()
+                && !script_mutated.contains(&fname)
+                && name_counts.get(&fname).copied().unwrap_or(0) == 1;
             let target = crate::jit_ssa::CalleeTarget {
                 script_id,
                 func_idx: fidx as u32,
                 table_slot: meta.table_slot,
                 ast: ast.clone(),
-                immutable_binding: false,
+                immutable_binding: local_immutable,
                 global_slot,
             };
-            if !fname.is_empty() && global_slot.is_some() {
+            if !fname.is_empty() && (global_slot.is_some() || local_immutable) {
                 callees_by_name.insert(fname, target.clone());
             }
             callees_by_id.insert((script_id, fidx as u32), target);
@@ -1571,12 +1701,20 @@ impl Runtime {
 }
 
 /// Periodic loop back-edge interrupt helper called every 4096 iterations from
-/// compiled JS loops (`RtFn::LoopCheck`).
+/// compiled JS loops (`RtFn::LoopCheck`). Also feeds loop hotness into
+/// background Tier-2 promotion so hot single-call and delazified loop functions
+/// promote promptly without penalizing cold startup scripts.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_loop_check(rt_ptr: usize) -> i32 {
     // SAFETY: `rt_ptr` is the valid address of the dormant `Runtime` passed by
     // `invoke_compiled` into compiled JS code.
     let rt = unsafe { &mut *(rt_ptr as *mut Runtime) };
+    if rt.unoptimized_scripts != 0
+        && let Some(&sid) = rt.active_scripts.last()
+        && sid >= rt.reserved_aot_scripts
+    {
+        rt.maybe_tier_up_script(sid, false, 65_536);
+    }
     i32::from(rt.check_loop_interrupt(4096).is_err())
 }
 
@@ -1624,6 +1762,7 @@ impl SsaTier2Job {
                 fast_table_slot: t.fast_table_slot,
                 fast_arity: t.fast_arity,
                 is_strict: t.is_strict,
+                respec_ast: (t.feedback.deopt_count == 0).then(|| t.ast.clone()),
                 ssa_func: std::sync::Arc::new(ssa),
                 compiled,
             });

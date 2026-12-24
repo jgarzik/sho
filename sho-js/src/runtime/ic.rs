@@ -281,6 +281,7 @@ pub struct SsaCompiledEntry {
     pub fast_table_slot: Option<u32>,
     pub fast_arity: u8,
     pub is_strict: bool,
+    pub respec_ast: Option<std::sync::Arc<crate::ast::FuncNode>>,
     pub ssa_func: std::sync::Arc<crate::jit_ssa::SsaFunc>,
     pub compiled: crate::jit_ssa::SsaCompiledFunc,
 }
@@ -732,6 +733,7 @@ impl super::Runtime {
                             baseline_std_ptr: base_std,
                             baseline_fast_ptr: base_fast,
                             is_strict: entry.is_strict,
+                            respec_ast: entry.respec_ast.clone(),
                             ssa_func: entry.ssa_func.clone(),
                             arena,
                         };
