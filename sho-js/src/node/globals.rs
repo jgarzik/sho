@@ -9,9 +9,35 @@ use crate::node::state::{node_state, node_state_mut};
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsValue, SymId};
 
-/// Evaluates a built-in Node/Web JS bundle lazily on demand.
-fn eval_node_bundle(rt: &mut Runtime, _bundle_id: u32, src: &str) -> JsResult<JsValue> {
-    eval_script_source(rt, src, false)
+/// Evaluates and invokes a built-in Node/Web JS bundle lazily on demand.
+///
+/// Built-in Node bundles (`globals.js`, `path.js`, `fs.js`, `stream.js`,
+/// `proc.js`, etc.) are multi-function libraries often just under the default
+/// 32 KiB user-script lazy threshold; keep `min_script_bytes: 0` active across
+/// both outer evaluation AND `init_fn` invocation so delazifying the outer
+/// IIFE preserves lazy pre-parsing of all cold inner helper functions.
+fn eval_and_call_node_bundle(
+    rt: &mut Runtime,
+    _bundle_id: u32,
+    src: &str,
+    args: &[JsValue],
+) -> JsResult<()> {
+    let prev = rt.lazy_parse_config;
+    if prev.min_script_bytes != usize::MAX {
+        rt.lazy_parse_config = crate::parser::LazyParseConfig {
+            min_script_bytes: 0,
+            min_func_tokens: 16,
+        };
+    }
+    let res = (|| -> JsResult<()> {
+        let mut rt = rt.shadow_scope();
+        let init_fn = eval_script_source(&mut rt, src, false)?;
+        rt.root(init_fn)?;
+        rt.call_value(init_fn, JsValue::UNDEFINED, args)?;
+        Ok(())
+    })();
+    rt.lazy_parse_config = prev;
+    res
 }
 
 /// Lazily compiles and registers an individual Node/Web runtime bundle on first
@@ -36,10 +62,7 @@ pub fn ensure_bundle_loaded(rt: &mut Runtime, bundle_id: u32) -> JsResult<()> {
         let mut rt = rt.shadow_scope();
         rt.root(binding)?;
         rt.root(internal)?;
-        let init_fn = eval_node_bundle(&mut rt, bundle_id, src)?;
-        rt.root(init_fn)?;
-        rt.call_value(init_fn, JsValue::UNDEFINED, &[binding, internal])?;
-        Ok(())
+        eval_and_call_node_bundle(&mut rt, bundle_id, src, &[binding, internal])
     })();
     if res.is_err()
         && let Some(node) = node_state_mut(rt)
@@ -272,9 +295,7 @@ pub fn ensure_node_globals_loaded(rt: &mut Runtime) -> JsResult<()> {
 
         let binding = create_internal_binding_object(&mut rt)?;
         rt.root(binding)?;
-        let init_fn = eval_node_bundle(&mut rt, 0, NODE_BUNDLE_SOURCES[0].1)?;
-        rt.root(init_fn)?;
-        rt.call_value(init_fn, JsValue::UNDEFINED, &[binding])?;
+        eval_and_call_node_bundle(&mut rt, 0, NODE_BUNDLE_SOURCES[0].1, &[binding])?;
         let default_console = rt.get_property_sym(global_val, sym_console)?;
         if let Some(node) = node_state_mut(&mut rt) {
             node.set_root("binding", binding);
