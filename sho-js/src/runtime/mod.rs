@@ -1064,6 +1064,11 @@ impl Runtime {
     // -----------------------------------------------------------------------
 
     #[inline]
+    pub(crate) fn is_gc_inhibited(&self) -> bool {
+        self.gc_inhibit > 0
+    }
+
+    #[inline]
     pub fn maybe_gc(&mut self) {
         if self.gc_inhibit == 0 && self.heap.should_collect() {
             let is_major = self.heap.needs_major_gc();

@@ -106,6 +106,8 @@ impl AliasClass {
 pub enum CmpOp {
     Eq,
     Ne,
+    StrictEq,
+    StrictNe,
     Lt,
     Le,
     Gt,
@@ -193,14 +195,9 @@ pub enum SsaOp {
         expected_table_slot: u32,
         deopt: DeoptId,
     },
-    GuardLeU32 {
-        lhs: ValId,
-        rhs: ValId,
-        deopt: DeoptId,
-    },
-    GuardLtU32 {
-        lhs: ValId,
-        rhs: ValId,
+    /// Guards that sloppy-mode `this` is already a JS object (not primitive/nullish).
+    GuardThisObject {
+        val: ValId,
         deopt: DeoptId,
     },
     GuardGeZeroI32 {
@@ -219,8 +216,11 @@ pub enum SsaOp {
     GuardFastTaValid {
         deopt: DeoptId,
     },
-    /// Deopts if a boxed `JsValue` loaded from `ARRAY_ELEM_BOXED` is `JsValue::EMPTY` (hole).
+    /// Deopts if a boxed `JsValue` loaded from `ARRAY_ELEM_BOXED` is `JsValue::EMPTY` (hole);
+    /// returns `val` on fast path or falls back to `get_property_val(arr_ref, idx)` in deopt.
     GuardNotHole {
+        arr_ref: ValId,
+        idx: ValId,
         val: ValId,
         deopt: DeoptId,
     },
@@ -237,6 +237,9 @@ pub enum SsaOp {
 
     // --- Unboxed i32 arithmetic & bitwise ---
     I32Add(ValId, ValId),
+    /// BCE-proven non-overflowing `i32` addition (lowers identically to `I32Add`,
+    /// but uses full JS `op_add` in mid-function deopt instead of wrapping `i32`).
+    I32AddNoOvf(ValId, ValId),
     I32Sub(ValId, ValId),
     I32Mul(ValId, ValId),
     I32AddChecked {
@@ -260,7 +263,6 @@ pub enum SsaOp {
     I32Shl(ValId, ValId),
     I32Shr(ValId, ValId),
     I32Ushr(ValId, ValId),
-    I32Neg(ValId),
     I32BitNot(ValId),
 
     // --- Unboxed f64 arithmetic & math intrinsics ---
@@ -288,6 +290,8 @@ pub enum SsaOp {
         lhs: ValId,
         rhs: ValId,
     },
+    /// ECMA-262 `ToBoolean(f64)`: true iff `!val.is_nan() && val != 0.0` (ordered `!= 0.0`).
+    F64IsTruthy(ValId),
     BoolNot(ValId),
 
     // --- JS-alias-tagged object, TypedArray, and dense Array memory ops ---
@@ -354,12 +358,6 @@ pub enum SsaOp {
     CallSelfFast {
         args: Vec<ValId>,
     },
-    CallDirectFast {
-        target_slot: u32,
-        env_raw: u32,
-        this_val: ValId,
-        args: Vec<ValId>,
-    },
     LoopTickCheck,
     /// Zero-memory cooperative loop poll for counted `+1` induction variables:
     /// polls runtime every 4096 iterations via `(iv & 4095) == 0` in registers.
@@ -380,8 +378,11 @@ impl SsaOp {
                 AliasClass::ArrayHeader
             }
             Self::LoadArrElem { .. } => AliasClass::ArrayData,
-            Self::GuardShape { .. } | Self::GuardGlobalCallee { .. } => AliasClass::ObjShape,
-            Self::CallSelfFast { .. } | Self::CallDirectFast { .. } => AliasClass::HeapAny,
+            Self::GuardShape { .. } => AliasClass::ObjShape,
+            Self::GuardGlobalCallee { .. }
+            | Self::GuardFastMathValid { .. }
+            | Self::GuardFastTaValid { .. }
+            | Self::CallSelfFast { .. } => AliasClass::HeapAny,
             _ => AliasClass::None,
         }
     }
@@ -393,7 +394,7 @@ impl SsaOp {
             Self::StoreObjProp { shape, slot, .. } => AliasClass::ObjProp { shape, slot },
             Self::StoreTaElem { .. } => AliasClass::TypedArrayData,
             Self::StoreArrElem { .. } => AliasClass::ArrayData,
-            Self::CallSelfFast { .. } | Self::CallDirectFast { .. } => AliasClass::HeapAny,
+            Self::CallSelfFast { .. } => AliasClass::HeapAny,
             _ => AliasClass::None,
         }
     }
@@ -411,8 +412,7 @@ impl SsaOp {
                 | Self::GuardDenseArray { .. }
                 | Self::GuardCallee { .. }
                 | Self::GuardGlobalCallee { .. }
-                | Self::GuardLeU32 { .. }
-                | Self::GuardLtU32 { .. }
+                | Self::GuardThisObject { .. }
                 | Self::GuardGeZeroI32 { .. }
                 | Self::GuardLoopBound { .. }
                 | Self::GuardFastMathValid { .. }
@@ -426,7 +426,6 @@ impl SsaOp {
                 | Self::StoreTaElem { .. }
                 | Self::StoreArrElem { .. }
                 | Self::CallSelfFast { .. }
-                | Self::CallDirectFast { .. }
                 | Self::LoopTickCheck
                 | Self::LoopTickCheckIv(_)
         )
@@ -449,13 +448,11 @@ impl SsaOp {
                 | Self::GuardDenseArray { .. }
                 | Self::GuardCallee { .. }
                 | Self::GuardGlobalCallee { .. }
-                | Self::GuardLeU32 { .. }
-                | Self::GuardLtU32 { .. }
+                | Self::GuardThisObject { .. }
                 | Self::GuardGeZeroI32 { .. }
                 | Self::GuardLoopBound { .. }
                 | Self::GuardFastMathValid { .. }
                 | Self::GuardFastTaValid { .. }
-                | Self::GuardNotHole { .. }
                 | Self::BoxI32(_)
                 | Self::BoxF64(_)
                 | Self::BoxBool(_)
@@ -464,6 +461,7 @@ impl SsaOp {
                 | Self::I32ToU32(_)
                 | Self::U32ToI32(_)
                 | Self::I32Add(_, _)
+                | Self::I32AddNoOvf(_, _)
                 | Self::I32Sub(_, _)
                 | Self::I32Mul(_, _)
                 | Self::I32BitAnd(_, _)
@@ -472,7 +470,6 @@ impl SsaOp {
                 | Self::I32Shl(_, _)
                 | Self::I32Shr(_, _)
                 | Self::I32Ushr(_, _)
-                | Self::I32Neg(_)
                 | Self::I32BitNot(_)
                 | Self::F64Add(_, _)
                 | Self::F64Sub(_, _)
@@ -488,6 +485,7 @@ impl SsaOp {
                 | Self::F64Trunc(_)
                 | Self::I32Cmp { .. }
                 | Self::F64Cmp { .. }
+                | Self::F64IsTruthy(_)
                 | Self::BoolNot(_)
                 | Self::LoadObjProp { .. }
                 | Self::LoadTaPtr { .. }
@@ -513,8 +511,8 @@ impl SsaOp {
             | Self::LoopTickCheck => {}
             Self::GuardInt32 { val, .. }
             | Self::GuardNumber { val, .. }
+            | Self::GuardThisObject { val, .. }
             | Self::GuardGeZeroI32 { val, .. }
-            | Self::GuardNotHole { val, .. }
             | Self::BoxI32(val)
             | Self::BoxF64(val)
             | Self::BoxBool(val)
@@ -522,7 +520,6 @@ impl SsaOp {
             | Self::F64ToI32Trunc(val)
             | Self::I32ToU32(val)
             | Self::U32ToI32(val)
-            | Self::I32Neg(val)
             | Self::I32BitNot(val)
             | Self::F64Neg(val)
             | Self::F64Abs(val)
@@ -530,20 +527,27 @@ impl SsaOp {
             | Self::F64Floor(val)
             | Self::F64Ceil(val)
             | Self::F64Trunc(val)
+            | Self::F64IsTruthy(val)
             | Self::BoolNot(val)
             | Self::LoopTickCheckIv(val) => f(*val),
+            Self::GuardNotHole {
+                arr_ref, idx, val, ..
+            } => {
+                f(*arr_ref);
+                f(*idx);
+                f(*val);
+            }
             Self::GuardShape { obj, .. }
             | Self::GuardTypedArray { obj, .. }
             | Self::GuardDenseArray { obj, .. } => f(*obj),
             Self::GuardCallee { callee, .. } => f(*callee),
-            Self::GuardLeU32 { lhs, rhs, .. }
-            | Self::GuardLtU32 { lhs, rhs, .. }
-            | Self::GuardLoopBound {
+            Self::GuardLoopBound {
                 limit_i32: lhs,
                 len_u32: rhs,
                 ..
             }
             | Self::I32Add(lhs, rhs)
+            | Self::I32AddNoOvf(lhs, rhs)
             | Self::I32Sub(lhs, rhs)
             | Self::I32Mul(lhs, rhs)
             | Self::I32AddChecked { lhs, rhs, .. }
@@ -617,12 +621,6 @@ impl SsaOp {
                     f(a);
                 }
             }
-            Self::CallDirectFast { this_val, args, .. } => {
-                f(*this_val);
-                for &a in args {
-                    f(a);
-                }
-            }
         }
     }
 
@@ -642,8 +640,8 @@ impl SsaOp {
             | Self::LoopTickCheck => {}
             Self::GuardInt32 { val, .. }
             | Self::GuardNumber { val, .. }
+            | Self::GuardThisObject { val, .. }
             | Self::GuardGeZeroI32 { val, .. }
-            | Self::GuardNotHole { val, .. }
             | Self::BoxI32(val)
             | Self::BoxF64(val)
             | Self::BoxBool(val)
@@ -651,7 +649,6 @@ impl SsaOp {
             | Self::F64ToI32Trunc(val)
             | Self::I32ToU32(val)
             | Self::U32ToI32(val)
-            | Self::I32Neg(val)
             | Self::I32BitNot(val)
             | Self::F64Neg(val)
             | Self::F64Abs(val)
@@ -659,20 +656,27 @@ impl SsaOp {
             | Self::F64Floor(val)
             | Self::F64Ceil(val)
             | Self::F64Trunc(val)
+            | Self::F64IsTruthy(val)
             | Self::BoolNot(val)
             | Self::LoopTickCheckIv(val) => *val = f(*val),
+            Self::GuardNotHole {
+                arr_ref, idx, val, ..
+            } => {
+                *arr_ref = f(*arr_ref);
+                *idx = f(*idx);
+                *val = f(*val);
+            }
             Self::GuardShape { obj, .. }
             | Self::GuardTypedArray { obj, .. }
             | Self::GuardDenseArray { obj, .. } => *obj = f(*obj),
             Self::GuardCallee { callee, .. } => *callee = f(*callee),
-            Self::GuardLeU32 { lhs, rhs, .. }
-            | Self::GuardLtU32 { lhs, rhs, .. }
-            | Self::GuardLoopBound {
+            Self::GuardLoopBound {
                 limit_i32: lhs,
                 len_u32: rhs,
                 ..
             }
             | Self::I32Add(lhs, rhs)
+            | Self::I32AddNoOvf(lhs, rhs)
             | Self::I32Sub(lhs, rhs)
             | Self::I32Mul(lhs, rhs)
             | Self::I32AddChecked { lhs, rhs, .. }
@@ -742,12 +746,6 @@ impl SsaOp {
                 *val = f(*val);
             }
             Self::CallSelfFast { args } => {
-                for a in args {
-                    *a = f(*a);
-                }
-            }
-            Self::CallDirectFast { this_val, args, .. } => {
-                *this_val = f(*this_val);
                 for a in args {
                     *a = f(*a);
                 }

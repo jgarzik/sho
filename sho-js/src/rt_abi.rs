@@ -267,7 +267,7 @@ define_rt_abi! {
     IsExiting => js_rt_is_exiting(usize) -> i32;
     LoopCheck => js_rt_loop_check(usize) -> i32;
     SsaDeoptEntry => js_rt_ssa_deopt_entry [crate::jit_ssa::deopt::js_rt_ssa_deopt_entry] (usize, u64, u32, u32, u64, usize, u32) -> u64;
-    SsaDeoptMid => js_rt_ssa_deopt_mid [crate::jit_ssa::deopt::js_rt_ssa_deopt_mid] (usize, u64, u32, u64, usize, u32) -> u64;
+    SsaDeoptMid => js_rt_ssa_deopt_mid [crate::jit_ssa::deopt::js_rt_ssa_deopt_mid] (usize, u64, u32, u32, u64, usize, u32) -> u64;
 }
 
 #[cfg(test)]

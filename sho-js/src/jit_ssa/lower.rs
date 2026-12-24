@@ -37,14 +37,14 @@ use crate::fxhash::FxHashMap as HashMap;
 use crate::gc::{
     ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, OBJ_KIND_ARRAY, OBJ_KIND_TYPED_ARRAY,
     OBJ_OFF_ARRAY_ELEM_KIND, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_FN_TABLE_SLOT,
-    OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_KIND_TAG, OBJ_OFF_SHAPE,
-    OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN, OBJ_OFF_TA_DATA_PTR,
-    OBJ_OFF_TA_KIND, OBJ_OFF_TA_LIVE_LEN, OBJ_SLOT_SHIFT, RT_OFF_CALL_DEPTH,
-    RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_FUNC_TABLE_PTR, RT_OFF_GLOBAL_OBJ,
+    OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_IS_PROTO,
+    OBJ_OFF_KIND_TAG, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE,
+    OBJ_OFF_SLOTS_LEN, OBJ_OFF_TA_DATA_PTR, OBJ_OFF_TA_KIND, OBJ_OFF_TA_LIVE_LEN, OBJ_SLOT_SHIFT,
+    RT_OFF_CALL_DEPTH, RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_GLOBAL_OBJ,
     RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_SHADOW_PTR, RT_OFF_SSA_EXIT_FRAME,
     TypedArrayKind,
 };
-use crate::jit_ssa::deopt::{SsaStackMapEntry, ssa_meta_key};
+use crate::jit_ssa::deopt::SsaStackMapEntry;
 use crate::jit_ssa::ir::{CmpOp, DeoptId, SsaFunc, SsaOp, SsaTerm, SsaType, ValId};
 use crate::rt_abi::RtFn;
 use crate::value::{
@@ -86,7 +86,6 @@ struct AliasFlags {
     ta_data: MemFlagsData,
     arr_header: MemFlagsData,
     arr_data: MemFlagsData,
-    plain: MemFlagsData,
 }
 
 impl AliasFlags {
@@ -104,7 +103,6 @@ impl AliasFlags {
         let ta_data = reg(4, "ta_data");
         let arr_header = reg(5, "arr_header");
         let arr_data = reg(6, "arr_data");
-        let plain = MemFlagsData::trusted();
         Self {
             rt_vmctx,
             obj_header,
@@ -112,7 +110,6 @@ impl AliasFlags {
             ta_data,
             arr_header,
             arr_data,
-            plain,
         }
     }
 
@@ -151,7 +148,7 @@ fn align_code(code: &mut Vec<u8>) {
 /// Compiles an optimized [`SsaFunc`] directly via Cranelift `opt_level=speed`
 /// into an executable W^X [`CodeArena`] with `user_stack_maps` and native
 /// standard + fast ABI entry points.
-pub fn lower_ssa_func(func: &SsaFunc, is_strict: bool) -> Result<SsaCompiledFunc, String> {
+pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc, String> {
     let isa = x86_64_v3_speed_isa().map_err(|e| format!("SSA speed ISA init failed: {e}"))?;
     let mut ctx = Context::new();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -278,7 +275,7 @@ pub fn lower_ssa_func(func: &SsaFunc, is_strict: bool) -> Result<SsaCompiledFunc
         &mut fb_ctx,
         FN_TRAMP_DEOPT_MID,
         RtFn::SsaDeoptMid,
-        &[I64, I64, I32, I64, I64, I32],
+        &[I64, I64, I32, I32, I64, I64, I32],
         Some(I64),
         fcfg,
     );
@@ -307,7 +304,7 @@ pub fn lower_ssa_func(func: &SsaFunc, is_strict: bool) -> Result<SsaCompiledFunc
     emit_compiled(FN_TRAMP_OVERFLOW, &mut ctx, false)?;
 
     // 5: Inner fast-ABI JS-SSA function body (with `user_stack_maps`!).
-    build_ssa_fast_body(func, is_strict, &mut ctx, &mut fb_ctx, fcfg)?;
+    build_ssa_fast_body(func, compile_id, &mut ctx, &mut fb_ctx, fcfg)?;
     emit_compiled(FN_SSA_FAST, &mut ctx, true)?;
 
     // 6: Standard ABI (`CompiledJsFn`) wrapper calling `FN_SSA_FAST`.
@@ -594,7 +591,7 @@ fn import_local_fn(
 /// on every `SsaType::Any` and `SsaType::ObjRef` value!
 fn build_ssa_fast_body(
     func: &SsaFunc,
-    is_strict: bool,
+    compile_id: u64,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     frontend_config: shoken::jit::cranelift_codegen::isa::TargetFrontendConfig,
@@ -624,7 +621,7 @@ fn build_ssa_fast_body(
     let tramp_deopt_mid = import_local_fn(
         &mut fb,
         FN_TRAMP_DEOPT_MID,
-        &[I64, I64, I32, I64, I64, I32],
+        &[I64, I64, I32, I32, I64, I64, I32],
         Some(I64),
     );
     let tramp_barrier = import_local_fn(&mut fb, FN_TRAMP_BARRIER, &[I64, I32], None);
@@ -713,7 +710,7 @@ fn build_ssa_fast_body(
     };
 
     type PendingDeopt = (Block, DeoptId, Vec<(ValId, SsaType, Value)>);
-    let meta_key = ssa_meta_key(func.script_id, func.func_idx);
+    let meta_key = compile_id;
     let mut pending_deopts: Vec<PendingDeopt> = Vec::new();
 
     // Helper: create a cold deopt target block for `deopt_id` capturing current live SSA values.
@@ -752,19 +749,16 @@ fn build_ssa_fast_body(
                 SsaOp::ConstBool(b) => fb.ins().iconst(I8, i64::from(*b)),
                 SsaOp::ConstBits(bits) => fb.ins().iconst(I64, *bits as i64),
                 SsaOp::Param(idx) => formal_params[*idx as usize],
-                SsaOp::ThisVal => {
-                    if !is_strict {
-                        // Sloppy-mode `this` coercion (nullish -> globalThis, primitive -> ToObject):
-                        // deopt to baseline if `this` is not already an object.
-                        let d = func.deopts.first().map(|x| x.id).unwrap_or(DeoptId(0));
-                        let hi = fb.ins().ushr_imm_s(this_bits, 32);
-                        let is_obj = fb.ins().icmp_imm_s(IntCC::Equal, hi, i64::from(TAG_OBJECT));
-                        let ok_bb = fb.create_block();
-                        let dbb = make_deopt_block(&mut fb, d, &vals);
-                        fb.ins().brif(is_obj, ok_bb, &[], dbb, &[]);
-                        fb.switch_to_block(ok_bb);
-                    }
-                    this_bits
+                SsaOp::ThisVal => this_bits,
+                SsaOp::GuardThisObject { val, deopt } => {
+                    let v = vals[val];
+                    let hi = fb.ins().ushr_imm_s(v, 32);
+                    let is_obj = fb.ins().icmp_imm_s(IntCC::Equal, hi, i64::from(TAG_OBJECT));
+                    let ok_bb = fb.create_block();
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    fb.ins().brif(is_obj, ok_bb, &[], dbb, &[]);
+                    fb.switch_to_block(ok_bb);
+                    v
                 }
                 SsaOp::BlockParam(_) => {
                     return Err("unexpected BlockParam in instruction stream".to_owned());
@@ -835,7 +829,11 @@ fn build_ssa_fast_body(
                     let got_kind =
                         fb.ins()
                             .uload8(I32, flags.obj_header, obj_ptr, OBJ_OFF_KIND_TAG as i32);
-                    let kind_ok = fb.ins().icmp_imm_s(IntCC::Equal, got_kind, 0);
+                    let is_proto =
+                        fb.ins()
+                            .uload8(I32, flags.obj_header, obj_ptr, OBJ_OFF_IS_PROTO as i32);
+                    let kind_or_proto = fb.ins().bor(got_kind, is_proto);
+                    let kind_ok = fb.ins().icmp_imm_s(IntCC::Equal, kind_or_proto, 0);
                     let both_ok = fb.ins().band(shape_ok, kind_ok);
                     let ok_bb = fb.create_block();
                     fb.ins().brif(both_ok, ok_bb, &[], dbb, &[]);
@@ -866,7 +864,16 @@ fn build_ssa_fast_body(
                     let kind_ok =
                         fb.ins()
                             .icmp_imm_s(IntCC::Equal, ta_kind, i64::from(*kind as u8));
-                    let both_ok = fb.ins().band(is_ta, kind_ok);
+                    let got_shape =
+                        fb.ins()
+                            .load(I32, flags.obj_header, obj_ptr, OBJ_OFF_SHAPE as i32);
+                    let is_proto =
+                        fb.ins()
+                            .uload8(I32, flags.obj_header, obj_ptr, OBJ_OFF_IS_PROTO as i32);
+                    let shape_or_proto = fb.ins().bor(got_shape, is_proto);
+                    let clean_ok = fb.ins().icmp_imm_s(IntCC::Equal, shape_or_proto, 0);
+                    let a = fb.ins().band(is_ta, kind_ok);
+                    let both_ok = fb.ins().band(a, clean_ok);
                     let ok_bb = fb.create_block();
                     fb.ins().brif(both_ok, ok_bb, &[], dbb, &[]);
 
@@ -907,7 +914,11 @@ fn build_ssa_fast_body(
                         obj_ptr,
                         OBJ_OFF_FROZEN_ELEMENTS as i32,
                     );
-                    let not_frozen = fb.ins().icmp_imm_s(IntCC::Equal, frozen, 0);
+                    let is_proto =
+                        fb.ins()
+                            .uload8(I32, flags.obj_header, obj_ptr, OBJ_OFF_IS_PROTO as i32);
+                    let bad_flags = fb.ins().bor(frozen, is_proto);
+                    let not_frozen = fb.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
                     let a = fb.ins().band(is_arr, ek_ok);
                     let both_ok = fb.ins().band(a, not_frozen);
                     let ok_bb = fb.create_block();
@@ -1032,24 +1043,6 @@ fn build_ssa_fast_body(
                     fb.switch_to_block(ok_bb);
                     fb.ins().iconst(I8, 1)
                 }
-                SsaOp::GuardLeU32 { lhs, rhs, deopt } => {
-                    let ok = fb
-                        .ins()
-                        .icmp(IntCC::UnsignedLessThanOrEqual, vals[lhs], vals[rhs]);
-                    let ok_bb = fb.create_block();
-                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
-                    fb.ins().brif(ok, ok_bb, &[], dbb, &[]);
-                    fb.switch_to_block(ok_bb);
-                    fb.ins().iconst(I8, 1)
-                }
-                SsaOp::GuardLtU32 { lhs, rhs, deopt } => {
-                    let ok = fb.ins().icmp(IntCC::UnsignedLessThan, vals[lhs], vals[rhs]);
-                    let ok_bb = fb.create_block();
-                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
-                    fb.ins().brif(ok, ok_bb, &[], dbb, &[]);
-                    fb.switch_to_block(ok_bb);
-                    fb.ins().iconst(I8, 1)
-                }
                 SsaOp::GuardGeZeroI32 { val, deopt } => {
                     let ok = fb
                         .ins()
@@ -1098,15 +1091,14 @@ fn build_ssa_fast_body(
                     fb.switch_to_block(ok_bb);
                     fb.ins().iconst(I8, 1)
                 }
-                SsaOp::GuardNotHole { val, deopt } => {
-                    let ok = fb
-                        .ins()
-                        .icmp_imm_s(IntCC::NotEqual, vals[val], V_EMPTY as i64);
+                SsaOp::GuardNotHole { val, deopt, .. } => {
+                    let v = vals[val];
+                    let ok = fb.ins().icmp_imm_s(IntCC::NotEqual, v, V_EMPTY as i64);
                     let ok_bb = fb.create_block();
                     let dbb = make_deopt_block(&mut fb, *deopt, &vals);
                     fb.ins().brif(ok, ok_bb, &[], dbb, &[]);
                     fb.switch_to_block(ok_bb);
-                    fb.ins().iconst(I8, 1)
+                    v
                 }
 
                 // --- Boxing / unboxing / numeric conversions ---
@@ -1124,7 +1116,7 @@ fn build_ssa_fast_body(
                 SsaOp::I32ToU32(v) | SsaOp::U32ToI32(v) => vals[v],
 
                 // --- Unboxed i32 arithmetic & bitwise ---
-                SsaOp::I32Add(a, b) => fb.ins().iadd(vals[a], vals[b]),
+                SsaOp::I32Add(a, b) | SsaOp::I32AddNoOvf(a, b) => fb.ins().iadd(vals[a], vals[b]),
                 SsaOp::I32Sub(a, b) => fb.ins().isub(vals[a], vals[b]),
                 SsaOp::I32Mul(a, b) => fb.ins().imul(vals[a], vals[b]),
                 SsaOp::I32AddChecked { lhs, rhs, deopt } => {
@@ -1144,10 +1136,18 @@ fn build_ssa_fast_body(
                     diff
                 }
                 SsaOp::I32MulChecked { lhs, rhs, deopt } => {
-                    let (prod, ovf) = fb.ins().smul_overflow(vals[lhs], vals[rhs]);
+                    let lv = vals[lhs];
+                    let rv = vals[rhs];
+                    let (prod, ovf) = fb.ins().smul_overflow(lv, rv);
+                    // Preserve IEEE-754 `-0.0` when `prod == 0` and either operand is negative.
+                    let is_zero = fb.ins().icmp_imm_s(IntCC::Equal, prod, 0);
+                    let or_args = fb.ins().bor(lv, rv);
+                    let any_neg = fb.ins().icmp_imm_s(IntCC::SignedLessThan, or_args, 0);
+                    let neg_zero = fb.ins().band(is_zero, any_neg);
+                    let fail = fb.ins().bor(ovf, neg_zero);
                     let ok_bb = fb.create_block();
                     let dbb = make_deopt_block(&mut fb, *deopt, &vals);
-                    fb.ins().brif(ovf, dbb, &[], ok_bb, &[]);
+                    fb.ins().brif(fail, dbb, &[], ok_bb, &[]);
                     fb.switch_to_block(ok_bb);
                     prod
                 }
@@ -1157,7 +1157,6 @@ fn build_ssa_fast_body(
                 SsaOp::I32Shl(a, b) => fb.ins().ishl(vals[a], vals[b]),
                 SsaOp::I32Shr(a, b) => fb.ins().sshr(vals[a], vals[b]),
                 SsaOp::I32Ushr(a, b) => fb.ins().ushr(vals[a], vals[b]),
-                SsaOp::I32Neg(a) => fb.ins().ineg(vals[a]),
                 SsaOp::I32BitNot(a) => fb.ins().bnot(vals[a]),
 
                 // --- Unboxed f64 arithmetic & math intrinsics ---
@@ -1177,8 +1176,8 @@ fn build_ssa_fast_body(
                 // --- Comparisons & boolean logic ---
                 SsaOp::I32Cmp { cc, lhs, rhs } => {
                     let icc = match cc {
-                        CmpOp::Eq => IntCC::Equal,
-                        CmpOp::Ne => IntCC::NotEqual,
+                        CmpOp::Eq | CmpOp::StrictEq => IntCC::Equal,
+                        CmpOp::Ne | CmpOp::StrictNe => IntCC::NotEqual,
                         CmpOp::Lt => IntCC::SignedLessThan,
                         CmpOp::Le => IntCC::SignedLessThanOrEqual,
                         CmpOp::Gt => IntCC::SignedGreaterThan,
@@ -1188,14 +1187,18 @@ fn build_ssa_fast_body(
                 }
                 SsaOp::F64Cmp { cc, lhs, rhs } => {
                     let fcc = match cc {
-                        CmpOp::Eq => FloatCC::Equal,
-                        CmpOp::Ne => FloatCC::NotEqual,
+                        CmpOp::Eq | CmpOp::StrictEq => FloatCC::Equal,
+                        CmpOp::Ne | CmpOp::StrictNe => FloatCC::NotEqual,
                         CmpOp::Lt => FloatCC::LessThan,
                         CmpOp::Le => FloatCC::LessThanOrEqual,
                         CmpOp::Gt => FloatCC::GreaterThan,
                         CmpOp::Ge => FloatCC::GreaterThanOrEqual,
                     };
                     fb.ins().fcmp(fcc, vals[lhs], vals[rhs])
+                }
+                SsaOp::F64IsTruthy(v) => {
+                    let z = fb.ins().f64const(Ieee64::with_bits(0));
+                    fb.ins().fcmp(FloatCC::OrderedNotEqual, vals[v], z)
                 }
                 SsaOp::BoolNot(v) => fb.ins().icmp_imm_s(IntCC::Equal, vals[v], 0),
 
@@ -1379,46 +1382,6 @@ fn build_ssa_fast_body(
                     fb.switch_to_block(cont_bb);
                     ret
                 }
-                SsaOp::CallDirectFast {
-                    target_slot,
-                    env_raw,
-                    this_val,
-                    args,
-                } => {
-                    let ft_ptr =
-                        fb.ins()
-                            .load(I64, flags.rt_vmctx, rt_ptr, RT_OFF_FUNC_TABLE_PTR as i32);
-                    let fn_ptr = fb
-                        .ins()
-                        .load(I64, flags.plain, ft_ptr, (*target_slot as i32) * 8);
-                    let mut csig = Signature::new(CallConv::SystemV);
-                    csig.params.push(AbiParam::new(I64));
-                    csig.params.push(AbiParam::new(I32));
-                    csig.params.push(AbiParam::new(I64));
-                    for _ in args {
-                        csig.params.push(AbiParam::new(I64));
-                    }
-                    csig.returns.push(AbiParam::new(I64));
-                    let sig_ref = fb.import_signature(csig);
-                    let mut cargs = Vec::with_capacity(3 + args.len());
-                    cargs.push(rt_ptr);
-                    cargs.push(fb.ins().iconst(I32, i64::from(*env_raw)));
-                    cargs.push(vals[this_val]);
-                    for a in args {
-                        cargs.push(vals[a]);
-                    }
-                    let call = fb.ins().call_indirect(sig_ref, fn_ptr, &cargs);
-                    let ret = fb.inst_results(call)[0];
-                    let is_exc = fb.ins().icmp_imm_s(IntCC::Equal, ret, V_EMPTY as i64);
-                    let exc_bb = fb.create_block();
-                    let cont_bb = fb.create_block();
-                    fb.set_cold_block(exc_bb);
-                    fb.ins().brif(is_exc, exc_bb, &[], cont_bb, &[]);
-                    fb.switch_to_block(exc_bb);
-                    fb.ins().return_(&[ret]);
-                    fb.switch_to_block(cont_bb);
-                    ret
-                }
                 SsaOp::LoopTickCheck => {
                     if let Some(slot) = loop_tick_slot {
                         let cur = fb.ins().stack_load(I64, I32, slot, 0);
@@ -1558,7 +1521,7 @@ fn build_ssa_fast_body(
             };
             let call = fb.ins().call(
                 tramp_deopt_mid,
-                &[rt_ptr, mk, did, this_bits, live_ptr, live_len],
+                &[rt_ptr, mk, did, env_ref, this_bits, live_ptr, live_len],
             );
             let ret = fb.inst_results(call)[0];
             fb.ins().return_(&[ret]);
@@ -1618,9 +1581,12 @@ fn box_for_deopt(fb: &mut FunctionBuilder<'_>, v: Value, ty: SsaType) -> Value {
     }
 }
 
-/// Exact ECMA-262 `ToInt32(f64)` using fast range check (`-2^31 <= f < 2^31`)
-/// with fallback to `f64 -> i64` modulo `2^32` for large finite numbers and `0`
-/// for NaN/Inf.
+/// Exact ECMA-262 `ToInt32(f64)` for every IEEE-754 `f64` value:
+/// - Fast path: `-2^31 <= f < 2^31` -> `fcvt_to_sint_sat(I32, f)`.
+/// - Medium path: `|f| < 2^63` -> `fcvt_to_sint_sat(I64, f)` wrapped to `i32`.
+/// - Large finite path: `2^63 <= |f| < 2^84` -> exact IEEE-754 bit extraction
+///   `(mantissa as u32) << (exp - 52)` negated when sign bit is set.
+/// - `|f| >= 2^84`, `±Infinity`, `NaN` -> `0`.
 fn emit_js_f64_to_i32(fb: &mut FunctionBuilder<'_>, f: Value) -> Value {
     let lo = fb
         .ins()
@@ -1633,9 +1599,11 @@ fn emit_js_f64_to_i32(fb: &mut FunctionBuilder<'_>, f: Value) -> Value {
     let fast_ok = fb.ins().band(ge_lo, lt_hi);
     let fast_bb = fb.create_block();
     let slow_bb = fb.create_block();
+    let huge_bb = fb.create_block();
     let join_bb = fb.create_block();
     fb.append_block_param(join_bb, I32);
     fb.set_cold_block(slow_bb);
+    fb.set_cold_block(huge_bb);
     fb.ins().brif(fast_ok, fast_bb, &[], slow_bb, &[]);
 
     fb.switch_to_block(fast_bb);
@@ -1643,18 +1611,38 @@ fn emit_js_f64_to_i32(fb: &mut FunctionBuilder<'_>, f: Value) -> Value {
     fb.ins().jump(join_bb, &[BlockArg::Value(i_fast)]);
 
     fb.switch_to_block(slow_bb);
-    // Truncate finite values in `[-2^53, 2^53]` via `i64` then wrap to `i32`;
-    // NaN / Inf / |f| >= 2^53 produce 0 (since multiples of 2^32 mod 2^32 == 0).
     let abs_f = fb.ins().fabs(f);
-    let lim = fb
+    let lim_63 = fb
         .ins()
-        .f64const(Ieee64::with_bits(4503599627370496.0f64.to_bits()));
-    let in_53 = fb.ins().fcmp(FloatCC::LessThan, abs_f, lim);
+        .f64const(Ieee64::with_bits(9223372036854775808.0f64.to_bits())); // 2^63
+    let in_63 = fb.ins().fcmp(FloatCC::LessThan, abs_f, lim_63);
+    let med_bb = fb.create_block();
+    fb.set_cold_block(med_bb);
+    fb.ins().brif(in_63, med_bb, &[], huge_bb, &[]);
+
+    fb.switch_to_block(med_bb);
     let i64_val = fb.ins().fcvt_to_sint_sat(I64, f);
     let i32_wrap = fb.ins().ireduce(I32, i64_val);
+    fb.ins().jump(join_bb, &[BlockArg::Value(i32_wrap)]);
+
+    fb.switch_to_block(huge_bb);
+    let bits = fb.ins().bitcast(I64, MemFlagsData::new(), f);
+    let exp_raw = fb.ins().ushr_imm_s(bits, 52);
+    let exp_masked = fb.ins().band_imm_s(exp_raw, 0x7FF);
+    let exp = fb.ins().iadd_imm_s(exp_masked, -1023);
+    let shift64 = fb.ins().iadd_imm_s(exp, -52);
+    // `|f| >= 2^63` has `exp >= 63` (`shift >= 11`); if `exp >= 84` (`shift >= 32`,
+    // including `±Inf` and `NaN` with `exp == 1024`), result is `0`.
+    let in_84 = fb.ins().icmp_imm_s(IntCC::UnsignedLessThan, shift64, 32);
+    let shift32 = fb.ins().ireduce(I32, shift64);
+    let mant32 = fb.ins().ireduce(I32, bits);
+    let shifted = fb.ins().ishl(mant32, shift32);
+    let neg_shifted = fb.ins().ineg(shifted);
+    let is_neg = fb.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0);
+    let signed_res = fb.ins().select(is_neg, neg_shifted, shifted);
     let zero = fb.ins().iconst(I32, 0);
-    let slow_res = fb.ins().select(in_53, i32_wrap, zero);
-    fb.ins().jump(join_bb, &[BlockArg::Value(slow_res)]);
+    let huge_res = fb.ins().select(in_84, signed_res, zero);
+    fb.ins().jump(join_bb, &[BlockArg::Value(huge_res)]);
 
     fb.switch_to_block(join_bb);
     fb.block_params(join_bb)[0]

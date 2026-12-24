@@ -276,6 +276,7 @@ impl FastIc {
 /// Cranelift module in the background compiler.
 #[derive(Clone, Debug)]
 pub struct SsaCompiledEntry {
+    pub compile_id: u64,
     pub func_idx: u32,
     pub table_slot: u32,
     pub fast_table_slot: Option<u32>,
@@ -629,6 +630,9 @@ impl super::Runtime {
         {
             *entry = std::ptr::null();
             self.func_table_free.push(slot);
+            // Bump `proto_epoch` so any live `GuardGlobalCallee` referencing a
+            // recycled `table_slot` invalidates immediately.
+            self.proto_epoch = self.proto_epoch.wrapping_add(1);
         }
     }
 
@@ -725,6 +729,7 @@ impl super::Runtime {
                             arena.base().add(fo.0)
                         });
                         let meta = crate::jit_ssa::SsaTier2Meta {
+                            compile_id: entry.compile_id,
                             script_id: sid,
                             func_idx: entry.func_idx,
                             table_slot: entry.table_slot,
@@ -751,7 +756,7 @@ impl super::Runtime {
             }
             for (meta, maps, ssa_std_ptr, ssa_fast_ptr) in ssa_installs {
                 self.ssa_stack_maps.register(sid, &meta.arena, maps);
-                let key = crate::jit_ssa::ssa_meta_key(meta.script_id, meta.func_idx);
+                let key = meta.compile_id;
                 let std_slot = meta.table_slot;
                 let fast_slot = meta.fast_table_slot;
                 self.ssa_tier2_metas.insert(key, meta);
@@ -882,9 +887,16 @@ impl super::Runtime {
                 }
             }
         }
-        if !unloaded_sids.is_empty() && !self.pending_tier2_scripts.is_empty() {
-            self.pending_tier2_scripts
-                .retain(|id| unloaded_sids.binary_search(id).is_err());
+        if !unloaded_sids.is_empty() {
+            if !self.pending_tier2_scripts.is_empty() {
+                self.pending_tier2_scripts
+                    .retain(|id| unloaded_sids.binary_search(id).is_err());
+            }
+            for &sid in &unloaded_sids {
+                self.ssa_stack_maps.unregister_script(sid);
+            }
+            self.ssa_tier2_metas
+                .retain(|_, m| unloaded_sids.binary_search(&m.script_id).is_err());
         }
         for slot in slots_to_free {
             self.free_func_table_slot(slot);

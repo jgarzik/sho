@@ -480,6 +480,7 @@ impl Runtime {
         if !self.pending_tier2_scripts.is_empty() {
             self.poll_pending_tier2();
         }
+        let gc_inhibited = self.is_gc_inhibited();
         let Some(Some(script)) = self.scripts.get_mut(script_id as usize) else {
             return;
         };
@@ -547,21 +548,23 @@ impl Runtime {
             };
             if let Some(clif) = clif_opt {
                 let export_slots = script.export_slots.clone();
-                // Eagerly delazify any cold global helper functions directly
-                // called by hot functions in this script (e.g. an epilogue
-                // helper like `fmix32` invoked after a hot loop) so Tier-2
-                // JS-SSA can speculatively inline them immediately.
-                let mut referenced_callees = crate::fxhash::FxHashSet::default();
-                for ast in script.feedback.func_asts.iter().flatten() {
-                    for stmt in &ast.body {
-                        crate::jit_ssa::collect_direct_callees_in_stmt(
-                            stmt,
-                            &mut referenced_callees,
-                        );
+                // Eagerly delazify cold global helper callees only when NOT
+                // inside `js_rt_loop_check` (where `gc_inhibit > 0` forbids GC
+                // allocation because hoisted raw `LoadTaPtr`/`LoadArrPtr`
+                // pointers may be live in registers).
+                if !gc_inhibited {
+                    let mut referenced_callees = crate::fxhash::FxHashSet::default();
+                    for ast in script.feedback.func_asts.iter().flatten() {
+                        for stmt in &ast.body {
+                            crate::jit_ssa::collect_direct_callees_in_stmt(
+                                stmt,
+                                &mut referenced_callees,
+                            );
+                        }
                     }
-                }
-                for cname in referenced_callees {
-                    self.eagerly_delazify_global_callee(&cname);
+                    for cname in referenced_callees {
+                        self.eagerly_delazify_global_callee(&cname);
+                    }
                 }
                 // Collect Rank-2 JS-SSA snapshot data while holding `&mut self`
                 // cleanly (all `Send + 'static` for the background compiler thread).
@@ -1709,11 +1712,16 @@ pub extern "C" fn js_rt_loop_check(rt_ptr: usize) -> i32 {
     // SAFETY: `rt_ptr` is the valid address of the dormant `Runtime` passed by
     // `invoke_compiled` into compiled JS code.
     let rt = unsafe { &mut *(rt_ptr as *mut Runtime) };
-    if rt.unoptimized_scripts != 0
-        && let Some(&sid) = rt.active_scripts.last()
-        && sid >= rt.reserved_aot_scripts
+    // Inhibit GC while inside loop polling so hoisted `LoadTaPtr`/`LoadArrPtr`
+    // raw pointers in Tier-2 JS-SSA registers can never be freed mid-loop.
     {
-        rt.maybe_tier_up_script(sid, false, 65_536);
+        let mut guard = crate::runtime::GcInhibitGuard::new(rt);
+        if guard.unoptimized_scripts != 0
+            && let Some(&sid) = guard.active_scripts.last()
+            && sid >= guard.reserved_aot_scripts
+        {
+            guard.maybe_tier_up_script(sid, false, 65_536);
+        }
     }
     i32::from(rt.check_loop_interrupt(4096).is_err())
 }
@@ -1752,11 +1760,15 @@ impl SsaTier2Job {
             let Some(mut ssa) = crate::jit_ssa::build_ssa_func(&t.ast, &ctx) else {
                 continue;
             };
-            crate::jit_ssa::optimize_ssa_func(&mut ssa);
-            let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, t.is_strict) else {
+            if !crate::jit_ssa::optimize_ssa_func(&mut ssa) {
+                continue;
+            }
+            let compile_id = crate::jit_ssa::next_ssa_compile_id();
+            let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, compile_id) else {
                 continue;
             };
             out.push(crate::runtime::SsaCompiledEntry {
+                compile_id,
                 func_idx: t.func_idx,
                 table_slot: t.table_slot,
                 fast_table_slot: t.fast_table_slot,

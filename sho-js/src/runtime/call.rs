@@ -176,6 +176,9 @@ impl Runtime {
     /// SSA caller so its AST and compiled `table_slot` are available for
     /// speculative inlining (never leaves a pending exception on failure).
     pub(crate) fn eagerly_delazify_global_callee(&mut self, name: &str) {
+        if !self.pending_exception.is_empty() {
+            return;
+        }
         let Some(sym) = self.interner.lookup(name) else {
             return;
         };
@@ -215,7 +218,6 @@ impl Runtime {
             _ => None,
         };
         if let Some(act) = action {
-            let saved_exc = std::mem::replace(&mut self.pending_exception, JsValue::EMPTY);
             match act {
                 Action::Bytecode(bf, parent_sid, lazy_idx) => {
                     let _ = self.promote_bytecode_fn(fn_ref, &bf, parent_sid, lazy_idx);
@@ -224,7 +226,7 @@ impl Runtime {
                     let _ = self.ensure_compiled_fn(fn_ref, cf);
                 }
             }
-            self.pending_exception = saved_exc;
+            self.pending_exception = JsValue::EMPTY;
         }
     }
 

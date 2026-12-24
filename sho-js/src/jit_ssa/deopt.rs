@@ -16,6 +16,7 @@
 //!    without duplicating a single side effect.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use shoken::jit::CodeArena;
 
@@ -117,9 +118,13 @@ impl SsaStackMapRegistry {
 }
 
 /// Metadata stored on [`Runtime::ssa_tier2_metas`] for every active Tier-2
-/// JS-SSA compiled function, keyed by `ssa_meta_key(script_id, func_idx)`.
+/// JS-SSA compiled function, keyed by a unique monotonic `compile_id` so
+/// outer recursive frames executing an earlier specialization (before an
+/// `INT32_OVERFLOW` re-specialization) always find their exact `SsaFunc` and
+/// deopt snapshot layout until script unload.
 #[derive(Clone)]
 pub struct SsaTier2Meta {
+    pub compile_id: u64,
     pub script_id: u32,
     pub func_idx: u32,
     pub table_slot: u32,
@@ -136,9 +141,12 @@ pub struct SsaTier2Meta {
     pub arena: Arc<CodeArena>,
 }
 
+/// Allocates a globally unique, monotonic compilation ID for keying
+/// [`Runtime::ssa_tier2_metas`].
 #[inline]
-pub const fn ssa_meta_key(script_id: u32, func_idx: u32) -> u64 {
-    ((script_id as u64) << 32) | (func_idx as u64)
+pub fn next_ssa_compile_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Walks every active Tier-2 JS-SSA native frame chain linked via
@@ -221,9 +229,11 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
             callees_by_id: &empty_by_id,
             mono_props: &empty_props,
         };
-        if let Some(mut new_ssa) = crate::jit_ssa::build_ssa_func(ast, &ctx) {
-            crate::jit_ssa::optimize_ssa_func(&mut new_ssa);
-            if let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&new_ssa, meta.is_strict) {
+        if let Some(mut new_ssa) = crate::jit_ssa::build_ssa_func(ast, &ctx)
+            && crate::jit_ssa::optimize_ssa_func(&mut new_ssa)
+        {
+            let new_compile_id = next_ssa_compile_id();
+            if let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&new_ssa, new_compile_id) {
                 let new_arena = compiled.arena.clone();
                 if let Some(Some(script)) = rt.scripts.get_mut(meta.script_id as usize) {
                     // Retain prior SSA arena until script unload in case active frames remain.
@@ -238,10 +248,14 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
                     new_arena.base().add(fo.0)
                 });
                 let mut new_meta = meta.clone();
+                new_meta.compile_id = new_compile_id;
                 new_meta.respec_ast = None;
                 new_meta.ssa_func = Arc::new(new_ssa);
                 new_meta.arena = new_arena;
-                rt.ssa_tier2_metas.insert(meta_key, new_meta);
+                // Insert under `new_compile_id` WITHOUT overwriting `meta_key` so any
+                // outer recursive frames still executing V1 keep their exact `SsaFunc`
+                // and deopt snapshot table until script unload!
+                rt.ssa_tier2_metas.insert(new_compile_id, new_meta);
                 rt.patch_func_table_slot(meta.table_slot, std_ptr);
                 if let (Some(fs), Some(fp)) = (meta.fast_table_slot, fast_ptr) {
                     rt.patch_func_table_slot(fs, fp);
@@ -326,6 +340,7 @@ pub extern "C" fn js_rt_ssa_deopt_mid(
     rt_ptr: usize,
     meta_key: u64,
     deopt_id: u32,
+    env_ref: u32,
     this_bits: u64,
     live_ptr: usize,
     live_len: u32,
@@ -358,6 +373,7 @@ pub extern "C" fn js_rt_ssa_deopt_mid(
     match resume_ssa_deopt(
         rt,
         &meta,
+        env_ref,
         JsValue::from_bits(this_bits),
         start_bb,
         start_inst,
@@ -371,9 +387,11 @@ pub extern "C" fn js_rt_ssa_deopt_mid(
 
 /// Resumes general-JS execution of `meta.ssa_func` from `(start_bb, start_inst)`
 /// with every active `ValId` stored in a GC-rooted slice of `rt.vm_stack`.
+#[allow(clippy::too_many_arguments)]
 fn resume_ssa_deopt(
     rt: &mut Runtime,
     meta: &SsaTier2Meta,
+    env_ref: u32,
     this_val: JsValue,
     start_bb: BlockId,
     start_inst: usize,
@@ -399,15 +417,11 @@ fn resume_ssa_deopt(
     let res = (|| -> JsResult<JsValue> {
         let mut cur_bb = start_bb;
         let mut inst_idx = start_inst;
-        // Map any hoisted `LoadTaPtr` / `LoadArrPtr` ValId -> its object `JsValue`
-        // if needed, though `LoadTaElem`/`StoreTaElem`/`LoadArrElem`/`StoreArrElem`
-        // carry `ta_ref`/`arr_ref` directly!
-        let _unused_map: HashMap<ValId, ValId> = HashMap::default();
         loop {
             let blk = &func.blocks[cur_bb.0 as usize];
             while inst_idx < blk.insts.len() {
                 let inst = &blk.insts[inst_idx];
-                let out = eval_ssa_op_general(rt, meta, stack_base, &inst.op, &get_v)?;
+                let out = eval_ssa_op_general(rt, meta, env_ref, stack_base, &inst.op, &get_v)?;
                 set_v(rt, inst.id, out);
                 inst_idx += 1;
             }
@@ -460,6 +474,7 @@ fn resume_ssa_deopt(
 fn eval_ssa_op_general(
     rt: &mut Runtime,
     meta: &SsaTier2Meta,
+    env_ref: u32,
     stack_base: usize,
     op: &SsaOp,
     get_v: &impl Fn(&Runtime, ValId) -> JsValue,
@@ -472,6 +487,26 @@ fn eval_ssa_op_general(
         SsaOp::ThisVal => Ok(rt.vm_stack[stack_base]),
         SsaOp::Param(_) | SsaOp::BlockParam(_) => Ok(JsValue::UNDEFINED),
 
+        SsaOp::GuardThisObject { val, .. } => {
+            let v = get_v(rt, *val);
+            if v.is_undefined() || v.is_null() {
+                Ok(JsValue::from_object(rt.global_obj))
+            } else if v.is_object() {
+                Ok(v)
+            } else {
+                Ok(rt.box_primitive_object(v))
+            }
+        }
+        SsaOp::GuardNotHole {
+            arr_ref, idx, val, ..
+        } => {
+            let v = get_v(rt, *val);
+            if v.to_bits() == V_EMPTY {
+                rt.get_property_val(get_v(rt, *arr_ref), get_v(rt, *idx))
+            } else {
+                Ok(v)
+            }
+        }
         // Guards become identity / no-ops under full general-JS semantics.
         SsaOp::GuardInt32 { val, .. }
         | SsaOp::GuardNumber { val, .. }
@@ -485,13 +520,10 @@ fn eval_ssa_op_general(
         | SsaOp::GuardDenseArray { obj, .. } => Ok(get_v(rt, *obj)),
         SsaOp::GuardCallee { .. }
         | SsaOp::GuardGlobalCallee { .. }
-        | SsaOp::GuardLeU32 { .. }
-        | SsaOp::GuardLtU32 { .. }
         | SsaOp::GuardGeZeroI32 { .. }
         | SsaOp::GuardLoopBound { .. }
         | SsaOp::GuardFastMathValid { .. }
         | SsaOp::GuardFastTaValid { .. }
-        | SsaOp::GuardNotHole { .. }
         | SsaOp::BoundsCheck { .. } => Ok(JsValue::TRUE),
         SsaOp::I32ToF64(v) => {
             let n = rt.to_number(get_v(rt, *v))?;
@@ -508,6 +540,7 @@ fn eval_ssa_op_general(
             let y = f64_to_i32_js(rt.to_number(get_v(rt, *b))?);
             Ok(JsValue::from_i32(x.wrapping_add(y)))
         }
+        SsaOp::I32AddNoOvf(a, b) => rt.op_add(get_v(rt, *a), get_v(rt, *b)),
         SsaOp::I32Sub(a, b) => {
             let x = f64_to_i32_js(rt.to_number(get_v(rt, *a))?);
             let y = f64_to_i32_js(rt.to_number(get_v(rt, *b))?);
@@ -527,7 +560,7 @@ fn eval_ssa_op_general(
         SsaOp::I32Shl(a, b) => rt.op_shl(get_v(rt, *a), get_v(rt, *b)),
         SsaOp::I32Shr(a, b) => rt.op_shr(get_v(rt, *a), get_v(rt, *b)),
         SsaOp::I32Ushr(a, b) => rt.op_ushr(get_v(rt, *a), get_v(rt, *b)),
-        SsaOp::I32Neg(a) | SsaOp::F64Neg(a) => rt.op_neg(get_v(rt, *a)),
+        SsaOp::F64Neg(a) => rt.op_neg(get_v(rt, *a)),
         SsaOp::I32BitNot(a) => rt.op_bit_not(get_v(rt, *a)),
 
         SsaOp::F64Add(a, b) => rt.op_add(get_v(rt, *a), get_v(rt, *b)),
@@ -582,6 +615,8 @@ fn eval_ssa_op_general(
             let r = match cc {
                 CmpOp::Eq => rt.abstract_eq(a, b)?,
                 CmpOp::Ne => !rt.abstract_eq(a, b)?,
+                CmpOp::StrictEq => rt.strict_eq(a, b),
+                CmpOp::StrictNe => !rt.strict_eq(a, b),
                 CmpOp::Lt => rt.op_lt(a, b)?,
                 CmpOp::Le => rt.op_le(a, b)?,
                 CmpOp::Gt => rt.op_gt(a, b)?,
@@ -589,6 +624,7 @@ fn eval_ssa_op_general(
             };
             Ok(JsValue::from_bool(r))
         }
+        SsaOp::F64IsTruthy(a) => Ok(JsValue::from_bool(rt.to_boolean(get_v(rt, *a)))),
         SsaOp::BoolNot(a) => Ok(JsValue::from_bool(!rt.to_boolean(get_v(rt, *a)))),
 
         SsaOp::LoadObjProp {
@@ -650,40 +686,10 @@ fn eval_ssa_op_general(
             for v in arg_vals {
                 rt.root_push(v)?;
             }
+            let env = (env_ref != u32::MAX).then_some(GcRef(env_ref));
             let r = rt.invoke_compiled_rooted(
                 meta.script_id,
                 meta.table_slot,
-                this_slot as u32,
-                args_base,
-                argc,
-                None,
-            );
-            rt.shadow.pop_to(saved_sp);
-            r
-        }
-        SsaOp::CallDirectFast {
-            target_slot,
-            env_raw,
-            this_val,
-            args,
-        } => {
-            let tv = get_v(rt, *this_val);
-            let arg_vals: Vec<JsValue> = args.iter().map(|&a| get_v(rt, a)).collect();
-            let saved_sp = rt.shadow.sp();
-            let this_slot = rt.root_push(tv)?;
-            let args_base = rt.shadow.sp() as u32;
-            let argc = arg_vals.len() as u32;
-            for v in arg_vals {
-                rt.root_push(v)?;
-            }
-            let env = if *env_raw == u32::MAX {
-                None
-            } else {
-                Some(GcRef(*env_raw))
-            };
-            let r = rt.invoke_compiled_rooted(
-                meta.script_id,
-                *target_slot,
                 this_slot as u32,
                 args_base,
                 argc,

@@ -852,10 +852,9 @@ impl<'a> ModuleCompiler<'a> {
             (fidx, abi_s, Some((fast_s, farity, analysis)))
         } else {
             let export_idx = self.wasm.export_count();
-            let (fast_arity, fast_export_idx) = match fast_elig {
-                Some((k, _)) => (k, export_idx + 1),
-                None => (0xFF, u32::MAX),
-            };
+            let (fast_arity, fast_export_idx) = fast_elig
+                .as_ref()
+                .map_or((0xFF, u32::MAX), |(k, _)| (*k, export_idx + 1));
             let fn_idx = self.reserve_func(PendingFuncMeta {
                 arity,
                 is_arrow: func.is_arrow,
@@ -886,10 +885,13 @@ impl<'a> ModuleCompiler<'a> {
             };
             (fn_idx, abi_slot_idx, fast_info)
         };
-        if !func.is_generator && !func.is_async && func.body.len() <= 256 {
+        let ssa_bad = inline_pure_fields.is_some()
+            || base_ctor_init_fields
+            || in_static_class_member
+            || disallow_fast_reg;
+        if crate::jit_ssa::is_ssa_ast_retainable(func, ssa_bad) {
             self.func_asts[fn_idx as usize] = Some(std::sync::Arc::new(func.clone()));
         }
-
         if let Some((fast_slot_idx, fast_arity, analysis)) = fast_info {
             let is_leaf = !analysis.has_calls && inline_pure_fields.is_none();
             let fast_body = self.compile_function_body_with_fields(
@@ -917,7 +919,9 @@ impl<'a> ModuleCompiler<'a> {
             self.wasm.set_defined_func_body(abi_slot_idx, thunk);
             return Ok(fn_idx);
         }
-
+        let fn_expr_name = (is_fn_expr && !func.is_arrow && !func.is_method)
+            .then_some(func.name.as_deref())
+            .flatten();
         let body = self.compile_function_body_with_fields(
             fn_idx,
             &func.params,
@@ -932,11 +936,7 @@ impl<'a> ModuleCompiler<'a> {
                 base_ctor_init_fields,
                 ..FuncCompileFlags::default()
             },
-            if is_fn_expr && !func.is_arrow && !func.is_method {
-                func.name.as_deref()
-            } else {
-                None
-            },
+            fn_expr_name,
             outer_envs,
             outer_direct_fns,
             None,

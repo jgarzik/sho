@@ -14,9 +14,7 @@ use crate::ast::{
     AssignOp, AssignTarget, BinOp, Expr, ForInit, FuncNode, MemberProp, Pattern, Stmt, UnaryOp,
     UpdateOp,
 };
-use crate::feedback::{
-    CallSiteFeedback, FunctionFeedback, PropSiteFeedback, TypeFeedback, deopt_reason,
-};
+use crate::feedback::{CallSiteFeedback, FunctionFeedback, TypeFeedback, deopt_reason};
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{ARRAY_ELEM_BOXED, TypedArrayKind};
 use crate::jit_ssa::ast_scan::{
@@ -135,11 +133,10 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
         terminated: false,
         vars: HashMap::default(),
         self_name: func.name.clone(),
+        is_strict: func.is_strict,
         loops: Vec::new(),
         inline_stack: Vec::new(),
         stmt_counter: 0,
-        math_guarded: false,
-        ta_guarded: false,
     };
 
     // Bind formal parameters and speculatively unbox based on feedback.
@@ -261,11 +258,10 @@ struct Builder<'a> {
     terminated: bool,
     vars: HashMap<String, VarBinding>,
     self_name: Option<String>,
+    is_strict: bool,
     loops: Vec<LoopTargets>,
     inline_stack: Vec<InlineFrame>,
     stmt_counter: u32,
-    math_guarded: bool,
-    ta_guarded: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -293,19 +289,13 @@ impl<'a> Builder<'a> {
     }
 
     fn ensure_fast_math_guard(&mut self) {
-        if !self.math_guarded {
-            let d = self.make_deopt(deopt_reason::CALLEE);
-            self.emit(SsaType::Bool, SsaOp::GuardFastMathValid { deopt: d });
-            self.math_guarded = true;
-        }
+        let d = self.make_deopt(deopt_reason::CALLEE);
+        self.emit(SsaType::Bool, SsaOp::GuardFastMathValid { deopt: d });
     }
 
     fn ensure_fast_ta_guard(&mut self) {
-        if !self.ta_guarded {
-            let d = self.make_deopt(deopt_reason::TYPED_ARRAY);
-            self.emit(SsaType::Bool, SsaOp::GuardFastTaValid { deopt: d });
-            self.ta_guarded = true;
-        }
+        let d = self.make_deopt(deopt_reason::TYPED_ARRAY);
+        self.emit(SsaType::Bool, SsaOp::GuardFastTaValid { deopt: d });
     }
 
     fn coerce_to(&mut self, val: ValId, from: SsaType, to: SsaType) -> Option<ValId> {
@@ -350,17 +340,7 @@ impl<'a> Builder<'a> {
                     },
                 ))
             }
-            SsaType::Float64 => {
-                let z = self.emit(SsaType::Float64, SsaOp::ConstF64(0.0f64.to_bits()));
-                Some(self.emit(
-                    SsaType::Bool,
-                    SsaOp::F64Cmp {
-                        cc: CmpOp::Ne,
-                        lhs: val,
-                        rhs: z,
-                    },
-                ))
-            }
+            SsaType::Float64 => Some(self.emit(SsaType::Bool, SsaOp::F64IsTruthy(val))),
             _ => None,
         }
     }
@@ -672,8 +652,6 @@ impl<'a> Builder<'a> {
         let snap_terminated = self.terminated;
         let snap_vars = self.vars.clone();
         let snap_stmt_counter = self.stmt_counter;
-        let snap_math_guarded = self.math_guarded;
-        let snap_ta_guarded = self.ta_guarded;
 
         for attempt in 0..3 {
             if attempt > 0 {
@@ -682,8 +660,6 @@ impl<'a> Builder<'a> {
                 self.terminated = snap_terminated;
                 self.vars = snap_vars.clone();
                 self.stmt_counter = snap_stmt_counter;
-                self.math_guarded = snap_math_guarded;
-                self.ta_guarded = snap_ta_guarded;
             }
 
             let mut pre_args = Vec::with_capacity(loop_vars.len());
@@ -885,7 +861,13 @@ impl<'a> Builder<'a> {
             }
             Expr::This => {
                 let v = self.emit(SsaType::Any, SsaOp::ThisVal);
-                Some(VarBinding::plain(v, SsaType::Any))
+                let res = if !self.is_strict {
+                    let d = self.make_deopt(deopt_reason::PARAM_TYPE);
+                    self.emit(SsaType::Any, SsaOp::GuardThisObject { val: v, deopt: d })
+                } else {
+                    v
+                };
+                Some(VarBinding::plain(res, SsaType::Any))
             }
             Expr::Ident(name) => {
                 if name == "undefined" && !self.vars.contains_key(name) {
@@ -1075,8 +1057,10 @@ impl<'a> Builder<'a> {
                     BinOp::Le => CmpOp::Le,
                     BinOp::Gt => CmpOp::Gt,
                     BinOp::Ge => CmpOp::Ge,
-                    BinOp::StrictEq | BinOp::Eq => CmpOp::Eq,
-                    BinOp::StrictNeq | BinOp::Neq => CmpOp::Ne,
+                    BinOp::StrictEq => CmpOp::StrictEq,
+                    BinOp::Eq => CmpOp::Eq,
+                    BinOp::StrictNeq => CmpOp::StrictNe,
+                    BinOp::Neq => CmpOp::Ne,
                     _ => unreachable!(),
                 };
                 if l.ty == SsaType::Int32 && r.ty == SsaType::Int32 {
@@ -1358,11 +1342,21 @@ impl<'a> Builder<'a> {
                             elem_kind,
                         },
                     );
-                    if elem_kind == ARRAY_ELEM_BOXED {
+                    let out_v = if elem_kind == ARRAY_ELEM_BOXED {
                         let hd = self.make_deopt(deopt_reason::DENSE_ARRAY);
-                        self.emit(SsaType::Bool, SsaOp::GuardNotHole { val: v, deopt: hd });
-                    }
-                    return Some(VarBinding::plain(v, elem_ty));
+                        self.emit(
+                            SsaType::Any,
+                            SsaOp::GuardNotHole {
+                                arr_ref,
+                                idx: idx_u32,
+                                val: v,
+                                deopt: hd,
+                            },
+                        )
+                    } else {
+                        v
+                    };
+                    return Some(VarBinding::plain(out_v, elem_ty));
                 }
                 None
             }
@@ -1464,6 +1458,28 @@ impl<'a> Builder<'a> {
                         },
                     );
                     let elem_ty = arr_elem_ssa_type(elem_kind)?;
+                    if elem_kind == ARRAY_ELEM_BOXED {
+                        // Guard existing slot is not a hole so `Array.prototype` setters cannot be skipped.
+                        let cur = self.emit(
+                            SsaType::Any,
+                            SsaOp::LoadArrElem {
+                                arr_ref,
+                                ptr,
+                                idx: idx_u32,
+                                elem_kind,
+                            },
+                        );
+                        let hd = self.make_deopt(deopt_reason::DENSE_ARRAY);
+                        self.emit(
+                            SsaType::Any,
+                            SsaOp::GuardNotHole {
+                                arr_ref,
+                                idx: idx_u32,
+                                val: cur,
+                                deopt: hd,
+                            },
+                        );
+                    }
                     let store_val = self.coerce_to(rhs.val, rhs.ty, elem_ty)?;
                     self.emit(
                         SsaType::Bool,
@@ -1747,33 +1763,4 @@ impl<'a> Builder<'a> {
             _ => None,
         }
     }
-}
-
-/// Builds a `MonoPropHint` lookup map from a script's `PropIc` snapshot and
-/// interned symbol table (for property names with monomorphic own-data slots).
-pub fn mono_prop_hints_from_feedback(
-    prop_sites: &HashMap<String, PropSiteFeedback>,
-) -> HashMap<String, MonoPropHint> {
-    let mut out = HashMap::default();
-    for (name, fb) in prop_sites {
-        if let PropSiteFeedback::Mono {
-            shape,
-            slot,
-            is_inline,
-            is_proto: false,
-            ..
-        } = *fb
-        {
-            out.insert(
-                name.clone(),
-                MonoPropHint {
-                    shape,
-                    slot,
-                    is_inline,
-                    writable: true,
-                },
-            );
-        }
-    }
-    out
 }

@@ -9,6 +9,146 @@ use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::{ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, TypedArrayKind};
 use crate::jit_ssa::ir::SsaType;
 
+/// Iteratively verifies that `func` is SSA-eligible and has bounded AST depth
+/// (`<= 64`) and node count (`<= 2048`) before cloning/retaining its AST for
+/// Tier-2 JS-SSA. Prevents deep pathological expression chains (e.g. 1500-deep
+/// binary/member chains) from overflowing the stack during recursive `Clone` or
+/// SSA lowering.
+pub(crate) fn is_ssa_ast_retainable(func: &FuncNode, has_synthetic_class_ctx: bool) -> bool {
+    const MAX_DEPTH: usize = 64;
+    const MAX_NODES: usize = 2048;
+
+    if has_synthetic_class_ctx || !is_ssa_eligible(func) || func.body.len() > 256 {
+        return false;
+    }
+    let mut nodes = 0usize;
+    let mut stmt_stack: Vec<(&Stmt, usize)> = func.body.iter().map(|s| (s, 0)).collect();
+    let mut expr_stack: Vec<(&Expr, usize)> = Vec::new();
+
+    while let Some((stmt, depth)) = stmt_stack.pop() {
+        nodes += 1;
+        if depth > MAX_DEPTH || nodes > MAX_NODES {
+            return false;
+        }
+        match stmt {
+            Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None) => {}
+            Stmt::Block(b) => {
+                for s in b {
+                    stmt_stack.push((s, depth + 1));
+                }
+            }
+            Stmt::VarDecl { decls, .. } => {
+                for d in decls {
+                    if let Some(init) = &d.init {
+                        expr_stack.push((init, depth + 1));
+                    }
+                }
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => expr_stack.push((e, depth + 1)),
+            Stmt::If { test, cons, alt } => {
+                expr_stack.push((test, depth + 1));
+                stmt_stack.push((cons, depth + 1));
+                if let Some(a) = alt {
+                    stmt_stack.push((a, depth + 1));
+                }
+            }
+            Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+                expr_stack.push((test, depth + 1));
+                stmt_stack.push((body, depth + 1));
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                if let Some(fi) = init.as_deref() {
+                    match fi {
+                        ForInit::Expr(e) => expr_stack.push((e, depth + 1)),
+                        ForInit::Var(_, decls) => {
+                            for d in decls {
+                                if let Some(e) = &d.init {
+                                    expr_stack.push((e, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = test {
+                    expr_stack.push((t, depth + 1));
+                }
+                if let Some(u) = update {
+                    expr_stack.push((u, depth + 1));
+                }
+                stmt_stack.push((body, depth + 1));
+            }
+            // Any other statement kind (`Try`, `With`, `Switch`, nested `Class`,
+            // etc.) is not lowered by `jit_ssa::build`, so skip AST retention.
+            _ => return false,
+        }
+
+        while let Some((expr, edepth)) = expr_stack.pop() {
+            nodes += 1;
+            if edepth > MAX_DEPTH || nodes > MAX_NODES {
+                return false;
+            }
+            match expr {
+                Expr::Number(_) | Expr::Bool(_) | Expr::Null | Expr::This | Expr::Ident(_) => {}
+                Expr::Unary(_, a) => expr_stack.push((a, edepth + 1)),
+                Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                    expr_stack.push((l, edepth + 1));
+                    expr_stack.push((r, edepth + 1));
+                }
+                Expr::Assign { left, right, .. } => {
+                    if let AssignTarget::Member { obj, prop } = left {
+                        expr_stack.push((obj, edepth + 1));
+                        if let MemberProp::Computed(p) = prop {
+                            expr_stack.push((p, edepth + 1));
+                        }
+                    }
+                    expr_stack.push((right, edepth + 1));
+                }
+                Expr::Update { target, .. } => {
+                    if let AssignTarget::Member { obj, prop } = target {
+                        expr_stack.push((obj, edepth + 1));
+                        if let MemberProp::Computed(p) = prop {
+                            expr_stack.push((p, edepth + 1));
+                        }
+                    }
+                }
+                Expr::Conditional { test, cons, alt } => {
+                    expr_stack.push((test, edepth + 1));
+                    expr_stack.push((cons, edepth + 1));
+                    expr_stack.push((alt, edepth + 1));
+                }
+                Expr::Sequence(es) => {
+                    for e in es {
+                        expr_stack.push((e, edepth + 1));
+                    }
+                }
+                Expr::Member { obj, prop, .. } => {
+                    expr_stack.push((obj, edepth + 1));
+                    if let MemberProp::Computed(p) = prop {
+                        expr_stack.push((p, edepth + 1));
+                    }
+                }
+                Expr::Call { callee, args, .. } => {
+                    expr_stack.push((callee, edepth + 1));
+                    for a in args {
+                        match a {
+                            CallArg::Expr(e) | CallArg::Spread(e) => {
+                                expr_stack.push((e, edepth + 1));
+                            }
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn is_ssa_eligible(func: &FuncNode) -> bool {
     if func.is_generator || func.is_async || func.rest.is_some() || func.lazy.is_some() {
         return false;

@@ -117,7 +117,12 @@ impl DomTree {
 /// Runs forward type propagation, constant folding, redundant guard/box
 /// elimination, JS-alias-aware LICM, counted-loop BCE, DCE, and deopt liveness
 /// analysis on `func`.
-pub fn optimize_ssa_func(func: &mut SsaFunc) {
+///
+/// Returns `false` (requesting fallback to baseline Cranelift) if any
+/// speculative call/intrinsic guard (`GuardGlobalCallee`, `GuardCallee`,
+/// `GuardFastMathValid`) remains post-effect, since mid-function continuation
+/// cannot re-dispatch an already-inlined body or intrinsic after a heap effect.
+pub fn optimize_ssa_func(func: &mut SsaFunc) -> bool {
     for _ in 0..3 {
         let before_insts = func.inst_count();
         let before_params: usize = func.blocks.iter().map(|b| b.params.len()).sum();
@@ -132,6 +137,21 @@ pub fn optimize_ssa_func(func: &mut SsaFunc) {
         }
     }
     compute_deopt_liveness(func);
+
+    // Reject if any speculative callee/intrinsic guard sits post-effect.
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let SsaOp::GuardGlobalCallee { deopt, .. }
+            | SsaOp::GuardCallee { deopt, .. }
+            | SsaOp::GuardFastMathValid { deopt } = inst.op
+                && let Some(snap) = func.deopts.get(deopt.0 as usize)
+                && !snap.is_pure_prefix
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -284,8 +304,11 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 }
                 seen_guards.insert(gk, (bb, inst.id));
             }
-            if inst.op.write_alias() == AliasClass::HeapAny {
+            let wa = inst.op.write_alias();
+            if wa == AliasClass::HeapAny {
                 seen_guards.retain(|k, _| !k.is_heap_dependent());
+            } else if matches!(wa, AliasClass::ObjProp { .. } | AliasClass::ObjShape) {
+                seen_guards.retain(|k, _| !matches!(k, GuardKey::GlobalCallee(..)));
             }
 
             // 3. Constant folding for unboxed i32 and f64 operations.
@@ -349,7 +372,9 @@ fn try_fold_const(op: &SsaOp, defs: &HashMap<ValId, (BlockId, SsaOp)>) -> Option
         _ => None,
     };
     match *op {
-        SsaOp::I32Add(a, b) => Some(SsaOp::ConstI32(get_i32(a)?.wrapping_add(get_i32(b)?))),
+        SsaOp::I32Add(a, b) | SsaOp::I32AddNoOvf(a, b) => {
+            Some(SsaOp::ConstI32(get_i32(a)?.wrapping_add(get_i32(b)?)))
+        }
         SsaOp::I32Sub(a, b) => Some(SsaOp::ConstI32(get_i32(a)?.wrapping_sub(get_i32(b)?))),
         SsaOp::I32Mul(a, b) => Some(SsaOp::ConstI32(get_i32(a)?.wrapping_mul(get_i32(b)?))),
         SsaOp::I32AddChecked { lhs, rhs, .. } => {
@@ -359,7 +384,14 @@ fn try_fold_const(op: &SsaOp, defs: &HashMap<ValId, (BlockId, SsaOp)>) -> Option
             Some(SsaOp::ConstI32(get_i32(lhs)?.checked_sub(get_i32(rhs)?)?))
         }
         SsaOp::I32MulChecked { lhs, rhs, .. } => {
-            Some(SsaOp::ConstI32(get_i32(lhs)?.checked_mul(get_i32(rhs)?)?))
+            let a = get_i32(lhs)?;
+            let b = get_i32(rhs)?;
+            let prod = a.checked_mul(b)?;
+            // Preserve IEEE-754 `-0.0` when `prod == 0` and either operand is negative.
+            if prod == 0 && (a < 0 || b < 0) {
+                return None;
+            }
+            Some(SsaOp::ConstI32(prod))
         }
         SsaOp::I32BitAnd(a, b) => Some(SsaOp::ConstI32(get_i32(a)? & get_i32(b)?)),
         SsaOp::I32BitOr(a, b) => Some(SsaOp::ConstI32(get_i32(a)? | get_i32(b)?)),
@@ -391,8 +423,8 @@ fn try_fold_const(op: &SsaOp, defs: &HashMap<ValId, (BlockId, SsaOp)>) -> Option
         SsaOp::I32Cmp { cc, lhs, rhs } => {
             let (x, y) = (get_i32(lhs)?, get_i32(rhs)?);
             let res = match cc {
-                CmpOp::Eq => x == y,
-                CmpOp::Ne => x != y,
+                CmpOp::Eq | CmpOp::StrictEq => x == y,
+                CmpOp::Ne | CmpOp::StrictNe => x != y,
                 CmpOp::Lt => x < y,
                 CmpOp::Le => x <= y,
                 CmpOp::Gt => x > y,
@@ -403,14 +435,18 @@ fn try_fold_const(op: &SsaOp, defs: &HashMap<ValId, (BlockId, SsaOp)>) -> Option
         SsaOp::F64Cmp { cc, lhs, rhs } => {
             let (x, y) = (get_f64(lhs)?, get_f64(rhs)?);
             let res = match cc {
-                CmpOp::Eq => x == y,
-                CmpOp::Ne => x != y,
+                CmpOp::Eq | CmpOp::StrictEq => x == y,
+                CmpOp::Ne | CmpOp::StrictNe => x != y,
                 CmpOp::Lt => x < y,
                 CmpOp::Le => x <= y,
                 CmpOp::Gt => x > y,
                 CmpOp::Ge => x >= y,
             };
             Some(SsaOp::ConstBool(res))
+        }
+        SsaOp::F64IsTruthy(a) => {
+            let x = get_f64(a)?;
+            Some(SsaOp::ConstBool(!x.is_nan() && x != 0.0))
         }
         _ => None,
     }
@@ -624,8 +660,7 @@ fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::GuardDenseArray { deopt, .. }
         | SsaOp::GuardCallee { deopt, .. }
         | SsaOp::GuardGlobalCallee { deopt, .. }
-        | SsaOp::GuardLeU32 { deopt, .. }
-        | SsaOp::GuardLtU32 { deopt, .. }
+        | SsaOp::GuardThisObject { deopt, .. }
         | SsaOp::GuardGeZeroI32 { deopt, .. }
         | SsaOp::GuardLoopBound { deopt, .. }
         | SsaOp::GuardFastMathValid { deopt }
@@ -916,7 +951,7 @@ pub fn opt_bce(func: &mut SsaFunc) {
             };
             let is_one = |v: ValId| matches!(defs.get(&v), Some(SsaOp::ConstI32(1)));
             match defs.get(&bv) {
-                Some(SsaOp::I32Add(a, b))
+                Some(SsaOp::I32Add(a, b)) | Some(SsaOp::I32AddNoOvf(a, b))
                     if (is_iv_alias(*a) && is_one(*b)) || (is_iv_alias(*b) && is_one(*a)) => {}
                 Some(SsaOp::I32AddChecked { lhs, rhs, .. })
                     if (is_iv_alias(*lhs) && is_one(*rhs))
@@ -935,15 +970,16 @@ pub fn opt_bce(func: &mut SsaFunc) {
         }
 
         // Proved `0 <= iv_val < limit_val` throughout `body_bb`-dominated loop blocks!
-        // 1. Downgrade `I32AddChecked(iv, 1)` to unchecked `I32Add(iv, 1)`, and
-        //    replace stack-counter `LoopTickCheck` with register-only `LoopTickCheckIv(iv)`.
+        // 1. Downgrade `I32AddChecked(iv, 1)` to `I32AddNoOvf(iv, 1)` (unchecked in
+        //    Cranelift, exact `op_add` in mid-function deopt), and replace stack-counter
+        //    `LoopTickCheck` with register-only `LoopTickCheckIv(iv)`.
         if let Some(inc_id) = checked_inc_id {
             for &bb in &lp.blocks {
                 for inst in &mut func.blocks[bb.0 as usize].insts {
                     if inst.id == inc_id
                         && let SsaOp::I32AddChecked { lhs, rhs, .. } = inst.op
                     {
-                        inst.op = SsaOp::I32Add(lhs, rhs);
+                        inst.op = SsaOp::I32AddNoOvf(lhs, rhs);
                         defs.insert(inc_id, inst.op.clone());
                     }
                 }

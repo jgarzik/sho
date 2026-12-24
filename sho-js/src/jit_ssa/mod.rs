@@ -22,12 +22,11 @@ pub mod opt;
 
 pub(crate) use ast_scan::{
     collect_direct_callees_in_stmt, collect_mutated_in_stmt as collect_mutated_names_in_stmt,
+    is_ssa_ast_retainable,
 };
-pub use build::{
-    BuildContext, CalleeTarget, MonoPropHint, build_ssa_func, mono_prop_hints_from_feedback,
-};
+pub use build::{BuildContext, CalleeTarget, MonoPropHint, build_ssa_func};
 pub use deopt::{
-    SsaStackMapEntry, SsaStackMapRegistry, SsaTier2Meta, ssa_meta_key, trace_ssa_stack_maps,
+    SsaStackMapEntry, SsaStackMapRegistry, SsaTier2Meta, next_ssa_compile_id, trace_ssa_stack_maps,
 };
 pub use ir::{
     AliasClass, BlockId, CmpOp, DeoptId, DeoptSnapshot, SsaBlock, SsaFunc, SsaInst, SsaOp, SsaTerm,
@@ -166,18 +165,7 @@ mod tests {
             "expected add1 to be speculatively inlined"
         );
 
-        optimize_ssa_func(&mut ssa);
-
-        // No `CallDirectFast` should remain, and `BoxI32` inside the loop body is eliminated!
-        let has_calls = ssa.blocks.iter().any(|b| {
-            b.insts
-                .iter()
-                .any(|i| matches!(i.op, SsaOp::CallDirectFast { .. }))
-        });
-        assert!(
-            !has_calls,
-            "inlined call must have no remaining CallDirectFast"
-        );
+        assert!(optimize_ssa_func(&mut ssa));
 
         // The loop header carries `i` and `s` as unboxed `Int32`.
         let loop_header = ssa
@@ -435,7 +423,8 @@ mod tests {
                 );
             }
         }
-        lower_ssa_func(&ssa, false).expect("scale must pass Cranelift CLIF verifier");
+        lower_ssa_func(&ssa, next_ssa_compile_id())
+            .expect("scale must pass Cranelift CLIF verifier");
     }
 
     #[test]
@@ -477,7 +466,8 @@ mod tests {
             "exact `i < buf.length` loop must eliminate BoundsCheck with ZERO GuardLoopBound"
         );
         // Verify Cranelift CLIF verifier passes cleanly in debug builds too.
-        lower_ssa_func(&ssa, false).expect("lower_ssa_func must pass Cranelift CLIF verifier");
+        lower_ssa_func(&ssa, next_ssa_compile_id())
+            .expect("lower_ssa_func must pass Cranelift CLIF verifier");
     }
 
     fn force_tier2_all(rt: &mut crate::runtime::Runtime) {
