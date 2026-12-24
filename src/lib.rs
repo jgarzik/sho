@@ -68,7 +68,7 @@ pub use ipc::{
 };
 pub use kernel::{
     CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel,
-    LogSink, PrecompiledModule, RingError, Sqe,
+    LogSink, NativeRing, NativeSqe, PrecompiledModule, RingError, Sqe,
 };
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,

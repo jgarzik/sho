@@ -572,7 +572,7 @@ pub(super) fn handle_guest_fs_write(
     }
 }
 
-fn is_dot_only_path(path: &[u8]) -> bool {
+pub(super) fn is_dot_only_path(path: &[u8]) -> bool {
     if path.is_empty() || path[0] == b'/' || path.contains(&0) {
         return false;
     }
@@ -589,7 +589,7 @@ fn is_dot_only_path(path: &[u8]) -> bool {
     saw_dot
 }
 
-fn execute_statx_op(
+pub(super) fn execute_statx_op(
     base_fd: &Arc<TrackedFd>,
     is_host_root: bool,
     path_bytes: Option<&[u8]>,
@@ -1163,7 +1163,7 @@ pub(super) fn handle_guest_io_poll(
     .err()
 }
 
-fn execute_truncate_op(fd: &Arc<TrackedFd>, size: libc::off_t) -> Result<(), i32> {
+pub(super) fn execute_truncate_op(fd: &Arc<TrackedFd>, size: libc::off_t) -> Result<(), i32> {
     loop {
         // SAFETY: `fd` is an open owned file descriptor validated above.
         let rc = unsafe { libc::ftruncate(fd.as_raw_fd(), size) };
@@ -1207,7 +1207,7 @@ pub(super) fn handle_guest_fs_truncate(
     ))
 }
 
-fn decode_utime_spec(sec: i64, nsec: i64) -> Result<libc::timespec, i32> {
+pub(super) fn decode_utime_spec(sec: i64, nsec: i64) -> Result<libc::timespec, i32> {
     let tv_nsec = match nsec {
         FS_UTIME_NOW => libc::UTIME_NOW,
         FS_UTIME_OMIT => libc::UTIME_OMIT,
@@ -1220,7 +1220,7 @@ fn decode_utime_spec(sec: i64, nsec: i64) -> Result<libc::timespec, i32> {
     })
 }
 
-fn execute_utimens_op(
+pub(super) fn execute_utimens_op(
     base_fd: &Arc<TrackedFd>,
     is_host_root: bool,
     path_bytes: Option<&[u8]>,
@@ -1355,7 +1355,7 @@ pub(super) fn handle_guest_fs_utimens(
     ))
 }
 
-fn execute_link_op(
+pub(super) fn execute_link_op(
     old_base: &Arc<TrackedFd>,
     old_is_root: bool,
     old_bytes: &[u8],
@@ -1486,7 +1486,7 @@ pub(super) fn handle_guest_fs_link(
     ))
 }
 
-fn execute_symlink_op(
+pub(super) fn execute_symlink_op(
     base_fd: &Arc<TrackedFd>,
     is_host_root: bool,
     target_cstr: &CString,
@@ -1572,7 +1572,7 @@ pub(super) fn handle_guest_fs_symlink(
     ))
 }
 
-fn execute_readlink_op(
+pub(super) fn execute_readlink_op(
     base_fd: &Arc<TrackedFd>,
     is_host_root: bool,
     path_bytes: &[u8],
@@ -1661,7 +1661,7 @@ pub(super) fn handle_guest_fs_readlink(
     ))
 }
 
-fn execute_chmod_op(
+pub(super) fn execute_chmod_op(
     base_fd: &Arc<TrackedFd>,
     is_host_root: bool,
     path_bytes: Option<&[u8]>,

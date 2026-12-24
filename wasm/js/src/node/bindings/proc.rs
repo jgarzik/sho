@@ -2,12 +2,12 @@
 
 use crate::gc::ObjectKind;
 use crate::host::{
-    FS_OPEN_DIRECTORY, FS_OPEN_READ, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_OPENAT,
-    OP_FS_READ, OP_FS_WRITE, OP_IO_CLOSE, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
+    DESC10_BYTES, FS_OPEN_DIRECTORY, FS_OPEN_READ, GuestCqe, HostSqe, MAX_IO_CHUNK_BYTES,
+    OP_FS_OPENAT, OP_FS_READ, OP_FS_WRITE, OP_IO_CLOSE, OP_PROC_KILL, OP_PROC_SPAWN, OP_PROC_WAIT,
     PROC_SPAWN_INHERIT_ENV, PROC_SPAWN_INHERIT_STDERR, PROC_SPAWN_INHERIT_STDIN,
     PROC_SPAWN_INHERIT_STDOUT, PROC_SPAWN_IPC_CHANNEL, PROC_SPAWN_PIPE_STDERR,
     PROC_SPAWN_PIPE_STDIN, PROC_SPAWN_PIPE_STDOUT, RING_OK, host_next_sync_ud, host_ring_enter,
-    host_ring_submit_one, host_stash_cqes,
+    host_ring_submit_one, host_stash_cqes, pack_desc10,
 };
 use crate::node::{PendingAsyncOp, RingFd, submit_async_op};
 use crate::runtime::Runtime;
@@ -69,13 +69,13 @@ pub(super) fn b_proc_spawn(
                 if rel == "." {
                     dir_h
                 } else {
-                    let cqe = host_ring_submit_one(GuestSqe {
+                    let cqe = host_ring_submit_one(HostSqe {
                         opcode: OP_FS_OPENAT,
                         flags: FS_OPEN_READ | FS_OPEN_DIRECTORY,
                         handle: dir_h,
-                        ptr: rel.as_ptr() as u32,
+                        ptr: rel.as_ptr() as usize,
                         len: rel.len() as u32,
-                        ..GuestSqe::default()
+                        ..HostSqe::default()
                     });
                     if cqe.status != RING_OK {
                         return Err(throw_sys_error(rt, cqe_err(cqe), "spawn", Some(cwd_str)));
@@ -135,28 +135,29 @@ pub(super) fn b_proc_spawn(
         flags |= PROC_SPAWN_IPC_CHANNEL;
     }
 
-    let out_size: u32 = if ipc_channel { 24 } else { 20 };
+    let out_size: usize = if ipc_channel { 24 } else { 20 };
     let mut out = [0u8; 24];
-    let mut desc = [0u8; 40];
-    desc[0..4].copy_from_slice(&(prog.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(prog.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(argv_bytes.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(argv_bytes.len() as u32).to_le_bytes());
-    desc[16..20].copy_from_slice(&(env_bytes.as_ptr() as u32).to_le_bytes());
-    desc[20..24].copy_from_slice(&(env_bytes.len() as u32).to_le_bytes());
-    desc[24..28].copy_from_slice(&0u32.to_le_bytes());
-    desc[28..32].copy_from_slice(&0u32.to_le_bytes());
-    desc[32..36].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[36..40].copy_from_slice(&out_size.to_le_bytes());
+    let desc = pack_desc10([
+        prog.as_ptr() as usize,
+        prog.len(),
+        argv_bytes.as_ptr() as usize,
+        argv_bytes.len(),
+        env_bytes.as_ptr() as usize,
+        env_bytes.len(),
+        0,
+        0,
+        out.as_mut_ptr() as usize,
+        out_size,
+    ]);
 
     let _cwd_guard = opened_cwd.then(|| RingFd::new(cwd_handle));
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_PROC_SPAWN,
         flags,
         handle: cwd_handle,
-        ptr: desc.as_ptr() as u32,
-        len: 40,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC10_BYTES as u32,
+        ..HostSqe::default()
     });
     drop(_cwd_guard);
     if cqe.status != RING_OK {
@@ -207,10 +208,10 @@ pub(super) fn b_proc_wait_async(
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_PROC_WAIT,
             handle: proc_h,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -236,10 +237,10 @@ pub(super) fn b_proc_wait_sync(
     _: bool,
 ) -> JsResult<JsValue> {
     let proc_h = arg_u32(rt, args, 0, 0)?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_PROC_WAIT,
         handle: proc_h,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "waitpid", None));
@@ -255,11 +256,11 @@ pub(super) fn b_proc_kill(
 ) -> JsResult<JsValue> {
     let proc_h = arg_u32(rt, args, 0, 0)?;
     let sig = u64::from(arg_u32(rt, args, 1, 15)?);
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_PROC_KILL,
         handle: proc_h,
         arg: sig,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     Ok(JsValue::from_bool(cqe.status == RING_OK))
 }
@@ -299,13 +300,13 @@ pub(super) fn b_proc_run_sync(
                 if rel == "." {
                     dir_h
                 } else {
-                    let cqe = host_ring_submit_one(GuestSqe {
+                    let cqe = host_ring_submit_one(HostSqe {
                         opcode: OP_FS_OPENAT,
                         flags: FS_OPEN_READ | FS_OPEN_DIRECTORY,
                         handle: dir_h,
-                        ptr: rel.as_ptr() as u32,
+                        ptr: rel.as_ptr() as usize,
                         len: rel.len() as u32,
-                        ..GuestSqe::default()
+                        ..HostSqe::default()
                     });
                     if cqe.status != RING_OK {
                         return Err(throw_sys_error(rt, cqe_err(cqe), "spawn", Some(cwd_str)));
@@ -333,26 +334,27 @@ pub(super) fn b_proc_run_sync(
     }
 
     let mut out = [0u8; 20];
-    let mut desc = [0u8; 40];
-    desc[0..4].copy_from_slice(&(prog.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(prog.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(argv_bytes.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(argv_bytes.len() as u32).to_le_bytes());
-    desc[16..20].copy_from_slice(&(env_bytes.as_ptr() as u32).to_le_bytes());
-    desc[20..24].copy_from_slice(&(env_bytes.len() as u32).to_le_bytes());
-    desc[24..28].copy_from_slice(&0u32.to_le_bytes());
-    desc[28..32].copy_from_slice(&0u32.to_le_bytes());
-    desc[32..36].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[36..40].copy_from_slice(&20u32.to_le_bytes());
+    let desc = pack_desc10([
+        prog.as_ptr() as usize,
+        prog.len(),
+        argv_bytes.as_ptr() as usize,
+        argv_bytes.len(),
+        env_bytes.as_ptr() as usize,
+        env_bytes.len(),
+        0,
+        0,
+        out.as_mut_ptr() as usize,
+        20,
+    ]);
 
     let _cwd_guard = opened_cwd.then(|| RingFd::new(cwd_handle));
-    let spawn_cqe = host_ring_submit_one(GuestSqe {
+    let spawn_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_PROC_SPAWN,
         flags,
         handle: cwd_handle,
-        ptr: desc.as_ptr() as u32,
-        len: 40,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC10_BYTES as u32,
+        ..HostSqe::default()
     });
     drop(_cwd_guard);
     if spawn_cqe.status != RING_OK {
@@ -383,79 +385,79 @@ pub(super) fn b_proc_run_sync(
     let mut wait_status = 0u32;
     let mut wait_done = false;
 
-    let mut pending_sqes: Vec<GuestSqe> = Vec::with_capacity(4);
+    let mut pending_sqes: Vec<HostSqe> = Vec::with_capacity(4);
     if stdin_fd != 0 {
         if input_bytes.is_empty() {
-            let _ = host_ring_submit_one(GuestSqe {
+            let _ = host_ring_submit_one(HostSqe {
                 opcode: OP_IO_CLOSE,
                 handle: stdin_fd,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
             stdin_fd = 0;
         } else {
             let ud = host_next_sync_ud();
             ud_in = Some(ud);
             let n = input_bytes.len().min(MAX_IO_CHUNK_BYTES);
-            pending_sqes.push(GuestSqe {
+            pending_sqes.push(HostSqe {
                 opcode: OP_FS_WRITE,
                 handle: stdin_fd,
-                ptr: input_bytes.as_ptr() as u32,
+                ptr: input_bytes.as_ptr() as usize,
                 len: n as u32,
                 arg: u64::MAX,
                 user_data: ud,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
         }
     }
     if stdout_fd != 0 {
         let ud = host_next_sync_ud();
         ud_out = Some(ud);
-        pending_sqes.push(GuestSqe {
+        pending_sqes.push(HostSqe {
             opcode: OP_FS_READ,
             handle: stdout_fd,
-            ptr: out_chunk.as_mut_ptr() as u32,
+            ptr: out_chunk.as_mut_ptr() as usize,
             len: out_chunk.len() as u32,
             arg: u64::MAX,
             user_data: ud,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
     }
     if stderr_fd != 0 {
         let ud = host_next_sync_ud();
         ud_err = Some(ud);
-        pending_sqes.push(GuestSqe {
+        pending_sqes.push(HostSqe {
             opcode: OP_FS_READ,
             handle: stderr_fd,
-            ptr: err_chunk.as_mut_ptr() as u32,
+            ptr: err_chunk.as_mut_ptr() as usize,
             len: err_chunk.len() as u32,
             arg: u64::MAX,
             user_data: ud,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
     }
     if let Some(ud) = ud_wait {
-        pending_sqes.push(GuestSqe {
+        pending_sqes.push(HostSqe {
             opcode: OP_PROC_WAIT,
             handle: proc_h,
             user_data: ud,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
     }
 
     let mut cqes = [GuestCqe::default(); 16];
     let mut unrelated = Vec::new();
     let mut close_uds: Vec<u64> = Vec::new();
-    let queue_close = |fd: &mut u32, pending: &mut Vec<GuestSqe>, close_uds: &mut Vec<u64>| {
+    let queue_close = |fd: &mut u32, pending: &mut Vec<HostSqe>, close_uds: &mut Vec<u64>| {
         if *fd != 0 {
             let h = *fd;
             *fd = 0;
             let ud = host_next_sync_ud();
             close_uds.push(ud);
-            pending.push(GuestSqe {
+            pending.push(HostSqe {
                 opcode: OP_IO_CLOSE,
                 handle: h,
                 user_data: ud,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
         }
     };
@@ -485,14 +487,14 @@ pub(super) fn b_proc_run_sync(
                         ud_in = Some(ud);
                         let rem = input_bytes.len() - in_off;
                         let n = rem.min(MAX_IO_CHUNK_BYTES);
-                        pending_sqes.push(GuestSqe {
+                        pending_sqes.push(HostSqe {
                             opcode: OP_FS_WRITE,
                             handle: stdin_fd,
-                            ptr: input_bytes[in_off..].as_ptr() as u32,
+                            ptr: input_bytes[in_off..].as_ptr() as usize,
                             len: n as u32,
                             arg: u64::MAX,
                             user_data: ud,
-                            ..GuestSqe::default()
+                            ..HostSqe::default()
                         });
                         continue;
                     }
@@ -505,14 +507,14 @@ pub(super) fn b_proc_run_sync(
                     stdout_acc.extend_from_slice(&out_chunk[..n]);
                     let ud = host_next_sync_ud();
                     ud_out = Some(ud);
-                    pending_sqes.push(GuestSqe {
+                    pending_sqes.push(HostSqe {
                         opcode: OP_FS_READ,
                         handle: stdout_fd,
-                        ptr: out_chunk.as_mut_ptr() as u32,
+                        ptr: out_chunk.as_mut_ptr() as usize,
                         len: out_chunk.len() as u32,
                         arg: u64::MAX,
                         user_data: ud,
-                        ..GuestSqe::default()
+                        ..HostSqe::default()
                     });
                 } else {
                     queue_close(&mut stdout_fd, &mut pending_sqes, &mut close_uds);
@@ -524,14 +526,14 @@ pub(super) fn b_proc_run_sync(
                     stderr_acc.extend_from_slice(&err_chunk[..n]);
                     let ud = host_next_sync_ud();
                     ud_err = Some(ud);
-                    pending_sqes.push(GuestSqe {
+                    pending_sqes.push(HostSqe {
                         opcode: OP_FS_READ,
                         handle: stderr_fd,
-                        ptr: err_chunk.as_mut_ptr() as u32,
+                        ptr: err_chunk.as_mut_ptr() as usize,
                         len: err_chunk.len() as u32,
                         arg: u64::MAX,
                         user_data: ud,
-                        ..GuestSqe::default()
+                        ..HostSqe::default()
                     });
                 } else {
                     queue_close(&mut stderr_fd, &mut pending_sqes, &mut close_uds);

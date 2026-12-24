@@ -5,6 +5,140 @@
 
 pub use sho_abi::ring::*;
 
+/// Word size in bytes for native-width descriptor buffers (`4` on `wasm32`, `8` on `x86_64`).
+pub const DESC_WORD_BYTES: usize = std::mem::size_of::<usize>();
+/// Byte size of a 4-word descriptor (`[ptr_a, len_a, ptr_b, len_b]`).
+pub const DESC4_BYTES: usize = 4 * DESC_WORD_BYTES;
+/// Byte size of a 10-word `OP_PROC_SPAWN` descriptor.
+pub const DESC10_BYTES: usize = 10 * DESC_WORD_BYTES;
+
+/// Packs 4 pointer/length words in native endianness (16 bytes on `wasm32`, 32 bytes on `x86_64`).
+#[inline]
+pub fn pack_desc4(a: usize, b: usize, c: usize, d: usize) -> [u8; DESC4_BYTES] {
+    let mut out = [0u8; DESC4_BYTES];
+    let w = DESC_WORD_BYTES;
+    out[0..w].copy_from_slice(&a.to_ne_bytes());
+    out[w..2 * w].copy_from_slice(&b.to_ne_bytes());
+    out[2 * w..3 * w].copy_from_slice(&c.to_ne_bytes());
+    out[3 * w..4 * w].copy_from_slice(&d.to_ne_bytes());
+    out
+}
+
+/// Packs 4 pointer/length words into a heap-pinned `Box<[u8]>` for async ring ops.
+#[inline]
+pub fn pack_desc4_box(a: usize, b: usize, c: usize, d: usize) -> Box<[u8]> {
+    Box::new(pack_desc4(a, b, c, d))
+}
+
+/// Packs 10 pointer/length words for `OP_PROC_SPAWN` (40 bytes on `wasm32`, 80 bytes on `x86_64`).
+#[inline]
+pub fn pack_desc10(words: [usize; 10]) -> [u8; DESC10_BYTES] {
+    let mut out = [0u8; DESC10_BYTES];
+    let w = DESC_WORD_BYTES;
+    for (i, val) in words.into_iter().enumerate() {
+        out[i * w..(i + 1) * w].copy_from_slice(&val.to_ne_bytes());
+    }
+    out
+}
+
+/// Native-width ring submission queue entry (`ptr: usize`).
+#[cfg(not(target_arch = "wasm32"))]
+pub use shoken::NativeSqe as HostSqe;
+
+/// `wasm32` ring submission queue entry mirroring [`shoken::NativeSqe`].
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostSqe {
+    pub opcode: u16,
+    pub flags: u16,
+    pub handle: u32,
+    pub ptr: usize,
+    pub len: u32,
+    pub arg: u64,
+    pub user_data: u64,
+}
+
+/// Host I/O backend trait implemented by native embedders (`shojs` via
+/// [`shoken::NativeRing`]) and installed per-thread via [`enter_host_io`].
+#[cfg(not(target_arch = "wasm32"))]
+pub trait HostIo {
+    fn ring_enter(&mut self, sqes: &[HostSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32;
+    fn ipc_call(&mut self, handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32;
+    fn ipc_send(&mut self, handle: u32, data: &[u8]) -> i32;
+    fn ipc_recv(&mut self, handle: u32, buf: &mut Vec<u8>) -> i32;
+    fn log(&mut self, msg: &str);
+    fn random_bytes(&mut self, dst: &mut [u8]) -> Result<(), i32>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HostIo for shoken::NativeRing {
+    fn ring_enter(&mut self, sqes: &[HostSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32 {
+        shoken::NativeRing::ring_enter(self, sqes, cqes, min_complete)
+    }
+
+    fn ipc_call(&mut self, handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
+        shoken::NativeRing::ipc_call(self, handle, req, resp)
+    }
+
+    fn ipc_send(&mut self, handle: u32, data: &[u8]) -> i32 {
+        shoken::NativeRing::ipc_send(self, handle, data)
+    }
+
+    fn ipc_recv(&mut self, handle: u32, buf: &mut Vec<u8>) -> i32 {
+        shoken::NativeRing::ipc_recv(self, handle, buf)
+    }
+
+    fn log(&mut self, msg: &str) {
+        shoken::NativeRing::log(self, msg);
+    }
+
+    fn random_bytes(&mut self, dst: &mut [u8]) -> Result<(), i32> {
+        let st = shoken::NativeRing::random_bytes(self, dst);
+        if st == RING_OK { Ok(()) } else { Err(st) }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static ACTIVE_HOST_IO: std::cell::RefCell<Option<Box<dyn HostIo>>> =
+        const { std::cell::RefCell::new(None) };
+    static NATIVE_STASHED_CQES: std::cell::RefCell<std::collections::VecDeque<GuestCqe>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static NATIVE_SYNC_UD: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// RAII guard binding a [`HostIo`] backend to the current OS thread for the
+/// lifetime of a native [`crate::runtime::Runtime`] session.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct HostIoGuard {
+    prev_io: Option<Box<dyn HostIo>>,
+    prev_stashed: std::collections::VecDeque<GuestCqe>,
+}
+
+/// Installs `io` as the active thread-local [`HostIo`] backend until the
+/// returned [`HostIoGuard`] is dropped (saving/restoring any outer guard).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn enter_host_io(io: Box<dyn HostIo>) -> HostIoGuard {
+    let prev_io = ACTIVE_HOST_IO.with(|c| c.borrow_mut().replace(io));
+    let prev_stashed = NATIVE_STASHED_CQES.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    HostIoGuard {
+        prev_io,
+        prev_stashed,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HostIoGuard {
+    fn drop(&mut self) {
+        ACTIVE_HOST_IO.with(|c| {
+            *c.borrow_mut() = self.prev_io.take();
+        });
+        NATIVE_STASHED_CQES.with(|c| {
+            *c.borrow_mut() = std::mem::take(&mut self.prev_stashed);
+        });
+    }
+}
+
 /// Dynamically typed WebAssembly value exchanged across [`host_module_call`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HostModuleVal {
@@ -27,16 +161,48 @@ pub enum HostModuleCallError {
 
 /// Submits a batch of `sqes` and reaps up to `cqes.len()` completions (blocking
 /// until at least `min_complete` CQEs are ready or no pending SQEs remain).
+#[cfg(target_arch = "wasm32")]
 #[inline]
-pub fn host_ring_enter(sqes: &[GuestSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32 {
-    sho_guest::ring::ring_enter(sqes, cqes, min_complete)
+pub fn host_ring_enter(sqes: &[HostSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32 {
+    let mut gsqes = Vec::with_capacity(sqes.len());
+    for &s in sqes {
+        gsqes.push(GuestSqe {
+            opcode: s.opcode,
+            flags: s.flags,
+            handle: s.handle,
+            ptr: s.ptr as u32,
+            len: s.len,
+            arg: s.arg,
+            user_data: s.user_data,
+        });
+    }
+    sho_guest::ring::ring_enter(&gsqes, cqes, min_complete)
+}
+
+/// Submits a batch of `sqes` and reaps up to `cqes.len()` completions through
+/// the active native [`HostIo`] backend.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub fn host_ring_enter(sqes: &[HostSqe], cqes: &mut [GuestCqe], min_complete: usize) -> i32 {
+    ACTIVE_HOST_IO.with(|c| match c.borrow_mut().as_mut() {
+        Some(io) => io.ring_enter(sqes, cqes, min_complete),
+        None => RING_ECLOSED,
+    })
 }
 
 /// Stashes async event-loop CQEs so they are dispatched cleanly on the next
 /// event-loop turn instead of re-entering JS callbacks synchronously.
 #[inline]
 pub fn host_stash_cqes(cqes: &[GuestCqe]) {
+    #[cfg(target_arch = "wasm32")]
     sho_guest::ring::stash_cqes(cqes);
+    #[cfg(not(target_arch = "wasm32"))]
+    NATIVE_STASHED_CQES.with(|c| {
+        let mut q = c.borrow_mut();
+        for &cqe in cqes {
+            q.push_back(cqe);
+        }
+    });
 }
 
 /// Pushes undispatched async CQEs back onto the front of the stash queue in
@@ -44,27 +210,52 @@ pub fn host_stash_cqes(cqes: &[GuestCqe]) {
 /// stashed during an earlier callback.
 #[inline]
 pub fn host_unstash_cqes_front(cqes: &[GuestCqe]) {
+    #[cfg(target_arch = "wasm32")]
     sho_guest::ring::unstash_cqes_front(cqes);
+    #[cfg(not(target_arch = "wasm32"))]
+    NATIVE_STASHED_CQES.with(|c| {
+        let mut q = c.borrow_mut();
+        for &cqe in cqes.iter().rev() {
+            q.push_front(cqe);
+        }
+    });
 }
 
 /// Drains any async event-loop CQEs stashed while synchronous ring calls were
 /// waiting for their own completions.
 #[inline]
 pub fn host_drain_stashed_cqes(out: &mut Vec<GuestCqe>) {
+    #[cfg(target_arch = "wasm32")]
     sho_guest::ring::drain_stashed_cqes(out);
+    #[cfg(not(target_arch = "wasm32"))]
+    NATIVE_STASHED_CQES.with(|c| {
+        out.extend(c.borrow_mut().drain(..));
+    });
 }
 
 /// Allocates a unique synchronous `user_data` tag (with `SYNC_USER_DATA_BIT` set)
 /// guaranteed not to collide with async event-loop `user_data` IDs.
 #[inline]
 pub fn host_next_sync_ud() -> u64 {
-    sho_guest::ring::next_sync_ud()
+    #[cfg(target_arch = "wasm32")]
+    {
+        sho_guest::ring::next_sync_ud()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        const SYNC_BIT: u64 = 1u64 << 63;
+        NATIVE_SYNC_UD.with(|c| {
+            let cur = c.get();
+            c.set(cur.wrapping_add(1).max(1));
+            cur | SYNC_BIT
+        })
+    }
 }
 
 /// Synchronously submits a batch of `OP_TIMEOUT` / `OP_IO_POLL` SQEs, waits for
 /// at least one of them to complete while stashing any unrelated async CQEs,
 /// cancels and reaps the remaining submitted SQEs, and returns `(slot_idx, cqe)`.
-pub fn host_poll_sync(sqes_in: &[GuestSqe]) -> Vec<(usize, GuestCqe)> {
+pub fn host_poll_sync(sqes_in: &[HostSqe]) -> Vec<(usize, GuestCqe)> {
     if sqes_in.is_empty() {
         return Vec::new();
     }
@@ -110,11 +301,11 @@ pub fn host_poll_sync(sqes_in: &[GuestSqe]) -> Vec<(usize, GuestCqe)> {
         if !d {
             let cud = host_next_sync_ud();
             cancel_uds.push(cud);
-            cancels.push(GuestSqe {
+            cancels.push(HostSqe {
                 opcode: OP_CANCEL,
                 arg: uds[slot],
                 user_data: cud,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
         }
     }
@@ -152,17 +343,63 @@ pub fn host_poll_sync(sqes_in: &[GuestSqe]) -> Vec<(usize, GuestCqe)> {
     ready
 }
 
-/// Submits a single synchronous `GuestSqe` with a unique tagged `user_data`
+/// Submits a single synchronous `HostSqe` with a unique tagged `user_data`
 /// and waits until its matching CQE arrives, stashing any unrelated async CQEs
 /// for the event loop so concurrent sockets/timers/FS ops never lose events.
 #[inline]
-pub fn host_ring_submit_one(sqe: GuestSqe) -> GuestCqe {
-    sho_guest::ring::ring_submit_one_sync(sqe)
+pub fn host_ring_submit_one(sqe: HostSqe) -> GuestCqe {
+    #[cfg(target_arch = "wasm32")]
+    {
+        sho_guest::ring::ring_submit_one_sync(GuestSqe {
+            opcode: sqe.opcode,
+            flags: sqe.flags,
+            handle: sqe.handle,
+            ptr: sqe.ptr as u32,
+            len: sqe.len,
+            arg: sqe.arg,
+            user_data: sqe.user_data,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let ud = host_next_sync_ud();
+        let mut tagged = sqe;
+        tagged.user_data = ud;
+        let mut cqes = [GuestCqe::default(); 16];
+        let mut sent = false;
+        loop {
+            let n = if !sent {
+                sent = true;
+                host_ring_enter(&[tagged], &mut cqes, 1)
+            } else {
+                host_ring_enter(&[], &mut cqes, 1)
+            };
+            if n <= 0 {
+                return GuestCqe {
+                    user_data: ud,
+                    status: if n < 0 { n } else { RING_ECLOSED },
+                    aux: 0,
+                };
+            }
+            let count = (n as usize).min(cqes.len());
+            let mut found = None;
+            for &c in &cqes[..count] {
+                if c.user_data == ud && found.is_none() {
+                    found = Some(c);
+                } else {
+                    host_stash_cqes(&[c]);
+                }
+            }
+            if let Some(c) = found {
+                return c;
+            }
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 fn ring_submit_one(sqe: GuestSqe) -> GuestCqe {
-    host_ring_submit_one(sqe)
+    sho_guest::ring::ring_submit_one_sync(sqe)
 }
 
 /// Fills `buf` with cryptographically secure random bytes via `OP_RANDOM_BYTES`
@@ -173,11 +410,11 @@ pub fn host_random_bytes(buf: &mut [u8]) -> Result<(), i32> {
         let mut off = 0usize;
         while off < buf.len() {
             let chunk = (buf.len() - off).min(MAX_RANDOM_BYTES);
-            let cqe = host_ring_submit_one(GuestSqe {
+            let cqe = host_ring_submit_one(HostSqe {
                 opcode: OP_RANDOM_BYTES,
-                ptr: buf[off..].as_mut_ptr() as u32,
+                ptr: buf[off..].as_mut_ptr() as usize,
                 len: chunk as u32,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
             if cqe.status != RING_OK {
                 return Err(cqe.status);
@@ -188,6 +425,11 @@ pub fn host_random_bytes(buf: &mut [u8]) -> Result<(), i32> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let via_host =
+            ACTIVE_HOST_IO.with(|c| c.borrow_mut().as_mut().map(|io| io.random_bytes(buf)));
+        if let Some(res) = via_host {
+            return res;
+        }
         let mut x = host_random_u64();
         for chunk in buf.chunks_mut(8) {
             x ^= x << 13;
@@ -211,7 +453,13 @@ pub fn host_log(msg: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_log(_msg: &str) {}
+pub fn host_log(msg: &str) {
+    ACTIVE_HOST_IO.with(|c| {
+        if let Some(io) = c.borrow_mut().as_mut() {
+            io.log(msg);
+        }
+    });
+}
 
 #[cfg(target_arch = "wasm32")]
 pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
@@ -219,8 +467,11 @@ pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_ipc_send(_handle: i32, _data: &[u8]) -> i32 {
-    -1
+pub fn host_ipc_send(handle: i32, data: &[u8]) -> i32 {
+    ACTIVE_HOST_IO.with(|c| match c.borrow_mut().as_mut() {
+        Some(io) => io.ipc_send(handle as u32, data),
+        None => -1,
+    })
 }
 
 /// Executes a synchronous request-reply `OP_IPC_CALL` on a host service
@@ -232,8 +483,11 @@ pub fn host_ipc_call(handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_ipc_call(_handle: u32, _req: &[u8], _resp: &mut Vec<u8>) -> i32 {
-    RING_ECLOSED
+pub fn host_ipc_call(handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
+    ACTIVE_HOST_IO.with(|c| match c.borrow_mut().as_mut() {
+        Some(io) => io.ipc_call(handle, req, resp),
+        None => RING_ECLOSED,
+    })
 }
 
 /// Receives one complete IPC message into `buf`, transparently growing `buf`
@@ -244,8 +498,11 @@ pub fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn host_ipc_recv(_handle: i32, _buf: &mut Vec<u8>) -> i32 {
-    -1
+pub fn host_ipc_recv(handle: i32, buf: &mut Vec<u8>) -> i32 {
+    ACTIVE_HOST_IO.with(|c| match c.borrow_mut().as_mut() {
+        Some(io) => io.ipc_recv(handle as u32, buf),
+        None => -1,
+    })
 }
 
 /// Compiles a generated WebAssembly binary via `sho.ring_enter` (`OP_MODULE_COMPILE`),
@@ -1115,12 +1372,12 @@ pub fn host_clock_now_ms() -> i64 {
 #[cfg(target_arch = "wasm32")]
 pub fn host_clock_read_u64(flags: u16) -> Option<u64> {
     let mut buf = [0u8; 8];
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_CLOCK_NOW,
         flags,
-        ptr: buf.as_mut_ptr() as u32,
+        ptr: buf.as_mut_ptr() as usize,
         len: 8,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     (cqe.status == RING_OK).then(|| u64::from_le_bytes(buf))
 }

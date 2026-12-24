@@ -5,7 +5,7 @@ use std::any::Any;
 use crate::ext::{AsyncContextSnapshot, HostState, HostTracer};
 use crate::fxhash::FxHashMap;
 use crate::host::{
-    CLOCK_MONOTONIC_NS, GuestSqe, OP_PROC_INFO, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV,
+    CLOCK_MONOTONIC_NS, HostSqe, OP_PROC_INFO, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV,
     PROC_INFO_STDIO, RING_EBUFFER_TOO_SMALL, RING_OK, host_clock_now_ms, host_clock_read_u64,
     host_ring_submit_one,
 };
@@ -663,12 +663,12 @@ pub(crate) fn node_state_mut(rt: &mut Runtime) -> Option<&mut NodeState> {
 fn query_proc_info_nul_list(flags: u16) -> Option<Vec<String>> {
     let mut buf = vec![0u8; 4096];
     loop {
-        let cqe = host_ring_submit_one(GuestSqe {
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_PROC_INFO,
             flags,
-            ptr: buf.as_mut_ptr() as u32,
+            ptr: buf.as_mut_ptr() as usize,
             len: buf.len() as u32,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
         if cqe.status == RING_EBUFFER_TOO_SMALL {
             let need = cqe.aux as usize;
@@ -695,12 +695,12 @@ fn query_proc_info_nul_list(flags: u16) -> Option<Vec<String>> {
 fn query_proc_info_cwd() -> Option<String> {
     let mut buf = vec![0u8; 1024];
     loop {
-        let cqe = host_ring_submit_one(GuestSqe {
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_PROC_INFO,
             flags: PROC_INFO_CWD,
-            ptr: buf.as_mut_ptr() as u32,
+            ptr: buf.as_mut_ptr() as usize,
             len: buf.len() as u32,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
         if cqe.status == RING_EBUFFER_TOO_SMALL {
             let need = cqe.aux as usize;
@@ -719,12 +719,12 @@ fn query_proc_info_cwd() -> Option<String> {
 
 fn query_proc_info_stdio() -> (u32, u32, u32) {
     let mut out = [0u8; 12];
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_PROC_INFO,
         flags: PROC_INFO_STDIO,
-        ptr: out.as_mut_ptr() as u32,
+        ptr: out.as_mut_ptr() as usize,
         len: 12,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status == RING_OK {
         (

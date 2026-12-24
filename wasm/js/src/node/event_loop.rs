@@ -8,7 +8,7 @@ use crate::ext::{AsyncContextSnapshot, HostTracer};
 use crate::fxhash::FxHashMap;
 use crate::gc::{ObjectKind, PromiseState};
 use crate::host::{
-    GuestCqe, GuestSqe, OP_CANCEL, OP_IPC_RECV, OP_TIMEOUT, RING_MORE, host_clock_now_ms,
+    GuestCqe, HostSqe, OP_CANCEL, OP_IPC_RECV, OP_TIMEOUT, RING_MORE, host_clock_now_ms,
     host_drain_stashed_cqes, host_ring_enter, host_ring_submit_one, host_stash_cqes,
     host_unstash_cqes_front,
 };
@@ -62,7 +62,7 @@ pub(super) struct EventLoopState {
     next_immediate_id: u32,
     next_async_ud: u64,
     async_ops: FxHashMap<u64, (PendingAsyncOp, AsyncContextSnapshot)>,
-    queued_sqes: Vec<GuestSqe>,
+    queued_sqes: Vec<HostSqe>,
     armed_timer_ud: Option<u64>,
     armed_timer_due_ms: Option<i64>,
     uncaught_error: Option<JsValue>,
@@ -585,11 +585,11 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                 let el = node.event_loop_mut();
                 if let Some(prev) = el.armed_timer_ud.take() {
                     el.armed_timer_due_ms = None;
-                    el.queued_sqes.push(GuestSqe {
+                    el.queued_sqes.push(HostSqe {
                         opcode: OP_CANCEL,
                         arg: prev,
                         user_data: 0,
-                        ..GuestSqe::default()
+                        ..HostSqe::default()
                     });
                 }
             }
@@ -624,21 +624,21 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     let el = node.event_loop_mut();
                     if let Some(prev) = el.armed_timer_ud.take() {
                         el.armed_timer_due_ms = None;
-                        sqes.push(GuestSqe {
+                        sqes.push(HostSqe {
                             opcode: OP_CANCEL,
                             arg: prev,
                             user_data: 0,
-                            ..GuestSqe::default()
+                            ..HostSqe::default()
                         });
                     }
                     let ud = el.alloc_async_ud();
                     el.armed_timer_ud = Some(ud);
                     el.armed_timer_due_ms = Some(due_ms);
-                    sqes.push(GuestSqe {
+                    sqes.push(HostSqe {
                         opcode: OP_TIMEOUT,
                         arg: wait_ns,
                         user_data: ud,
-                        ..GuestSqe::default()
+                        ..HostSqe::default()
                     });
                 }
             }
@@ -646,11 +646,11 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
             let el = node.event_loop_mut();
             if let Some(prev) = el.armed_timer_ud.take() {
                 el.armed_timer_due_ms = None;
-                sqes.push(GuestSqe {
+                sqes.push(HostSqe {
                     opcode: OP_CANCEL,
                     arg: prev,
                     user_data: 0,
-                    ..GuestSqe::default()
+                    ..HostSqe::default()
                 });
             }
         }
@@ -731,10 +731,10 @@ pub fn drive_node_event_loop(rt: &mut Runtime) -> JsResult<()> {
                     let el = node.event_loop_mut();
                     if let Some(ud) = el.armed_timer_ud.take() {
                         el.armed_timer_due_ms = None;
-                        let _ = host_ring_submit_one(GuestSqe {
+                        let _ = host_ring_submit_one(HostSqe {
                             opcode: OP_CANCEL,
                             arg: ud,
-                            ..GuestSqe::default()
+                            ..HostSqe::default()
                         });
                     }
                 }
@@ -900,7 +900,7 @@ pub fn flush_queued_sqes_nonblocking(rt: &mut Runtime) {
 /// Queues an async `sho.ring_enter` SQE and registers `op` in `EventLoopState`.
 /// Flushes early once 128 SQEs are buffered so batches stay comfortably below
 /// `MAX_BATCH_SQES` (256).
-pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsyncOp) -> u64 {
+pub fn submit_async_op(rt: &mut Runtime, mut sqe: HostSqe, mut op: PendingAsyncOp) -> u64 {
     let async_ctx = rt.capture_async_context();
     let Some(node) = node_state_mut(rt) else {
         return 0;
@@ -919,7 +919,7 @@ pub fn submit_async_op(rt: &mut Runtime, mut sqe: GuestSqe, mut op: PendingAsync
 
 /// Queues a fire-and-forget SQE (`user_data = 0`, e.g., `OP_IO_CLOSE` or
 /// `OP_CANCEL`).
-pub fn queue_fire_and_forget_sqe(rt: &mut Runtime, mut sqe: GuestSqe) {
+pub fn queue_fire_and_forget_sqe(rt: &mut Runtime, mut sqe: HostSqe) {
     let Some(node) = node_state_mut(rt) else {
         return;
     };
@@ -941,7 +941,7 @@ pub fn arm_ipc_recv_with_size(
 ) -> u64 {
     let cap = buf_size.clamp(4096, 16 * 1024 * 1024);
     let mut buf = vec![0u8; cap];
-    let ptr = buf.as_mut_ptr() as u32;
+    let ptr = buf.as_mut_ptr() as usize;
     let len = buf.len() as u32;
     let op = PendingAsyncOp {
         user_data: 0,
@@ -958,12 +958,12 @@ pub fn arm_ipc_recv_with_size(
     };
     submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_IPC_RECV,
             handle: ipc_handle,
             ptr,
             len,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         op,
     )
@@ -1018,7 +1018,7 @@ mod tests {
         };
 
         // On non-wasm32 host tests, `host_ring_enter` returns `RING_ECLOSED` (< 0).
-        let ud = submit_async_op(&mut rt, GuestSqe::default(), op);
+        let ud = submit_async_op(&mut rt, HostSqe::default(), op);
         assert_ne!(ud, 0, "submit_async_op must return the allocated user_data");
         flush_queued_sqes_nonblocking(&mut rt);
         assert!(

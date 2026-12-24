@@ -55,7 +55,7 @@ use vm::{
 use crate::ext::{AsyncContextSnapshot, HostClassOps, HostPropDescriptor, HostPropResult};
 use crate::gc::{ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayKind};
 use crate::host::{
-    CLOCK_MONOTONIC_NS, GuestCqe, GuestSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
+    CLOCK_MONOTONIC_NS, GuestCqe, HostSqe, IO_POLL_ERR, IO_POLL_HUP, IO_POLL_IN, IO_POLL_OUT,
     IO_POLL_RDHUP, MAX_IO_CHUNK_BYTES, OP_FS_READ, OP_IO_POLL, OP_TIMEOUT, RING_EBUFFER_TOO_SMALL,
     RING_ECANCELED, RING_ECLOSED, RING_EINVAL, RING_EIO, RING_ENOENT, RING_EPERM, RING_MORE,
     host_clock_now_ms, host_clock_read_u64, host_poll_sync, host_ring_submit_one,
@@ -1168,13 +1168,13 @@ fn b_read_stdin_sync(
         return alloc_uint8_array(rt, Vec::new());
     }
     let mut buf = vec![0u8; max_bytes];
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_READ,
         handle,
-        ptr: buf.as_mut_ptr() as u32,
+        ptr: buf.as_mut_ptr() as usize,
         len: buf.len() as u32,
         arg: u64::MAX,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status <= 0 {
         return alloc_uint8_array(rt, Vec::new());
@@ -1260,10 +1260,10 @@ fn b_wasi_poll_oneoff(
             } else {
                 rt.to_number(rel_v).unwrap_or(0.0).max(0.0) as u64
             };
-            sqes.push(GuestSqe {
+            sqes.push(HostSqe {
                 opcode: OP_TIMEOUT,
                 arg: rel_ns,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
         } else {
             let h_sym = rt.interner.intern("handle");
@@ -1277,11 +1277,11 @@ fn b_wasi_poll_oneoff(
             } else {
                 IO_POLL_OUT | IO_POLL_HUP | IO_POLL_ERR
             };
-            sqes.push(GuestSqe {
+            sqes.push(HostSqe {
                 opcode: OP_IO_POLL,
                 flags: mask,
                 handle,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
         }
     }

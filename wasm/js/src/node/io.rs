@@ -6,10 +6,10 @@ use std::borrow::Cow;
 use sho_abi::broker::SVC_REALPATH;
 
 use crate::host::{
-    FS_OPEN_READ, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES,
-    OP_FS_OPENAT, OP_FS_READ, OP_FS_STAT, OP_FS_WRITE, OP_IO_CLOSE, RING_ECANCELED, RING_ECLOSED,
-    RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT, RING_EPERM, RING_OK,
-    host_ipc_call, host_log, host_ring_submit_one,
+    DESC4_BYTES, FS_OPEN_READ, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE, GuestCqe, HostSqe,
+    MAX_IO_CHUNK_BYTES, OP_FS_OPENAT, OP_FS_READ, OP_FS_STAT, OP_FS_WRITE, OP_IO_CLOSE,
+    RING_ECANCELED, RING_ECLOSED, RING_EFAULT, RING_EINVAL, RING_EIO, RING_ELIMIT, RING_ENOENT,
+    RING_EPERM, RING_OK, host_ipc_call, host_log, host_ring_submit_one, pack_desc4,
 };
 use crate::node::state::{NodeState, node_state};
 use crate::runtime::Runtime;
@@ -96,10 +96,10 @@ impl Drop for RingFd {
         if self.0 != 0 {
             let h = self.0;
             self.0 = 0;
-            let _ = host_ring_submit_one(GuestSqe {
+            let _ = host_ring_submit_one(HostSqe {
                 opcode: OP_IO_CLOSE,
                 handle: h,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
         }
     }
@@ -213,11 +213,11 @@ impl NodeState {
     /// Synchronously reads an entire file via `OP_FS_OPENAT` + `OP_FS_READ` + `OP_IO_CLOSE`.
     pub fn fs_read_file_sync(&self, path: &str) -> Result<Vec<u8>, i32> {
         let (dir_h, rel) = self.resolve_dir_cap(path)?;
-        let cqe = host_ring_submit_one(GuestSqe {
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_FS_OPENAT,
             flags: FS_OPEN_READ,
             handle: dir_h,
-            ptr: rel.as_ptr() as u32,
+            ptr: rel.as_ptr() as usize,
             len: rel.len() as u32,
             arg: 0,
             user_data: 0,
@@ -235,11 +235,11 @@ impl NodeState {
                 out.resize(off + grow, 0);
             }
             let cap = (out.len() - off).min(MAX_IO_CHUNK_BYTES);
-            let rcqe = host_ring_submit_one(GuestSqe {
+            let rcqe = host_ring_submit_one(HostSqe {
                 opcode: OP_FS_READ,
                 flags: 0,
                 handle: fd.raw(),
-                ptr: out[off..].as_mut_ptr() as u32,
+                ptr: out[off..].as_mut_ptr() as usize,
                 len: cap as u32,
                 arg: off as u64,
                 user_data: 0,
@@ -261,23 +261,18 @@ impl NodeState {
     pub fn fs_stat_sync(&self, path: &str, nofollow: bool) -> Result<StatRecord, i32> {
         let (dir_h, rel) = self.resolve_dir_cap(path)?;
         let mut out = [0u8; FS_STAT_RECORD_SIZE];
-        let mut desc = [0u8; 16];
-        let is_dot = rel == ".";
-        if is_dot {
-            desc[0..4].copy_from_slice(&0u32.to_le_bytes());
-            desc[4..8].copy_from_slice(&0u32.to_le_bytes());
+        let (p_ptr, p_len) = if rel == "." {
+            (0usize, 0usize)
         } else {
-            desc[0..4].copy_from_slice(&(rel.as_ptr() as u32).to_le_bytes());
-            desc[4..8].copy_from_slice(&(rel.len() as u32).to_le_bytes());
-        }
-        desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-        desc[12..16].copy_from_slice(&(FS_STAT_RECORD_SIZE as u32).to_le_bytes());
-        let cqe = host_ring_submit_one(GuestSqe {
+            (rel.as_ptr() as usize, rel.len())
+        };
+        let desc = pack_desc4(p_ptr, p_len, out.as_mut_ptr() as usize, FS_STAT_RECORD_SIZE);
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_FS_STAT,
             flags: if nofollow { FS_STAT_NOFOLLOW } else { 0 },
             handle: dir_h,
-            ptr: desc.as_ptr() as u32,
-            len: 16,
+            ptr: desc.as_ptr() as usize,
+            len: DESC4_BYTES as u32,
             arg: 0,
             user_data: 0,
         });
@@ -304,11 +299,11 @@ impl NodeState {
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(MAX_IO_CHUNK_BYTES);
-            let cqe = host_ring_submit_one(GuestSqe {
+            let cqe = host_ring_submit_one(HostSqe {
                 opcode: OP_FS_WRITE,
                 flags: 0,
                 handle,
-                ptr: data[off..].as_ptr() as u32,
+                ptr: data[off..].as_ptr() as usize,
                 len: chunk as u32,
                 arg: u64::MAX, // append / stream fd (current offset)
                 user_data: 0,

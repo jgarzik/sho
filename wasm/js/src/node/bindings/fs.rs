@@ -2,13 +2,13 @@
 
 use crate::gc::ObjectKind;
 use crate::host::{
-    FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY, FS_OPEN_EXCL,
-    FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW, FS_STAT_RECORD_SIZE,
-    FS_UNLINK_DIR, FS_WRITE_NONBLOCK, GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, OP_FS_CHMOD,
-    OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR, OP_FS_READLINK,
-    OP_FS_RENAME, OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK, OP_FS_UTIMENS,
-    OP_FS_WRITE, OP_IO_CLOSE, RING_EBUFFER_TOO_SMALL, RING_EIO, RING_EPERM, RING_OK,
-    host_ring_submit_one,
+    DESC4_BYTES, FS_FSYNC_DATA, FS_LINK_FOLLOW, FS_OPEN_APPEND, FS_OPEN_CREATE, FS_OPEN_DIRECTORY,
+    FS_OPEN_EXCL, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FS_STAT_NOFOLLOW,
+    FS_STAT_RECORD_SIZE, FS_UNLINK_DIR, FS_WRITE_NONBLOCK, GuestCqe, HostSqe, MAX_IO_CHUNK_BYTES,
+    OP_FS_CHMOD, OP_FS_FSYNC, OP_FS_LINK, OP_FS_MKDIR, OP_FS_OPENAT, OP_FS_READ, OP_FS_READDIR,
+    OP_FS_READLINK, OP_FS_RENAME, OP_FS_STAT, OP_FS_SYMLINK, OP_FS_TRUNCATE, OP_FS_UNLINK,
+    OP_FS_UTIMENS, OP_FS_WRITE, OP_IO_CLOSE, RING_EBUFFER_TOO_SMALL, RING_EIO, RING_EPERM, RING_OK,
+    host_ring_submit_one, pack_desc4, pack_desc4_box,
 };
 use crate::node::{
     PendingAsyncOp, RingFd, StatRecord, flush_queued_sqes_nonblocking, queue_fire_and_forget_sqe,
@@ -63,14 +63,14 @@ pub(super) fn b_fs_open_sync(
     };
     let mode = u64::from(arg_u32(rt, args, 2, 0o666)?);
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "open")?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_OPENAT,
         flags,
         handle: dir_h,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: mode,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "open", Some(&raw)));
@@ -91,10 +91,10 @@ pub(super) fn b_fs_close_sync(
     // Flush any queued async SQEs (e.g. `OP_CANCEL` or `OP_NET_SHUTDOWN` on
     // this descriptor) before synchronously closing `fd` so ordering is exact.
     flush_queued_sqes_nonblocking(rt);
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_IO_CLOSE,
         handle: fd,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "close", None));
@@ -131,13 +131,13 @@ pub(super) fn b_fs_read_sync(
     // `host_ring_submit_one` is synchronous and cannot re-enter JS or trigger GC.
     let cqe = {
         let slice = js_buf_slice_mut(rt, buf_ref, base + offset, base + offset + read_len);
-        host_ring_submit_one(GuestSqe {
+        host_ring_submit_one(HostSqe {
             opcode: OP_FS_READ,
             handle: fd,
-            ptr: slice.as_mut_ptr() as u32,
+            ptr: slice.as_mut_ptr() as usize,
             len: slice.len() as u32,
             arg: file_off,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         })
     };
     if cqe.status < 0 {
@@ -190,13 +190,13 @@ pub(super) fn b_fs_write_sync(
         let mut cur_off = file_off;
         while total < slice.len() {
             let chunk = (slice.len() - total).min(MAX_IO_CHUNK_BYTES);
-            let cqe = host_ring_submit_one(GuestSqe {
+            let cqe = host_ring_submit_one(HostSqe {
                 opcode: OP_FS_WRITE,
                 handle: fd,
-                ptr: slice[total..].as_ptr() as u32,
+                ptr: slice[total..].as_ptr() as usize,
                 len: chunk as u32,
                 arg: cur_off,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
             if cqe.status < 0 {
                 return Err(cqe);
@@ -239,14 +239,14 @@ pub(super) fn b_fs_write_nonblock(
     if slice.is_empty() {
         return Ok(JsValue::from_i32(0));
     }
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_WRITE,
         flags: FS_WRITE_NONBLOCK,
         handle: fd,
-        ptr: slice.as_ptr() as u32,
+        ptr: slice.as_ptr() as usize,
         len: slice.len().min(MAX_IO_CHUNK_BYTES) as u32,
         arg: u64::MAX,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status < 0 {
         let err = cqe_err(cqe);
@@ -325,14 +325,14 @@ pub(super) fn b_fs_write_file_sync(
         owned_buf = extract_bytes(rt, data_val)?;
     }
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "open")?;
-    let open_cqe = host_ring_submit_one(GuestSqe {
+    let open_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_OPENAT,
         flags: parse_fs_open_flags(&flags_str),
         handle: dir_h,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: mode,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if open_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(open_cqe), "open", Some(&raw)));
@@ -353,13 +353,13 @@ pub(super) fn b_fs_write_file_sync(
     let mut off = 0usize;
     while off < slice.len() {
         let chunk = (slice.len() - off).min(MAX_IO_CHUNK_BYTES);
-        let cqe = host_ring_submit_one(GuestSqe {
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_FS_WRITE,
             handle: fd.raw(),
-            ptr: slice[off..].as_ptr() as u32,
+            ptr: slice[off..].as_ptr() as usize,
             len: chunk as u32,
             arg: u64::MAX,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
         if cqe.status < 0 {
             return Err(throw_sys_error(rt, cqe_err(cqe), "write", Some(&raw)));
@@ -400,17 +400,13 @@ pub(super) fn b_fs_fstat_sync(
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
     let mut out = [0u8; FS_STAT_RECORD_SIZE];
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&0u32.to_le_bytes());
-    desc[4..8].copy_from_slice(&0u32.to_le_bytes());
-    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(0, 0, out.as_mut_ptr() as usize, out.len());
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_STAT,
         handle: fd,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "fstat", None));
@@ -434,14 +430,14 @@ pub(super) fn b_fs_readdir_sync(
         .get(1)
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "scandir")?;
-    let open_cqe = host_ring_submit_one(GuestSqe {
+    let open_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_OPENAT,
         flags: FS_OPEN_READ | FS_OPEN_DIRECTORY,
         handle: dir_h,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: 0,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if open_cqe.status != RING_OK {
         return Err(throw_sys_error(
@@ -463,13 +459,13 @@ pub(super) fn b_fs_readdir_sync(
     let mut cookie: u64 = 0;
     let mut read_err: Option<GuestCqe> = None;
     loop {
-        let cqe = host_ring_submit_one(GuestSqe {
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_FS_READDIR,
             handle: fd.raw(),
-            ptr: buf.as_mut_ptr() as u32,
+            ptr: buf.as_mut_ptr() as usize,
             len: buf.len() as u32,
             arg: cookie,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
         if cqe.status < 0 {
             read_err = Some(cqe);
@@ -549,13 +545,13 @@ pub(super) fn b_fs_mkdir_sync(
     let raw = arg_str(rt, args, 0)?;
     let mode = u64::from(arg_u32(rt, args, 1, 0o777)?);
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "mkdir")?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_MKDIR,
         handle: dir_h,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: mode,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "mkdir", Some(&raw)));
@@ -573,13 +569,13 @@ pub(super) fn b_fs_unlink_sync(
     let is_dir = arg_bool(rt, args, 1);
     let syscall = if is_dir { "rmdir" } else { "unlink" };
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, syscall)?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_UNLINK,
         flags: if is_dir { FS_UNLINK_DIR } else { 0 },
         handle: dir_h,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), syscall, Some(&raw)));
@@ -597,18 +593,19 @@ pub(super) fn b_fs_rename_sync(
     let new_raw = arg_str(rt, args, 1)?;
     let (old_dir, old_rel, _) = resolve_cap_for_js(rt, &old_raw, "rename")?;
     let (new_dir, new_rel, _) = resolve_cap_for_js(rt, &new_raw, "rename")?;
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(old_rel.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(old_rel.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(new_rel.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(new_rel.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        old_rel.as_ptr() as usize,
+        old_rel.len(),
+        new_rel.as_ptr() as usize,
+        new_rel.len(),
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_RENAME,
         handle: old_dir,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
         arg: u64::from(new_dir),
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "rename", Some(&old_raw)));
@@ -624,11 +621,11 @@ pub(super) fn b_fs_fsync_sync(
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
     let datasync = arg_bool(rt, args, 1);
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_FSYNC,
         flags: if datasync { FS_FSYNC_DATA } else { 0 },
         handle: fd,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "fsync", None));
@@ -645,17 +642,18 @@ pub(super) fn b_fs_symlink_sync(
     let target = arg_str(rt, args, 0)?;
     let link_raw = arg_str(rt, args, 1)?;
     let (dir_h, link_rel, _) = resolve_cap_for_js(rt, &link_raw, "symlink")?;
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(target.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(link_rel.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(link_rel.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        target.as_ptr() as usize,
+        target.len(),
+        link_rel.as_ptr() as usize,
+        link_rel.len(),
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_SYMLINK,
         handle: dir_h,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(
@@ -678,17 +676,18 @@ pub(super) fn b_fs_readlink_sync(
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "readlink")?;
     let max_cap = 4096usize;
     let mut out = vec![0u8; max_cap];
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(rel.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(rel.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(max_cap as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        rel.as_ptr() as usize,
+        rel.len(),
+        out.as_mut_ptr() as usize,
+        max_cap,
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_READLINK,
         handle: dir_h,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
+        ..HostSqe::default()
     });
     if cqe.status < 0 {
         return Err(throw_sys_error(rt, cqe_err(cqe), "readlink", Some(&raw)));
@@ -707,19 +706,20 @@ pub(super) fn b_fs_link_sync(
     let new_raw = arg_str(rt, args, 1)?;
     let (old_dir, old_rel, _) = resolve_cap_for_js(rt, &old_raw, "link")?;
     let (new_dir, new_rel, _) = resolve_cap_for_js(rt, &new_raw, "link")?;
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(old_rel.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(old_rel.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(new_rel.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(new_rel.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        old_rel.as_ptr() as usize,
+        old_rel.len(),
+        new_rel.as_ptr() as usize,
+        new_rel.len(),
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_LINK,
         flags: 0,
         handle: old_dir,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
         arg: u64::from(new_dir),
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "link", Some(&old_raw)));
@@ -747,13 +747,13 @@ pub(super) fn b_fs_utimes_sync(
     payload.extend_from_slice(&m_sec.to_le_bytes());
     payload.extend_from_slice(&m_ns.to_le_bytes());
     payload.extend_from_slice(rel.as_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_UTIMENS,
         flags: if nofollow { FS_STAT_NOFOLLOW } else { 0 },
         handle: dir_h,
-        ptr: payload.as_ptr() as u32,
+        ptr: payload.as_ptr() as usize,
         len: payload.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), syscall, Some(&raw)));
@@ -770,13 +770,13 @@ pub(super) fn b_fs_chmod_sync(
     let raw = arg_str(rt, args, 0)?;
     let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o7777);
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "chmod")?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_CHMOD,
         handle: dir_h,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: mode,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "chmod", Some(&raw)));
@@ -792,13 +792,13 @@ pub(super) fn b_fs_fchmod_sync(
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
     let mode = u64::from(arg_u32(rt, args, 1, 0o644)? & 0o7777);
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_CHMOD,
         handle: fd,
         ptr: 0,
         len: 0,
         arg: mode,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "fchmod", None));
@@ -816,14 +816,14 @@ pub(super) fn b_fs_open_dir_sync(
 ) -> JsResult<JsValue> {
     let raw = arg_str(rt, args, 0)?;
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "open")?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_OPENAT,
         flags: FS_OPEN_READ | FS_OPEN_DIRECTORY,
         handle: dir_h,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: 0,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "open", Some(&raw)));
@@ -842,14 +842,14 @@ pub(super) fn b_fs_open_at_sync(
     let rel = arg_str(rt, args, 1)?;
     let flags = arg_u32(rt, args, 2, u32::from(FS_OPEN_READ))? as u16;
     let mode = u64::from(arg_u32(rt, args, 3, 0o666)?);
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_OPENAT,
         flags,
         handle: dir_cap,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: mode,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "open", Some(&rel)));
@@ -868,18 +868,19 @@ pub(super) fn b_fs_stat_at_sync(
     let rel = arg_str(rt, args, 1)?;
     let nofollow = arg_bool(rt, args, 2);
     let mut out = [0u8; FS_STAT_RECORD_SIZE];
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(rel.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(rel.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        rel.as_ptr() as usize,
+        rel.len(),
+        out.as_mut_ptr() as usize,
+        out.len(),
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_STAT,
         flags: if nofollow { FS_STAT_NOFOLLOW } else { 0 },
         handle: dir_cap,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "stat", Some(&rel)));
@@ -931,13 +932,13 @@ pub(super) fn b_fs_readdir_fd_sync(
     let mut entries: Vec<(String, u8, u64, u64)> = Vec::new();
     let mut cookie: u64 = start_cookie;
     loop {
-        let cqe = host_ring_submit_one(GuestSqe {
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_FS_READDIR,
             handle: dir_cap,
-            ptr: buf.as_mut_ptr() as u32,
+            ptr: buf.as_mut_ptr() as usize,
             len: buf.len() as u32,
             arg: cookie,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
         if cqe.status == RING_EBUFFER_TOO_SMALL {
             let needed = (cqe.aux as usize).max(buf.len().saturating_mul(2));
@@ -1007,11 +1008,11 @@ pub(super) fn b_fs_truncate_fd_sync(
 ) -> JsResult<JsValue> {
     let fd = arg_u32(rt, args, 0, 0)?;
     let size = arg_u64_val(rt, args, 1, 0)?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_TRUNCATE,
         handle: fd,
         arg: size,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "ftruncate", None));
@@ -1044,7 +1045,7 @@ pub(super) fn b_fs_utimens_sync(
     if let Some(ref rel) = rel_opt {
         payload.extend_from_slice(rel.as_bytes());
     }
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_UTIMENS,
         flags: if nofollow && rel_opt.is_some() {
             FS_STAT_NOFOLLOW
@@ -1052,9 +1053,9 @@ pub(super) fn b_fs_utimens_sync(
             0
         },
         handle,
-        ptr: payload.as_ptr() as u32,
+        ptr: payload.as_ptr() as usize,
         len: payload.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(
@@ -1079,19 +1080,20 @@ pub(super) fn b_fs_link_at_sync(
     let new_dir = arg_u32(rt, args, 2, 0)?;
     let new_rel = arg_str(rt, args, 3)?;
     let follow = arg_bool(rt, args, 4);
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(old_rel.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(old_rel.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(new_rel.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(new_rel.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        old_rel.as_ptr() as usize,
+        old_rel.len(),
+        new_rel.as_ptr() as usize,
+        new_rel.len(),
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_LINK,
         flags: if follow { FS_LINK_FOLLOW } else { 0 },
         handle: old_dir,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
         arg: u64::from(new_dir),
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "link", Some(&old_rel)));
@@ -1109,17 +1111,18 @@ pub(super) fn b_fs_symlink_at_sync(
     let target = arg_str(rt, args, 0)?;
     let dir_cap = arg_u32(rt, args, 1, 0)?;
     let link_rel = arg_str(rt, args, 2)?;
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(target.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(target.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(link_rel.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(link_rel.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        target.as_ptr() as usize,
+        target.len(),
+        link_rel.as_ptr() as usize,
+        link_rel.len(),
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_SYMLINK,
         handle: dir_cap,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(
@@ -1143,17 +1146,18 @@ pub(super) fn b_fs_readlink_at_sync(
     let rel = arg_str(rt, args, 1)?;
     let max_cap = (arg_u32(rt, args, 2, 4096)? as usize).clamp(1, 4096);
     let mut out = vec![0u8; max_cap];
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(rel.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(rel.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(max_cap as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        rel.as_ptr() as usize,
+        rel.len(),
+        out.as_mut_ptr() as usize,
+        max_cap,
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_READLINK,
         handle: dir_cap,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
-        ..GuestSqe::default()
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
+        ..HostSqe::default()
     });
     if cqe.status < 0 {
         return Err(throw_sys_error(rt, cqe_err(cqe), "readlink", Some(&rel)));
@@ -1172,13 +1176,13 @@ pub(super) fn b_fs_mkdir_at_sync(
     let dir_cap = arg_u32(rt, args, 0, 0)?;
     let rel = arg_str(rt, args, 1)?;
     let mode = u64::from(arg_u32(rt, args, 2, 0o777)?);
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_MKDIR,
         handle: dir_cap,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
         arg: mode,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "mkdir", Some(&rel)));
@@ -1197,13 +1201,13 @@ pub(super) fn b_fs_unlink_at_sync(
     let rel = arg_str(rt, args, 1)?;
     let is_dir = arg_bool(rt, args, 2);
     let syscall = if is_dir { "rmdir" } else { "unlink" };
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_UNLINK,
         flags: if is_dir { FS_UNLINK_DIR } else { 0 },
         handle: dir_cap,
-        ptr: rel.as_ptr() as u32,
+        ptr: rel.as_ptr() as usize,
         len: rel.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), syscall, Some(&rel)));
@@ -1222,18 +1226,19 @@ pub(super) fn b_fs_rename_at_sync(
     let old_rel = arg_str(rt, args, 1)?;
     let new_dir = arg_u32(rt, args, 2, 0)?;
     let new_rel = arg_str(rt, args, 3)?;
-    let mut desc = [0u8; 16];
-    desc[0..4].copy_from_slice(&(old_rel.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(old_rel.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(new_rel.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(new_rel.len() as u32).to_le_bytes());
-    let cqe = host_ring_submit_one(GuestSqe {
+    let desc = pack_desc4(
+        old_rel.as_ptr() as usize,
+        old_rel.len(),
+        new_rel.as_ptr() as usize,
+        new_rel.len(),
+    );
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_FS_RENAME,
         handle: old_dir,
-        ptr: desc.as_ptr() as u32,
-        len: 16,
+        ptr: desc.as_ptr() as usize,
+        len: DESC4_BYTES as u32,
         arg: u64::from(new_dir),
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "rename", Some(&old_rel)));
@@ -1261,17 +1266,17 @@ pub(super) fn b_fs_read_async(
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
     let mut buf = crate::node::node_state_mut(&mut *rt)
         .map_or_else(|| vec![0u8; max_len], |n| n.take_read_buf(max_len));
-    let ptr = buf.as_mut_ptr() as u32;
+    let ptr = buf.as_mut_ptr() as usize;
     let len = buf.len() as u32;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_FS_READ,
             handle: fd,
             ptr,
             len,
             arg: file_off,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -1327,18 +1332,18 @@ fn on_async_read_file_open(
     // under 128+ concurrent `fs.promises.readFile` fan-outs.
     let mut buf = crate::node::node_state_mut(&mut *rt)
         .map_or_else(|| vec![0u8; 32 * 1024], |n| n.take_read_buf(32 * 1024));
-    let ptr = buf.as_mut_ptr() as u32;
+    let ptr = buf.as_mut_ptr() as usize;
     let len = buf.len() as u32;
     let cb = op.js_cb;
     submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_FS_READ,
             handle: fd,
             ptr,
             len,
             arg: u64::MAX,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -1367,10 +1372,10 @@ fn on_async_read_file_chunk(
     if cqe.status < 0 {
         queue_fire_and_forget_sqe(
             rt,
-            GuestSqe {
+            HostSqe {
                 opcode: OP_IO_CLOSE,
                 handle: fd,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             },
         );
         let buf = std::mem::take(&mut op.buf);
@@ -1396,17 +1401,17 @@ fn on_async_read_file_chunk(
             buf.resize(total + grow, 0);
         }
         let rem = (buf.len() - total).min(MAX_IO_CHUNK_BYTES);
-        let ptr = buf[total..].as_mut_ptr() as u32;
+        let ptr = buf[total..].as_mut_ptr() as usize;
         let cb = op.js_cb;
         submit_async_op(
             rt,
-            GuestSqe {
+            HostSqe {
                 opcode: OP_FS_READ,
                 handle: fd,
                 ptr,
                 len: rem as u32,
                 arg: u64::MAX,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             },
             PendingAsyncOp {
                 user_data: 0,
@@ -1428,10 +1433,10 @@ fn on_async_read_file_chunk(
     // EOF reached: queue fire-and-forget close and deliver Buffer or UTF-8 string.
     queue_fire_and_forget_sqe(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_IO_CLOSE,
             handle: fd,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
     );
     let mut buf = std::mem::take(&mut op.buf);
@@ -1487,18 +1492,18 @@ pub(super) fn b_fs_read_file_async(
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let (dir_h, rel, _) = resolve_cap_for_js(rt, &raw, "open")?;
     let path_box = rel.into_bytes().into_boxed_slice();
-    let ptr = path_box.as_ptr() as u32;
+    let ptr = path_box.as_ptr() as usize;
     let len = path_box.len() as u32;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_FS_OPENAT,
             flags: FS_OPEN_READ,
             handle: dir_h,
             ptr,
             len,
             arg: 0o666,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -1532,17 +1537,17 @@ pub(super) fn b_fs_write_async(
         rt.to_number(pos_v)?.max(0.0) as u64
     };
     let cb = args.get(3).copied().unwrap_or(JsValue::UNDEFINED);
-    let ptr = buf.as_ptr() as u32;
+    let ptr = buf.as_ptr() as usize;
     let len = buf.len().min(MAX_IO_CHUNK_BYTES) as u32;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_FS_WRITE,
             handle: fd,
             ptr,
             len,
             arg: file_off,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -1578,26 +1583,22 @@ pub(super) fn b_fs_stat_async(
     } else {
         rel.into_bytes().into_boxed_slice()
     };
-    let mut desc = vec![0u8; 16].into_boxed_slice();
-    if is_dot {
-        desc[0..4].copy_from_slice(&0u32.to_le_bytes());
-        desc[4..8].copy_from_slice(&0u32.to_le_bytes());
+    let (p_ptr, p_len) = if is_dot {
+        (0usize, 0usize)
     } else {
-        desc[0..4].copy_from_slice(&(path_box.as_ptr() as u32).to_le_bytes());
-        desc[4..8].copy_from_slice(&(path_box.len() as u32).to_le_bytes());
-    }
-    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
-    let desc_ptr = desc.as_ptr() as u32;
+        (path_box.as_ptr() as usize, path_box.len())
+    };
+    let desc = pack_desc4_box(p_ptr, p_len, out.as_mut_ptr() as usize, out.len());
+    let desc_ptr = desc.as_ptr() as usize;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_FS_STAT,
             flags: if follow { 0 } else { FS_STAT_NOFOLLOW },
             handle: dir_h,
             ptr: desc_ptr,
-            len: 16,
-            ..GuestSqe::default()
+            len: DESC4_BYTES as u32,
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,

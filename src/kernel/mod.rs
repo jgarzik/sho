@@ -14,6 +14,7 @@ mod dynamic;
 mod fs;
 mod host_ring;
 mod io_ctx;
+mod native_ring;
 mod net;
 mod proc;
 mod ring;
@@ -64,4 +65,5 @@ pub use self::abi::{
     WASM_CTL_TABLE_NEW, WASM_CTL_TABLE_SET, WASM_CTL_TABLE_SIZE,
 };
 pub use self::host_ring::{CompletionRing, Cqe, CqeResult, RingError, Sqe};
+pub use self::native_ring::{NativeRing, NativeSqe};
 pub use self::sched::Kernel;

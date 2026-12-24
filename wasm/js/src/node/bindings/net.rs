@@ -3,16 +3,17 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::host::{
-    GuestCqe, GuestSqe, MAX_IO_CHUNK_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET, NET_AF_INET6,
-    NET_MSG_ADDR, NET_OPT_BROADCAST, NET_OPT_IP_ADD_MEMBERSHIP, NET_OPT_IP_DROP_MEMBERSHIP,
-    NET_OPT_IP_MULTICAST_IF, NET_OPT_IP_MULTICAST_LOOP, NET_OPT_IP_MULTICAST_TTL, NET_OPT_IP_TTL,
-    NET_OPT_IPV6_ADD_MEMBERSHIP, NET_OPT_IPV6_DROP_MEMBERSHIP, NET_OPT_IPV6_MULTICAST_HOPS,
-    NET_OPT_IPV6_MULTICAST_IF, NET_OPT_IPV6_MULTICAST_LOOP, NET_OPT_IPV6_UNICAST_HOPS,
-    NET_OPT_IPV6_V6ONLY, NET_OPT_KEEPALIVE, NET_OPT_NODELAY, NET_OPT_RCVBUF, NET_OPT_REUSEADDR,
-    NET_OPT_SNDBUF, NET_SHUT_RD, NET_SHUT_RDWR, NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM,
-    NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR, NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL,
-    OP_DNS_RESOLVE, OP_NET_ACCEPT, OP_NET_BIND, OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV,
-    OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET, OP_NET_SOCKOPT, RING_OK, host_ring_submit_one,
+    DESC4_BYTES, GuestCqe, HostSqe, MAX_IO_CHUNK_BYTES, NET_ACCEPT_MULTISHOT, NET_AF_INET,
+    NET_AF_INET6, NET_MSG_ADDR, NET_OPT_BROADCAST, NET_OPT_IP_ADD_MEMBERSHIP,
+    NET_OPT_IP_DROP_MEMBERSHIP, NET_OPT_IP_MULTICAST_IF, NET_OPT_IP_MULTICAST_LOOP,
+    NET_OPT_IP_MULTICAST_TTL, NET_OPT_IP_TTL, NET_OPT_IPV6_ADD_MEMBERSHIP,
+    NET_OPT_IPV6_DROP_MEMBERSHIP, NET_OPT_IPV6_MULTICAST_HOPS, NET_OPT_IPV6_MULTICAST_IF,
+    NET_OPT_IPV6_MULTICAST_LOOP, NET_OPT_IPV6_UNICAST_HOPS, NET_OPT_IPV6_V6ONLY, NET_OPT_KEEPALIVE,
+    NET_OPT_NODELAY, NET_OPT_RCVBUF, NET_OPT_REUSEADDR, NET_OPT_SNDBUF, NET_SHUT_RD, NET_SHUT_RDWR,
+    NET_SHUT_WR, NET_SOCK_DGRAM, NET_SOCK_STREAM, NET_SOCKOPT_GET, NET_SOCKOPT_LOCAL_ADDR,
+    NET_SOCKOPT_PEER_ADDR, NET_SOCKOPT_SET, OP_CANCEL, OP_DNS_RESOLVE, OP_NET_ACCEPT, OP_NET_BIND,
+    OP_NET_CONNECT, OP_NET_LISTEN, OP_NET_RECV, OP_NET_SEND, OP_NET_SHUTDOWN, OP_NET_SOCKET,
+    OP_NET_SOCKOPT, RING_OK, host_ring_submit_one, pack_desc4_box,
 };
 use crate::node::{
     PendingAsyncOp, RingFd, SVC_NET_IF_RESOLVE, queue_fire_and_forget_sqe, submit_async_op,
@@ -238,10 +239,10 @@ pub(super) fn b_net_listen(
     let addr_wire =
         encode_sockaddr_wire(rt, family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
 
-    let sock_cqe = host_ring_submit_one(GuestSqe {
+    let sock_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_SOCKET,
         flags: family | NET_SOCK_STREAM,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if sock_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
@@ -251,33 +252,33 @@ pub(super) fn b_net_listen(
     // Enable SO_REUSEADDR on TCP listeners.
     if family == NET_AF_INET || family == NET_AF_INET6 {
         let one = 1i32.to_le_bytes();
-        let _ = host_ring_submit_one(GuestSqe {
+        let _ = host_ring_submit_one(HostSqe {
             opcode: OP_NET_SOCKOPT,
             flags: NET_SOCKOPT_SET,
             handle: fd.raw(),
-            ptr: one.as_ptr() as u32,
+            ptr: one.as_ptr() as usize,
             len: 4,
             arg: NET_OPT_REUSEADDR,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
     }
 
-    let bind_cqe = host_ring_submit_one(GuestSqe {
+    let bind_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_BIND,
         handle: fd.raw(),
-        ptr: addr_wire.as_ptr() as u32,
+        ptr: addr_wire.as_ptr() as usize,
         len: addr_wire.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if bind_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(bind_cqe), "bind", None));
     }
 
-    let listen_cqe = host_ring_submit_one(GuestSqe {
+    let listen_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_LISTEN,
         handle: fd.raw(),
         arg: backlog,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if listen_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(listen_cqe), "listen", None));
@@ -294,7 +295,7 @@ pub(super) fn b_net_addr(
     let fd = arg_u32(rt, args, 0, 0)?;
     let peer = arg_bool(rt, args, 1);
     let mut buf = [0u8; 128];
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_SOCKOPT,
         flags: if peer {
             NET_SOCKOPT_PEER_ADDR
@@ -302,9 +303,9 @@ pub(super) fn b_net_addr(
             NET_SOCKOPT_LOCAL_ADDR
         },
         handle: fd,
-        ptr: buf.as_mut_ptr() as u32,
+        ptr: buf.as_mut_ptr() as usize,
         len: buf.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status < 0 {
         return Ok(JsValue::NULL);
@@ -340,11 +341,11 @@ pub(super) fn b_net_accept_start(
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_NET_ACCEPT,
             flags: NET_ACCEPT_MULTISHOT,
             handle: listen_fd,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -382,26 +383,26 @@ pub(super) fn b_net_connect(
     let addr_wire =
         encode_sockaddr_wire(rt, family as u8, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
 
-    let sock_cqe = host_ring_submit_one(GuestSqe {
+    let sock_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_SOCKET,
         flags: family | NET_SOCK_STREAM,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if sock_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
     }
     let fd = sock_cqe.aux;
     let buf = addr_wire;
-    let ptr = buf.as_ptr() as u32;
+    let ptr = buf.as_ptr() as usize;
     let len = buf.len() as u32;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_NET_CONNECT,
             handle: fd,
             ptr,
             len,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -438,16 +439,16 @@ pub(super) fn b_net_recv(
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
     let mut buf = crate::node::node_state_mut(&mut *rt)
         .map_or_else(|| vec![0u8; max_len], |n| n.take_read_buf(max_len));
-    let ptr = buf.as_mut_ptr() as u32;
+    let ptr = buf.as_mut_ptr() as usize;
     let len = buf.len() as u32;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_NET_RECV,
             handle: fd,
             ptr,
             len,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -484,16 +485,16 @@ pub(super) fn b_net_send(
         extract_bytes(rt, buf_val)?
     };
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let ptr = buf.as_ptr() as u32;
+    let ptr = buf.as_ptr() as usize;
     let len = buf.len().min(MAX_IO_CHUNK_BYTES) as u32;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_NET_SEND,
             handle: fd,
             ptr,
             len,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -527,11 +528,11 @@ pub(super) fn b_net_shutdown(
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_NET_SHUTDOWN,
             flags: how,
             handle: fd,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -564,14 +565,14 @@ pub(super) fn b_net_set_opt(
         _ => return Ok(JsValue::UNDEFINED),
     };
     let val = if arg_bool(rt, args, 2) { 1i32 } else { 0i32 }.to_le_bytes();
-    let _ = host_ring_submit_one(GuestSqe {
+    let _ = host_ring_submit_one(HostSqe {
         opcode: OP_NET_SOCKOPT,
         flags: NET_SOCKOPT_SET,
         handle: fd,
-        ptr: val.as_ptr() as u32,
+        ptr: val.as_ptr() as usize,
         len: 4,
         arg: opt,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     Ok(JsValue::UNDEFINED)
 }
@@ -591,10 +592,10 @@ pub(super) fn b_io_cancel(
     }
     queue_fire_and_forget_sqe(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_CANCEL,
             arg: ud,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
     );
     Ok(JsValue::UNDEFINED)
@@ -625,21 +626,22 @@ pub(super) fn b_dns_resolve(
     let cb = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let host_box = host.into_bytes().into_boxed_slice();
     let mut out = vec![0u8; 4096];
-    let mut desc = vec![0u8; 16].into_boxed_slice();
-    desc[0..4].copy_from_slice(&(host_box.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(host_box.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(out.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(out.len() as u32).to_le_bytes());
-    let desc_ptr = desc.as_ptr() as u32;
+    let desc = pack_desc4_box(
+        host_box.as_ptr() as usize,
+        host_box.len(),
+        out.as_mut_ptr() as usize,
+        out.len(),
+    );
+    let desc_ptr = desc.as_ptr() as usize;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_DNS_RESOLVE,
             flags: family,
             ptr: desc_ptr,
-            len: 16,
+            len: DESC4_BYTES as u32,
             arg: 0,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -725,10 +727,10 @@ pub(super) fn b_dgram_socket(
     let rcv_buf = arg_u32(rt, args, 3, 0)?;
     let snd_buf = arg_u32(rt, args, 4, 0)?;
 
-    let sock_cqe = host_ring_submit_one(GuestSqe {
+    let sock_cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_SOCKET,
         flags: family | NET_SOCK_DGRAM,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if sock_cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(sock_cqe), "socket", None));
@@ -736,14 +738,14 @@ pub(super) fn b_dgram_socket(
     let fd = RingFd::new(sock_cqe.aux);
     let set_i32 = |opt: u64, v: i32| {
         let bytes = v.to_le_bytes();
-        host_ring_submit_one(GuestSqe {
+        host_ring_submit_one(HostSqe {
             opcode: OP_NET_SOCKOPT,
             flags: NET_SOCKOPT_SET,
             handle: fd.raw(),
-            ptr: bytes.as_ptr() as u32,
+            ptr: bytes.as_ptr() as usize,
             len: 4,
             arg: opt,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         })
     };
     if reuse_addr {
@@ -773,12 +775,12 @@ pub(super) fn b_dgram_bind(
     let port = arg_port(rt, args, 3)?;
     let addr_wire =
         encode_sockaddr_wire(rt, family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_BIND,
         handle: fd,
-        ptr: addr_wire.as_ptr() as u32,
+        ptr: addr_wire.as_ptr() as usize,
         len: addr_wire.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "bind", None));
@@ -796,12 +798,12 @@ pub(super) fn b_dgram_connect(
     let family = arg_u32(rt, args, 1, 0)? as u8;
     if family == 0 {
         // Disconnect UDP socket peer via `OP_NET_CONNECT` with `len == 0`.
-        let cqe = host_ring_submit_one(GuestSqe {
+        let cqe = host_ring_submit_one(HostSqe {
             opcode: OP_NET_CONNECT,
             handle: fd,
             ptr: 0,
             len: 0,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         });
         if cqe.status != RING_OK {
             return Err(throw_sys_error(rt, cqe_err(cqe), "connect", None));
@@ -812,12 +814,12 @@ pub(super) fn b_dgram_connect(
     let port = arg_port(rt, args, 3)?;
     let addr_wire =
         encode_sockaddr_wire(rt, family, &host, port).map_err(|e| throw_msg_error(rt, &e))?;
-    let cqe = host_ring_submit_one(GuestSqe {
+    let cqe = host_ring_submit_one(HostSqe {
         opcode: OP_NET_CONNECT,
         handle: fd,
-        ptr: addr_wire.as_ptr() as u32,
+        ptr: addr_wire.as_ptr() as usize,
         len: addr_wire.len() as u32,
-        ..GuestSqe::default()
+        ..HostSqe::default()
     });
     if cqe.status != RING_OK {
         return Err(throw_sys_error(rt, cqe_err(cqe), "connect", None));
@@ -843,16 +845,16 @@ pub(super) fn b_dgram_send(
 
     if family == 0 {
         // Connected UDP socket send.
-        let ptr = data.as_ptr() as u32;
+        let ptr = data.as_ptr() as usize;
         let len = data.len().min(MAX_IO_CHUNK_BYTES) as u32;
         let ud = submit_async_op(
             rt,
-            GuestSqe {
+            HostSqe {
                 opcode: OP_NET_SEND,
                 handle: fd,
                 ptr,
                 len,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             },
             PendingAsyncOp {
                 user_data: 0,
@@ -876,21 +878,22 @@ pub(super) fn b_dgram_send(
     let addr_box = encode_sockaddr_wire(rt, family, &host, port)
         .map_err(|e| throw_msg_error(rt, &e))?
         .into_boxed_slice();
-    let mut desc = vec![0u8; 16].into_boxed_slice();
-    desc[0..4].copy_from_slice(&(addr_box.as_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(addr_box.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(data.as_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(data.len().min(MAX_IO_CHUNK_BYTES) as u32).to_le_bytes());
-    let desc_ptr = desc.as_ptr() as u32;
+    let desc = pack_desc4_box(
+        addr_box.as_ptr() as usize,
+        addr_box.len(),
+        data.as_ptr() as usize,
+        data.len().min(MAX_IO_CHUNK_BYTES),
+    );
+    let desc_ptr = desc.as_ptr() as usize;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_NET_SEND,
             flags: NET_MSG_ADDR,
             handle: fd,
             ptr: desc_ptr,
-            len: 16,
-            ..GuestSqe::default()
+            len: DESC4_BYTES as u32,
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -923,21 +926,22 @@ pub(super) fn b_dgram_recv(
         .is_none_or(|v| v.is_undefined() || rt.to_boolean(*v));
     let mut data = vec![0u8; max_len];
     let mut addr_buf = vec![0u8; 128].into_boxed_slice();
-    let mut desc = vec![0u8; 16].into_boxed_slice();
-    desc[0..4].copy_from_slice(&(addr_buf.as_mut_ptr() as u32).to_le_bytes());
-    desc[4..8].copy_from_slice(&(addr_buf.len() as u32).to_le_bytes());
-    desc[8..12].copy_from_slice(&(data.as_mut_ptr() as u32).to_le_bytes());
-    desc[12..16].copy_from_slice(&(data.len() as u32).to_le_bytes());
-    let desc_ptr = desc.as_ptr() as u32;
+    let desc = pack_desc4_box(
+        addr_buf.as_mut_ptr() as usize,
+        addr_buf.len(),
+        data.as_mut_ptr() as usize,
+        data.len(),
+    );
+    let desc_ptr = desc.as_ptr() as usize;
     let ud = submit_async_op(
         rt,
-        GuestSqe {
+        HostSqe {
             opcode: OP_NET_RECV,
             flags: NET_MSG_ADDR,
             handle: fd,
             ptr: desc_ptr,
-            len: 16,
-            ..GuestSqe::default()
+            len: DESC4_BYTES as u32,
+            ..HostSqe::default()
         },
         PendingAsyncOp {
             user_data: 0,
@@ -968,14 +972,14 @@ pub(super) fn b_dgram_sockopt(
     let is_v6 = family == 2;
 
     let submit_set = |opt: u64, bytes: &[u8]| {
-        host_ring_submit_one(GuestSqe {
+        host_ring_submit_one(HostSqe {
             opcode: OP_NET_SOCKOPT,
             flags: NET_SOCKOPT_SET,
             handle: fd,
-            ptr: bytes.as_ptr() as u32,
+            ptr: bytes.as_ptr() as usize,
             len: bytes.len() as u32,
             arg: opt,
-            ..GuestSqe::default()
+            ..HostSqe::default()
         })
     };
 
@@ -1140,14 +1144,14 @@ pub(super) fn b_dgram_sockopt(
                 NET_OPT_SNDBUF
             };
             let mut out = [0u8; 4];
-            let cqe = host_ring_submit_one(GuestSqe {
+            let cqe = host_ring_submit_one(HostSqe {
                 opcode: OP_NET_SOCKOPT,
                 flags: NET_SOCKOPT_GET,
                 handle: fd,
-                ptr: out.as_mut_ptr() as u32,
+                ptr: out.as_mut_ptr() as usize,
                 len: 4,
                 arg: opt,
-                ..GuestSqe::default()
+                ..HostSqe::default()
             });
             if cqe.status != RING_OK {
                 return Err(throw_sys_error(rt, cqe_err(cqe), &op_name, None));

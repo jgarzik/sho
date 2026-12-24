@@ -723,4 +723,100 @@ mod native_jit_tests {
         assert_eq!(rt.format_display(val), "780");
         assert!(rt.heap.collections > 0);
     }
+
+    #[test]
+    fn native_node_host_runs_fs_tcp_timers_and_proc_over_native_ring() {
+        let tmp = std::env::temp_dir().join(format!("sho-native-ring-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let tmp_str = tmp.to_string_lossy().into_owned();
+
+        let mut caps = shoken::CapTable::new();
+        caps.set_allow_log(true);
+        caps.set_allow_random(true);
+        caps.set_max_open_fds(256);
+        caps.set_cwd(tmp_str.clone());
+        caps.set_argv(vec!["shojs".to_owned(), "test.js".to_owned()]);
+        caps.set_env(vec![("SHO_TEST_ENV".to_owned(), "native_ok".to_owned())]);
+        caps.set_net_policy(shoken::NetPolicy::loopback_only());
+        let mut proc_pol = shoken::ProcPolicy::deny_all();
+        proc_pol.allow_spawn = true;
+        proc_pol.max_children = 8;
+        caps.set_proc_policy(proc_pol);
+        let dir_h = caps
+            .insert_dir(&tmp, shoken::Rights::FS_ALL)
+            .expect("open temp dir")
+            .expect("insert dir cap");
+
+        let ring = shoken::NativeRing::new(caps, None).expect("create NativeRing");
+        let _io_guard = crate::host::enter_host_io(Box::new(ring));
+
+        let mut rt = make_native_rt();
+        let boot = crate::node::NodeBootConfig {
+            dirs: vec![(dir_h.raw(), tmp_str.clone())],
+            mode: "script".to_owned(),
+            ..crate::node::NodeBootConfig::default()
+        };
+        crate::node::install_node_host(&mut rt, boot).expect("install node host");
+
+        eval_script_source(
+            &mut rt,
+            r#"
+            const fs = require("node:fs");
+            const net = require("node:net");
+            const cp = require("node:child_process");
+
+            fs.writeFileSync("hello.txt", "hello native ring!");
+            const readBack = fs.readFileSync("hello.txt", "utf8");
+            const st = fs.statSync("hello.txt");
+            const entries = fs.readdirSync(".").join(",");
+
+            const child = cp.spawnSync("/bin/echo", ["from-child"], { encoding: "utf8" });
+
+            globalThis.__result = null;
+            const server = net.createServer((sock) => {
+                sock.on("data", (chunk) => {
+                    sock.end("echo:" + chunk.toString("utf8"));
+                });
+            });
+            server.listen(0, "127.0.0.1", () => {
+                const port = server.address().port;
+                const client = net.createConnection(port, "127.0.0.1", () => {
+                    client.write("ping");
+                });
+                let reply = "";
+                client.on("data", (c) => { reply += c.toString("utf8"); });
+                client.on("end", () => {
+                    server.close(() => {
+                        setTimeout(() => {
+                            globalThis.__result = [
+                                process.env.SHO_TEST_ENV,
+                                readBack,
+                                st.size,
+                                entries,
+                                child.stdout.trim(),
+                                reply,
+                            ].join("|");
+                        }, 5);
+                    });
+                });
+            });
+            "#,
+            false,
+        )
+        .unwrap_or_else(|_| {
+            let exc = rt.pending_exception;
+            panic!("JS threw: {}", rt.format_display(exc));
+        });
+        rt.run_event_loop().unwrap_or_else(|_| {
+            let exc = rt.pending_exception;
+            panic!("event loop threw: {}", rt.format_display(exc));
+        });
+        let got = eval_script_source(&mut rt, "globalThis.__result", false).expect("read result");
+        assert_eq!(
+            rt.format_display(got),
+            "native_ok|hello native ring!|18|hello.txt|from-child|echo:ping"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
