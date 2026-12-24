@@ -1197,16 +1197,48 @@ impl Store {
         self.grow_table_raw(h.id, delta, raw)
     }
 
-    /// Releases a standalone linear memory when no live instance references it.
-    pub fn release_memory(&mut self, h: MemoryHandle) {
-        if h.store_id != self.id || self.instances.iter().any(|i| i.memory_ids.contains(&h.id)) {
+    /// Detaches an instance's resource references (memories, tables, globals,
+    /// exports) so standalone [`Self::release_memory`], [`Self::release_table`],
+    /// and [`Self::release_global`] calls can reclaim backing allocations once
+    /// no live instance references them.
+    pub fn release_instance(&mut self, id: InstanceId) {
+        if id.store_id != self.id {
             return;
         }
+        if let Some(inst) = self.instances.get_mut(id.id as usize) {
+            inst.memory_ids = Box::new([]);
+            inst.memory_ptrs = Box::new([]);
+            inst.table_ids = Box::new([]);
+            inst.table_ptrs = Box::new([]);
+            inst.global_ids = Box::new([]);
+            inst.global_ptrs = Box::new([]);
+            inst.tag_ids = Box::new([]);
+            inst.func_addrs = Box::new([]);
+            inst.import_targets = Box::new([]);
+            inst.data_segments.clear();
+            inst.elem_segments.clear();
+            inst.ctx.memories = ptr::null_mut();
+            inst.ctx.tables = ptr::null();
+            inst.ctx.globals = ptr::null();
+            inst.ctx.import_targets = ptr::null();
+        }
+    }
+
+    /// Releases a standalone linear memory when no live instance references it.
+    /// Returns `true` if released (or already released/foreign), `false` if still
+    /// referenced by a live instance.
+    pub fn release_memory(&mut self, h: MemoryHandle) -> bool {
+        if h.store_id != self.id {
+            return true;
+        }
+        if self.instances.iter().any(|i| i.memory_ids.contains(&h.id)) {
+            return false;
+        }
         let Some(ent) = self.memories.get_mut(h.id as usize) else {
-            return;
+            return true;
         };
         if ent.released {
-            return;
+            return true;
         }
         let pages = ent.mem.pages() as u32;
         let slab_start = ent.mem.base_ptr() as u64;
@@ -1227,35 +1259,48 @@ impl Store {
         }
         self.total_memory_pages = self.total_memory_pages.saturating_sub(pages);
         self.sync_runtime_pointers();
+        true
     }
 
     /// Releases a standalone table when no live instance references it.
-    pub fn release_table(&mut self, h: TableHandle) {
-        if h.store_id != self.id || self.instances.iter().any(|i| i.table_ids.contains(&h.id)) {
-            return;
+    /// Returns `true` if released (or already released/foreign), `false` if still
+    /// referenced by a live instance.
+    pub fn release_table(&mut self, h: TableHandle) -> bool {
+        if h.store_id != self.id {
+            return true;
+        }
+        if self.instances.iter().any(|i| i.table_ids.contains(&h.id)) {
+            return false;
         }
         let Some(tab) = self.tables.get_mut(h.id as usize) else {
-            return;
+            return true;
         };
         if tab.released {
-            return;
+            return true;
         }
         let elems = tab.elems().len() as u32;
         tab.released = true;
         tab.clear_all();
         self.total_table_elements = self.total_table_elements.saturating_sub(elems);
         self.sync_runtime_pointers();
+        true
     }
 
     /// Releases a standalone global when no live instance references it.
-    pub fn release_global(&mut self, h: GlobalHandle) {
-        if h.store_id != self.id || self.instances.iter().any(|i| i.global_ids.contains(&h.id)) {
-            return;
+    /// Returns `true` if released (or already released/foreign), `false` if still
+    /// referenced by a live instance.
+    pub fn release_global(&mut self, h: GlobalHandle) -> bool {
+        if h.store_id != self.id {
+            return true;
+        }
+        if self.instances.iter().any(|i| i.global_ids.contains(&h.id)) {
+            return false;
         }
         if let Some(g) = self.globals.get_mut(h.id as usize) {
             g.val = default_slot_for_storage(CanonStorageType::Val(g.canon_val_type));
             g.released = true;
         }
+        true
     }
 
     /// Runs WasmGC collection and returns all live host-externref `u64` payloads.

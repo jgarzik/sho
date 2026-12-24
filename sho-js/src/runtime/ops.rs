@@ -1,7 +1,7 @@
 //! ECMAScript abstract type conversions, equality comparisons, and binary/unary operators.
 
 use crate::gc::{JsFunction, ObjectKind};
-use crate::intern::{SYM_TO_STRING, SYM_VALUE_OF, SYM_WK_TO_PRIMITIVE};
+use crate::intern::{SYM_MESSAGE, SYM_NAME, SYM_TO_STRING, SYM_VALUE_OF, SYM_WK_TO_PRIMITIVE};
 use crate::runtime::{Runtime, ToPrimitiveHint};
 use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, TAG_BIGINT, TAG_BOOL, TAG_EMPTY, TAG_NULL, TAG_OBJECT,
@@ -291,6 +291,30 @@ impl Runtime {
     pub fn format_display(&mut self, val: JsValue) -> String {
         if let Some(sym_id) = val.as_symbol_id() {
             return self.symbol_descriptive_string(sym_id);
+        }
+        if self.exiting {
+            if let Some(s) = val.as_string_ref() {
+                return self.heap.get_string(s).to_rust_string_lossy();
+            }
+            if let Some(obj_ref) = val.as_object_ref() {
+                let obj = self.heap.get_object(obj_ref);
+                let read_str = |sym| {
+                    obj.lookup_prop(&self.shapes, sym)
+                        .filter(|p| !p.attrs.is_accessor())
+                        .and_then(|p| obj.slots.get(p.slot as usize))
+                        .and_then(|v| v.as_string_ref())
+                        .map(|s| self.heap.get_string(s).to_rust_string_lossy())
+                };
+                match (read_str(SYM_NAME), read_str(SYM_MESSAGE)) {
+                    (Some(n), Some(m)) => {
+                        return if m.is_empty() { n } else { format!("{n}: {m}") };
+                    }
+                    (None, Some(m)) => return m,
+                    (Some(n), None) => return n,
+                    (None, None) => {}
+                }
+            }
+            return "[object Object]".to_owned();
         }
         let saved_sp = self.shadow.sp();
         let saved_exc = self.pending_exception;

@@ -262,6 +262,7 @@ define_rt_abi! {
     TakeException => js_rt_take_exception(usize, u32);
     RestoreException => js_rt_restore_exception(usize, u32);
     IsExiting => js_rt_is_exiting(usize) -> i32;
+    LoopCheck => js_rt_loop_check(usize) -> i32;
 }
 
 #[cfg(test)]
@@ -275,6 +276,6 @@ mod tests {
             assert!(f.name().starts_with("js_rt_"));
             assert!(seen.insert(f.name()), "duplicate rt abi name {}", f.name());
         }
-        assert_eq!(RtFn::ALL.len(), 124);
+        assert_eq!(RtFn::ALL.len(), 125);
     }
 }

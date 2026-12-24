@@ -1006,14 +1006,6 @@ fn marshal_js_val_for_wasm(
     }
 }
 
-fn host_alloc_or_fallback(
-    _rt: &mut Runtime,
-    res: Result<u32, i32>,
-    _err_msg: &str,
-) -> JsResult<Option<u32>> {
-    Ok(res.ok())
-}
-
 fn try_alloc_zeroed_bytes(byte_len: usize) -> Option<Vec<u8>> {
     let mut v = Vec::new();
     v.try_reserve_exact(byte_len).ok()?;
@@ -2021,7 +2013,7 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         }
         other => other,
     };
-    let host_id = host_alloc_or_fallback(rt, host_res, "Failed to allocate WebAssembly.Memory")?;
+    let host_id = host_res.ok();
     let buf_ref = if let Some(hid) = host_id {
         alloc_wasm_mem_ab_for_host(rt, hid, byte_len, None)?
     } else {
@@ -2269,7 +2261,7 @@ pub fn wasm_table_ctor(
         other => other,
     };
     rt.wasm_externref_pins.truncate(saved_pins);
-    let host_id = host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Table")?;
+    let host_id = host_id_res.ok();
     let mut linked_instances = Vec::new();
     if let Some(fr) = fill.as_object_ref()
         && let ObjectKind::Function(JsFunction::WasmExportFn(w)) = &rt.heap.get_object(fr).kind
@@ -2561,7 +2553,7 @@ pub fn wasm_global_ctor(
     let val_tag = val_type_to_wire_tag(val_type).unwrap_or(0);
     let host_id_res = host_wasm_global_new(val_tag, mutable, host_init);
     rt.wasm_externref_pins.truncate(saved_pins);
-    let host_id = host_alloc_or_fallback(rt, host_id_res, "Failed to allocate WebAssembly.Global")?;
+    let host_id = host_id_res.ok();
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.wasm_global_proto));
     obj.kind = ObjectKind::WasmGlobal(Box::new(WasmGlobalData {
         host_id,

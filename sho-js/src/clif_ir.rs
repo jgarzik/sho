@@ -142,11 +142,25 @@ impl ClifModule {
         self.funcs.iter().map(|f| f.ops.len()).sum()
     }
 
-    /// Encodes a deterministic structural fingerprint of this module for
-    /// content-addressed [`shoken::CodeCache`] keys.
+    /// Encodes a deterministic structural fingerprint of this module (including
+    /// baked `Runtime` ABI offsets and `RtFn` symbol names) for content-addressed
+    /// [`shoken::CodeCache`] keys.
     pub fn encode_fingerprint(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.total_ops() * 4);
-        out.extend_from_slice(b"CLIF1");
+        let mut out = Vec::with_capacity(128 + self.total_ops() * 4);
+        out.extend_from_slice(b"CLIF2");
+        // Hash ABI offsets baked directly by `clif_emit` outside `ClifOp` immediates.
+        for off in [
+            crate::gc::RT_OFF_FUNC_TABLE_PTR,
+            crate::gc::RT_OFF_IC_TABLE_PTR,
+            crate::gc::RT_OFF_FAST_CALL_DISABLED,
+            crate::gc::RT_OFF_CALL_DEPTH,
+            crate::gc::RT_OFF_GLOBAL_OBJ,
+            crate::gc::RT_OFF_PROTO_EPOCH,
+            crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR,
+            crate::gc::RT_OFF_GLOBAL_LEX_PTR,
+        ] {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
         out.extend_from_slice(&(self.types.len() as u32).to_le_bytes());
         for t in &self.types {
             out.extend_from_slice(&(t.params.len() as u32).to_le_bytes());
@@ -160,7 +174,10 @@ impl ClifModule {
         }
         out.extend_from_slice(&(self.imports.len() as u32).to_le_bytes());
         for &(rt_fn, ti) in &self.imports {
+            let name = rt_fn.name().as_bytes();
             out.extend_from_slice(&(rt_fn as u16).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name);
             out.extend_from_slice(&ti.to_le_bytes());
         }
         out.extend_from_slice(&(self.funcs.len() as u32).to_le_bytes());

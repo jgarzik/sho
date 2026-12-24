@@ -164,6 +164,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let saved_env = self.add_i32_local();
                 self.body.local_get(self.l_cur_env);
                 self.body.local_set(saved_env);
+                let loop_tick = self.emit_loop_tick_init();
 
                 let cse_mark = self.enter_loop_prop_cse(Some(test), None, body);
                 self.body.block_void(); // break target
@@ -198,6 +199,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(saved_env);
                 self.body.local_set(self.l_cur_env);
 
+                self.emit_loop_tick_check(loop_tick);
                 self.body.br(self.wasm_depth - loop_depth);
                 self.body.end(); // loop
                 self.wasm_depth -= 1;
@@ -216,6 +218,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let saved_env = self.add_i32_local();
                 self.body.local_get(self.l_cur_env);
                 self.body.local_set(saved_env);
+                let loop_tick = self.emit_loop_tick_init();
 
                 let cse_mark = self.enter_loop_prop_cse(Some(test), None, body);
                 self.body.block_void();
@@ -246,6 +249,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.local_get(saved_env);
                 self.body.local_set(self.l_cur_env);
 
+                self.emit_loop_tick_check(loop_tick);
                 self.compile_cond_i32(test)?;
                 self.body.br_if(self.wasm_depth - loop_depth);
 
@@ -542,6 +546,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         Ok(())
     }
 
+    /// Allocates and initializes a per-loop register countdown local for
+    /// cooperative `--fuel` and `worker.terminate()` interruption checks.
+    fn emit_loop_tick_init(&mut self) -> u32 {
+        let tick = self.add_i32_local();
+        self.body.i32_const(4096);
+        self.body.local_set(tick);
+        tick
+    }
+
+    /// Decrements `tick_local` and calls `RtFn::LoopCheck` once every 4096
+    /// loop iterations (register-only fast path on the other 4095 iterations).
+    fn emit_loop_tick_check(&mut self, tick_local: u32) {
+        self.body.local_get(tick_local);
+        self.body.i32_const(1);
+        self.body.i32_sub();
+        self.body.local_tee(tick_local);
+        self.body.i32_eqz();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.i32_const(4096);
+        self.body.local_set(tick_local);
+        let f_check = self.mc.import_rt(crate::rt_abi::RtFn::LoopCheck);
+        self.body.local_get(P_RT);
+        self.body.call(f_check);
+        self.emit_check_throw();
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
     pub(super) fn compile_for(
         &mut self,
         init: Option<&ForInit>,
@@ -600,6 +633,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let saved_loop_env = self.add_i32_local();
         self.body.local_get(self.l_cur_env);
         self.body.local_set(saved_loop_env);
+        let loop_tick = self.emit_loop_tick_init();
 
         let cse_mark = self.enter_loop_prop_cse(test, update, body);
         self.body.block_void();
@@ -657,6 +691,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.compile_expr_discard(u)?;
         }
 
+        self.emit_loop_tick_check(loop_tick);
         self.body.br(self.wasm_depth - loop_depth);
         self.body.end();
         self.wasm_depth -= 1;
@@ -708,6 +743,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let saved_outer_env = self.add_i32_local();
         self.body.local_get(self.l_cur_env);
         self.body.local_set(saved_outer_env);
+        let loop_tick = self.emit_loop_tick_init();
 
         self.body.block_void();
         self.wasm_depth += 1;
@@ -783,6 +819,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(1);
         self.body.i32_add();
         self.body.local_set(l_idx);
+        self.emit_loop_tick_check(loop_tick);
         self.body.br(self.wasm_depth - loop_depth);
 
         self.body.end();
@@ -828,6 +865,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let saved_outer_env = self.add_i32_local();
         self.body.local_get(self.l_cur_env);
         self.body.local_set(saved_outer_env);
+        let loop_tick = self.emit_loop_tick_init();
 
         // Outer unwind block intercepts any return, throw, or outer-label jump so `IteratorClose` runs.
         self.body.block_void();
@@ -923,6 +961,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         self.body.local_get(saved_outer_env);
         self.body.local_set(self.l_cur_env);
+        self.emit_loop_tick_check(loop_tick);
         self.body.br(self.wasm_depth - loop_depth);
 
         self.body.end(); // end loop

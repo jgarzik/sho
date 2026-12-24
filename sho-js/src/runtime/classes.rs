@@ -1259,4 +1259,41 @@ impl Runtime {
             ObjectKind::RegExp(_)
         ))
     }
+
+    /// Cooperative periodic check invoked from Tier-0 and compiled JS loop
+    /// back-edges to enforce `--fuel` budgets and `worker.terminate()`
+    /// cancellation on CPU-bound loops.
+    pub fn check_loop_interrupt(&mut self, ticks: u64) -> JsResult<()> {
+        if self.exiting {
+            return Err(JsThrow);
+        }
+        if let Some(flag) = &self.external_cancel
+            && flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.request_exit();
+            let proto = self.intrinsics.error_proto;
+            self.throw_error(proto, "Error", "Worker terminated");
+            return Err(JsThrow);
+        }
+        if self.fuel_remaining != u64::MAX {
+            self.fuel_remaining = self.fuel_remaining.saturating_sub(ticks);
+            if self.fuel_remaining == 0 {
+                self.request_exit();
+                let proto = self.intrinsics.error_proto;
+                self.throw_error(proto, "Error", "OutOfFuel");
+                return Err(JsThrow);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Periodic loop back-edge interrupt helper called every 4096 iterations from
+/// compiled JS loops (`RtFn::LoopCheck`).
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_loop_check(rt_ptr: usize) -> i32 {
+    // SAFETY: `rt_ptr` is the valid address of the dormant `Runtime` passed by
+    // `invoke_compiled` into compiled JS code.
+    let rt = unsafe { &mut *(rt_ptr as *mut Runtime) };
+    i32::from(rt.check_loop_interrupt(4096).is_err())
 }

@@ -5,13 +5,10 @@ use crate::compiler::eval_script_source;
 use crate::gc::{
     GenResumeKind, JsEnv, JsFunction, JsObject, ObjectKind, PrivateKind, PropertyAttrs, SuspendKind,
 };
+pub use crate::gc::{js_rt_gc_barrier_env, js_rt_gc_barrier_obj};
 use crate::intern::{
     SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
 };
-use crate::runtime::{MAX_ITER_ELEMS, Runtime};
-use crate::value::{GcRef, JsResult, JsThrow, JsValue, ShapeId, SymId};
-
-pub use crate::gc::{js_rt_gc_barrier_env, js_rt_gc_barrier_obj};
 pub use crate::rt_abi::{
     BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
     BINOP_IN, BINOP_INSTANCEOF, BINOP_LE, BINOP_LT, BINOP_MOD, BINOP_MUL, BINOP_NEQ, BINOP_POW,
@@ -20,6 +17,9 @@ pub use crate::rt_abi::{
     MATH_UNOP_CLZ32, MATH_UNOP_FLOOR, MATH_UNOP_FROUND, MATH_UNOP_SQRT, MATH_UNOP_TRUNC,
     UNOP_BIT_NOT, UNOP_NEG, UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
 };
+pub use crate::runtime::js_rt_loop_check;
+use crate::runtime::{MAX_ITER_ELEMS, Runtime};
+use crate::value::{GcRef, JsResult, JsThrow, JsValue, ShapeId, SymId};
 
 /// Reborrows `&mut Runtime` from the `rt_ptr` passed through `invoke_compiled`
 /// for the strictly bounded duration of a single ABI callback.

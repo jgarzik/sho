@@ -7,7 +7,7 @@
     "sho-js/src/runtime/property.rs": 2806,
     "sho-js/src/temporal.rs": 4829,
     "sho-js/src/typed_array.rs": 2932,
-    "sho-js/src/wasm_api.rs": 2817,
+    "sho-js/src/wasm_api.rs": 2809,
     "src/binary.rs": 3029,
     "src/compile/func.rs": 2733,
     "src/component.rs": 2540,

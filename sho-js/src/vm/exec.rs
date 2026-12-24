@@ -740,6 +740,7 @@ fn run_frame(
             }
             Op::Backedge(target) => {
                 func.hotness.set(func.hotness.get().saturating_add(1));
+                rt.check_loop_interrupt(1)?;
                 pc = target as usize;
             }
             Op::Return => {

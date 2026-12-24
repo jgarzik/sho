@@ -809,4 +809,99 @@ mod native_jit_tests {
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn cooperative_loop_interrupt_enforces_fuel_and_external_cancel_past_try_catch() {
+        // 1. `--fuel` interrupts an infinite loop even inside `try { ... } catch {}`.
+        let mut rt = Box::new(Runtime::new());
+        rt.fuel_remaining = 8192;
+        let res = eval_script_source(
+            &mut rt,
+            "try { while (true) {} } catch (e) { 'swallowed'; }",
+            false,
+        );
+        assert!(res.is_err(), "expected OutOfFuel error");
+        let exc = rt.pending_exception;
+        assert!(
+            rt.format_display(exc).contains("OutOfFuel"),
+            "expected OutOfFuel, got {}",
+            rt.format_display(exc)
+        );
+
+        // 2. `external_cancel` (from another thread, e.g. `worker.terminate()`)
+        //    breaks out of a CPU-bound `while (true) {}` promptly.
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = std::sync::Arc::clone(&cancel);
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cancel_bg.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let mut rt2 = Box::new(Runtime::new());
+        rt2.external_cancel = Some(cancel);
+        let res2 = eval_script_source(&mut rt2, "let n = 0; while (true) { n++; }", false);
+        bg.join().unwrap();
+        assert!(res2.is_err(), "expected worker termination error");
+        let exc2 = rt2.pending_exception;
+        assert!(
+            rt2.format_display(exc2).contains("Worker terminated"),
+            "expected Worker terminated, got {}",
+            rt2.format_display(exc2)
+        );
+    }
+
+    #[test]
+    fn tenured_wasm_memory_grow_survives_minor_gc_and_reclaims_pages_on_unload() {
+        let mut rt = Box::new(Runtime::new());
+        let out = eval_script_source(
+            &mut rt,
+            r#"
+            const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+            // Tenure `mem` via heap churn, then grow and trigger minor GC.
+            let trash = [];
+            for (let i = 0; i < 4000; i++) trash.push({ i });
+            trash = null;
+            mem.grow(1);
+            const u8 = new Uint8Array(mem.buffer);
+            u8[65536] = 77;
+            let churn = [];
+            for (let i = 0; i < 4000; i++) churn.push({ k: i });
+            churn = null;
+            new Uint8Array(mem.buffer)[65536] + ':' + mem.buffer.byteLength;
+            "#,
+            false,
+        )
+        .unwrap_or_else(|_| {
+            let exc = rt.pending_exception;
+            panic!("JS threw: {}", rt.format_display(exc));
+        });
+        assert_eq!(rt.format_display(out), "77:131072");
+
+        // Repeatedly instantiate and drop 64 MiB Wasm modules (exceeding the 256 MiB
+        // per-thread Store cap if instances/memories leaked across GC cycles).
+        let wat_src = r#"(module (memory (export "mem") 1024) (func (export "id") (result i32) (i32.const 1)))"#;
+        let buf = wast::parser::ParseBuffer::new(wat_src).expect("parse WAT");
+        let mut ast = wast::parser::parse::<wast::Wat>(&buf).expect("parse WAT ast");
+        let wasm_bytes = ast.encode().expect("encode WAT");
+        let bytes_lit = wasm_bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        for iter in 0..6 {
+            let res = eval_script_source(
+                &mut rt,
+                &format!(
+                    "(() => {{ const m = new WebAssembly.Module(new Uint8Array([{bytes_lit}])); \
+                     const i = new WebAssembly.Instance(m); return i.exports.id(); }})()"
+                ),
+                false,
+            )
+            .unwrap_or_else(|_| {
+                let exc = rt.pending_exception;
+                panic!("iter {iter} leaked Wasm memory: {}", rt.format_display(exc));
+            });
+            assert_eq!(rt.format_display(res), "1");
+            rt.gc_collect();
+        }
+    }
 }

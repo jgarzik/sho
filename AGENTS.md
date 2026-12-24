@@ -37,8 +37,8 @@ Rules that are easy to miss:
     (`sho-http`); never duplicate ring, broker, SHCP, DOM, or HTTP/1.1
     constants/parsers across crates.
   - Zero `use super::*` in non-test code; use explicit minimal imports.
-  - Zero raw `.shadow.push(` calls outside `wasm/js/src/gc/` and
-    `wasm/js/src/runtime/mod.rs`; use `Runtime::root_push` / `ShadowScope`.
+  - Zero raw `.shadow.push(` calls outside `sho-js/src/gc/` and
+    `sho-js/src/runtime/mod.rs`; use `Runtime::root_push` / `ShadowScope`.
   - Every `unsafe` block and `unsafe impl` must carry an accurate
     `// SAFETY:` comment (`-D clippy::undocumented_unsafe_blocks`).
   - Keep non-generated, non-test source files focused and ideally under

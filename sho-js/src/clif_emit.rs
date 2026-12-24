@@ -130,9 +130,15 @@ pub fn compile_clif_module_cached(
         None
     };
 
+    let expected_exports = module
+        .funcs
+        .iter()
+        .filter(|f| !f.export_name.is_empty())
+        .count();
+
     if let (Some(c), Some(key)) = (cache, cache_key.as_ref())
         && let Some(bytes) = c.load(key)
-        && let Some(loaded) = deserialize_cached_native(&bytes)
+        && let Some(loaded) = deserialize_cached_native(&bytes, expected_exports)
     {
         return Ok(loaded);
     }
@@ -342,7 +348,10 @@ fn serialize_cached_native(
     out
 }
 
-fn deserialize_cached_native(bytes: &[u8]) -> Option<NativeCompiledModule> {
+fn deserialize_cached_native(
+    bytes: &[u8],
+    expected_exports: usize,
+) -> Option<NativeCompiledModule> {
     if bytes.len() < 20 || &bytes[0..4] != CACHE_ARTIFACT_MAGIC {
         return None;
     }
@@ -357,12 +366,23 @@ fn deserialize_cached_native(bytes: &[u8]) -> Option<NativeCompiledModule> {
         Some(u32::from_le_bytes(s.try_into().ok()?))
     };
     let n_exports = read_u32(&mut pos)? as usize;
+    if n_exports != expected_exports {
+        return None;
+    }
+    let exports_bytes = n_exports.checked_mul(4)?;
+    if bytes.len().saturating_sub(pos) < exports_bytes + 12 {
+        return None;
+    }
     let mut export_offsets = Vec::with_capacity(n_exports);
     for _ in 0..n_exports {
         export_offsets.push(CodeOffset(read_u32(&mut pos)? as usize));
     }
     let got_base = read_u32(&mut pos)? as usize;
     let n_got = read_u32(&mut pos)? as usize;
+    let got_ids_bytes = n_got.checked_mul(2)?;
+    if bytes.len().saturating_sub(pos) < got_ids_bytes + 4 {
+        return None;
+    }
     let mut got_rt_fns = Vec::with_capacity(n_got);
     for _ in 0..n_got {
         let id_bytes = bytes.get(pos..pos + 2)?;
@@ -370,11 +390,20 @@ fn deserialize_cached_native(bytes: &[u8]) -> Option<NativeCompiledModule> {
         got_rt_fns.push(u16::from_le_bytes(id_bytes.try_into().ok()?));
     }
     let code_len = read_u32(&mut pos)? as usize;
-    if bytes.len() != pos + code_len || code_len == 0 {
+    if bytes.len().checked_sub(pos) != Some(code_len) || code_len == 0 {
+        return None;
+    }
+    // Validate GOT bounds, 8-byte alignment, and disjointness from executable entry points.
+    if n_got > 0 && !got_base.is_multiple_of(8) {
+        return None;
+    }
+    let got_bytes = n_got.checked_mul(8)?;
+    let got_end = got_base.checked_add(got_bytes)?;
+    if got_base > code_len || got_end > code_len {
         return None;
     }
     for e in &export_offsets {
-        if e.0 >= code_len {
+        if e.0 >= got_base || e.0 >= code_len {
             return None;
         }
     }
@@ -1161,5 +1190,45 @@ fn emit_store(
     } else {
         let a = builder.ins().iadd_imm_u(addr, i64::from(offset));
         f(builder, flags, val, a, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snat_cache_deserializer_rejects_corrupt_counts_alignment_and_overlap() {
+        // 1. Huge `n_exports` on a truncated buffer must return None (no OOM).
+        let mut huge_exports = Vec::new();
+        huge_exports.extend_from_slice(CACHE_ARTIFACT_MAGIC);
+        huge_exports.extend_from_slice(&CACHE_ARTIFACT_VERSION.to_le_bytes());
+        huge_exports.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge_exports.extend_from_slice(&[0u8; 16]);
+        assert!(deserialize_cached_native(&huge_exports, 1).is_none());
+
+        // 2. Huge `n_got` on a truncated buffer must return None (no OOM).
+        let mut huge_got = Vec::new();
+        huge_got.extend_from_slice(CACHE_ARTIFACT_MAGIC);
+        huge_got.extend_from_slice(&CACHE_ARTIFACT_VERSION.to_le_bytes());
+        huge_got.extend_from_slice(&1u32.to_le_bytes()); // n_exports = 1
+        huge_got.extend_from_slice(&0u32.to_le_bytes()); // export[0] = 0
+        huge_got.extend_from_slice(&8u32.to_le_bytes()); // got_base = 8
+        huge_got.extend_from_slice(&u32::MAX.to_le_bytes()); // n_got = MAX
+        huge_got.extend_from_slice(&[0u8; 16]);
+        assert!(deserialize_cached_native(&huge_got, 1).is_none());
+
+        // 3. Misaligned `got_base` must be rejected.
+        let mut misaligned_got = serialize_cached_native(&[CodeOffset(0)], 5, &[0], &[0xC3; 16]);
+        assert!(deserialize_cached_native(&misaligned_got, 1).is_none());
+
+        // 4. `export_offset >= got_base` (entry overlapping GOT) must be rejected.
+        misaligned_got = serialize_cached_native(&[CodeOffset(8)], 8, &[0], &[0xC3; 16]);
+        assert!(deserialize_cached_native(&misaligned_got, 1).is_none());
+
+        // 5. Mismatched `expected_exports` must be rejected.
+        let valid = serialize_cached_native(&[CodeOffset(0)], 8, &[0], &[0xC3; 16]);
+        assert!(deserialize_cached_native(&valid, 2).is_none());
+        assert!(deserialize_cached_native(&valid, 1).is_some());
     }
 }

@@ -337,6 +337,7 @@ impl NativeNodeSession {
         rt.eval_compiler = Some(runtime_eval_hook);
         rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
         rt.max_memory_bytes = (cfg.max_memory_pages as usize).saturating_mul(65_536);
+        rt.fuel_remaining = cfg.fuel;
         rt.code_cache = cfg.code_cache;
         rt.external_cancel = Some(cancel_flag);
 

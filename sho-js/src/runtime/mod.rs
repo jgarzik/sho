@@ -9,6 +9,8 @@ mod ic;
 mod ops;
 mod promise;
 mod property;
+
+pub use classes::js_rt_loop_check;
 #[cfg(test)]
 mod tests;
 
@@ -303,54 +305,54 @@ impl Intrinsics {
 /// Complete sandboxed ECMAScript realm runtime.
 #[repr(C)]
 pub struct Runtime {
-    /// Kept at offset 0 (`sp` +0, `cap` +4, `ptr` +8) so compiled JS-to-WASM
+    /// Kept at offset 0 (`sp` +0, `cap` +4, `ptr` +8) so compiled JS
     /// functions inline shadow-stack frame bumps and pops directly off `P_RT`.
     pub shadow: ShadowStack,
-    /// Raw `wasm32` pointer to `self.script_ic_ptrs.as_ptr()` at offset 12
-    /// (`RT_OFF_IC_TABLE_PTR`), allowing compiled JS prologues to load their
-    /// script's `mono_ics` base address in two instructions.
+    /// Raw pointer to `self.script_ic_ptrs.as_ptr()` (`RT_OFF_IC_TABLE_PTR`),
+    /// allowing compiled JS prologues to load their script's `mono_ics` base
+    /// address in two instructions.
     pub fast_ic_ptrs: usize,
     /// Non-zero while `globalThis.Math` and all intrinsic `Math.*` methods
-    /// remain unmutated (offset 16 = `RT_OFF_FAST_MATH_VALID` on `wasm32`).
+    /// remain unmutated (`RT_OFF_FAST_MATH_VALID`).
     pub fast_math_valid: u32,
-    /// Active JS call nesting depth (offset 20 = `RT_OFF_CALL_DEPTH` on `wasm32`).
+    /// Active JS call nesting depth (`RT_OFF_CALL_DEPTH`).
     pub call_depth: u32,
     /// Non-zero whenever a constructor `new.target` frame is active
-    /// (offset 24 = `RT_OFF_FAST_CALL_DISABLED` on `wasm32`).
+    /// (`RT_OFF_FAST_CALL_DISABLED`).
     pub fast_call_disabled: u32,
-    /// Global object reference (offset 28 = `RT_OFF_GLOBAL_OBJ` on `wasm32`).
+    /// Global object reference (`RT_OFF_GLOBAL_OBJ`).
     pub global_obj: GcRef,
     /// Monotonic epoch bumped on prototype mutations, `setPrototypeOf`, and GC
     /// sweeps to invalidate prototype-chain and shape-transition property ICs
-    /// (offset 32 = `RT_OFF_PROTO_EPOCH` on `wasm32`).
+    /// (`RT_OFF_PROTO_EPOCH`).
     pub proto_epoch: u32,
     /// Holds `intrinsics.array_proto.0` while `Array.prototype` & `Object.prototype`
-    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 36 = `RT_OFF_FAST_ARRAY_PROTO`).
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (`RT_OFF_FAST_ARRAY_PROTO`).
     pub fast_array_proto: u32,
     /// Non-zero while `String.prototype` & `Object.prototype` remain unmutated
-    /// (offset 40 = `RT_OFF_FAST_STRING_VALID` on `wasm32`).
+    /// (`RT_OFF_FAST_STRING_VALID`).
     pub fast_string_valid: u32,
     /// Holds `intrinsics.map_proto.0` while `Map.prototype` & `Object.prototype`
-    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 44 = `RT_OFF_FAST_MAP_PROTO`).
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (`RT_OFF_FAST_MAP_PROTO`).
     pub fast_map_proto: u32,
     /// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
-    /// remain unmutated, else `FAST_BUILTIN_INVALID` (offset 48 = `RT_OFF_FAST_SET_PROTO`).
+    /// remain unmutated, else `FAST_BUILTIN_INVALID` (`RT_OFF_FAST_SET_PROTO`).
     pub fast_set_proto: u32,
     /// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
     /// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`
-    /// (offset 52 = `RT_OFF_FAST_PROMISE_PROTO`).
+    /// (`RT_OFF_FAST_PROMISE_PROTO`).
     pub fast_promise_proto: u32,
-    /// Raw `wasm32` pointer to `global_lex_cells.as_ptr()` (`0` during
-    /// `vm.runInContext`, offset 56 = `RT_OFF_GLOBAL_LEX_PTR`).
+    /// Raw pointer to `global_lex_cells.as_ptr()` (`0` during
+    /// `vm.runInContext`, `RT_OFF_GLOBAL_LEX_PTR`).
     pub global_lex_ptr: usize,
     /// Number of entries in `global_lex_cells` (`0` during `vm.runInContext`,
-    /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`).
+    /// `RT_OFF_GLOBAL_LEX_LEN`).
     pub global_lex_len: u32,
     /// Non-zero while `%TypedArray%.prototype`, typed-array prototypes, and
-    /// `Object.prototype` remain unmutated (offset 64 = `RT_OFF_FAST_TA_VALID`).
+    /// `Object.prototype` remain unmutated (`RT_OFF_FAST_TA_VALID`).
     pub fast_ta_valid: u32,
     /// GC-rooted `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID`
-    /// before installation, offset 68 = `RT_OFF_FAST_MATH_IMUL_FN`).
+    /// before installation, `RT_OFF_FAST_MATH_IMUL_FN`).
     pub fast_math_imul_fn: u32,
     /// Raw pointer to `self.script_fast_ok.as_ptr()` (`1` iff script
     /// is Tier-2 promoted or AOT).
@@ -509,6 +511,8 @@ pub struct Runtime {
     pub(crate) exiting: bool,
     /// Optional thread-safe cancellation flag (e.g., `worker.terminate()`).
     pub external_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Cooperative loop-iteration fuel budget (`u64::MAX` = unlimited; `--fuel`).
+    pub fuel_remaining: u64,
     /// Soft byte cap for ArrayBuffer / SharedArrayBuffer allocations (`--max-memory-mb`).
     pub max_memory_bytes: usize,
     /// Optional authenticated persistent disk code cache for native Cranelift Tier-2.
@@ -562,6 +566,7 @@ const _: () = {
     assert!(
         offset_of!(Runtime, script_fast_ok_ptr) == crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR as usize
     );
+    assert!(offset_of!(Runtime, func_table_ptr) == crate::gc::RT_OFF_FUNC_TABLE_PTR as usize);
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
     assert!(
         std::mem::size_of::<crate::gc::GlobalLexCell>()
@@ -1014,6 +1019,7 @@ impl Runtime {
             host_state: None,
             exiting: false,
             external_cancel: None,
+            fuel_remaining: u64::MAX,
             max_memory_bytes: usize::MAX,
             code_cache: None,
             vm_stack: Vec::new(),

@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use shoken::{
     Engine, ExternVal, FuncHandle, GlobalHandle, GlobalType, HostCaller, HostError, Imports,
-    InstanceConfig, Limits, LinkError, MemType, MemoryHandle, Module, Store, TableHandle,
-    TableType, Trap, Val, ValType,
+    InstanceConfig, InstanceId, Limits, LinkError, MemType, MemoryHandle, Module, Store,
+    TableHandle, TableType, Trap, Val, ValType,
 };
 
 fn trap_to_u32(t: &Trap) -> u32 {
@@ -38,11 +38,18 @@ struct NativeWasmTables {
     engine: Engine,
     next_id: u32,
     modules: HashMap<u32, Arc<Module>>,
+    instances_by_mod: HashMap<u32, Vec<InstanceId>>,
     memories: HashMap<u32, MemoryHandle>,
     tables: HashMap<u32, TableHandle>,
     globals: HashMap<u32, GlobalHandle>,
+    /// Resources freed while an owning instance had not yet been unloaded in the
+    /// same GC sweep / `Heap::drop`; retried whenever an instance is released.
+    pending_free_memories: Vec<MemoryHandle>,
+    pending_free_tables: Vec<TableHandle>,
+    pending_free_globals: Vec<GlobalHandle>,
     /// Slot 0 is reserved (null sentinel); slot `i >= 1` maps to `(FuncHandle, owning_mod_id)`.
     funcs: Vec<Option<(FuncHandle, u32)>>,
+    funcs_free: Vec<u32>,
     func_by_handle: HashMap<FuncHandle, u32>,
 }
 
@@ -52,10 +59,15 @@ impl NativeWasmTables {
             engine: Engine::new(),
             next_id: 1,
             modules: HashMap::new(),
+            instances_by_mod: HashMap::new(),
             memories: HashMap::new(),
             tables: HashMap::new(),
             globals: HashMap::new(),
+            pending_free_memories: Vec::new(),
+            pending_free_tables: Vec::new(),
+            pending_free_globals: Vec::new(),
             funcs: vec![None],
+            funcs_free: Vec::new(),
             func_by_handle: HashMap::new(),
         }
     }
@@ -70,10 +82,31 @@ impl NativeWasmTables {
         if let Some(&slot) = self.func_by_handle.get(&fh) {
             return slot;
         }
-        let slot = self.funcs.len() as u32;
-        self.funcs.push(Some((fh, mod_id)));
+        let slot = if let Some(free) = self.funcs_free.pop() {
+            self.funcs[free as usize] = Some((fh, mod_id));
+            free
+        } else {
+            let s = self.funcs.len() as u32;
+            self.funcs.push(Some((fh, mod_id)));
+            s
+        };
         self.func_by_handle.insert(fh, slot);
         slot
+    }
+
+    fn reclaim_funcs_for_mod(&mut self, mod_id: u32) {
+        if mod_id == 0 {
+            return;
+        }
+        for (idx, slot) in self.funcs.iter_mut().enumerate().skip(1) {
+            if let Some((fh, owner)) = *slot
+                && owner == mod_id
+            {
+                *slot = None;
+                self.func_by_handle.remove(&fh);
+                self.funcs_free.push(idx as u32);
+            }
+        }
     }
 
     fn register_memory(&mut self, mh: MemoryHandle) -> u32 {
@@ -233,10 +266,58 @@ pub fn host_module_compile(wasm: &[u8]) -> Result<u32, i32> {
     Ok(id)
 }
 
-pub fn host_module_unload(mod_id: u32) -> Result<(), i32> {
-    NATIVE_TABLES.with(|t| {
-        t.borrow_mut().modules.remove(&mod_id);
+fn drain_pending_resource_frees() {
+    let (mems, tabs, globs) = NATIVE_TABLES.with(|t| {
+        let mut tables = t.borrow_mut();
+        (
+            std::mem::take(&mut tables.pending_free_memories),
+            std::mem::take(&mut tables.pending_free_tables),
+            std::mem::take(&mut tables.pending_free_globals),
+        )
     });
+    if mems.is_empty() && tabs.is_empty() && globs.is_empty() {
+        return;
+    }
+    let (rem_mems, rem_tabs, rem_globs) = with_store(|store| {
+        let rm: Vec<MemoryHandle> = mems
+            .into_iter()
+            .filter(|&mh| !store.release_memory(mh))
+            .collect();
+        let rt: Vec<TableHandle> = tabs
+            .into_iter()
+            .filter(|&th| !store.release_table(th))
+            .collect();
+        let rg: Vec<GlobalHandle> = globs
+            .into_iter()
+            .filter(|&gh| !store.release_global(gh))
+            .collect();
+        (rm, rt, rg)
+    });
+    if !rem_mems.is_empty() || !rem_tabs.is_empty() || !rem_globs.is_empty() {
+        NATIVE_TABLES.with(|t| {
+            let mut tables = t.borrow_mut();
+            tables.pending_free_memories.extend(rem_mems);
+            tables.pending_free_tables.extend(rem_tabs);
+            tables.pending_free_globals.extend(rem_globs);
+        });
+    }
+}
+
+pub fn host_module_unload(mod_id: u32) -> Result<(), i32> {
+    let inst_ids = NATIVE_TABLES.with(|t| {
+        let mut tables = t.borrow_mut();
+        tables.modules.remove(&mod_id);
+        tables.reclaim_funcs_for_mod(mod_id);
+        tables.instances_by_mod.remove(&mod_id).unwrap_or_default()
+    });
+    if !inst_ids.is_empty() {
+        with_store(|store| {
+            for id in inst_ids {
+                store.release_instance(id);
+            }
+        });
+        drain_pending_resource_frees();
+    }
     Ok(())
 }
 
@@ -452,18 +533,24 @@ pub fn host_wasm_externref_live_ids() -> Result<Vec<u64>, i32> {
 pub fn host_wasm_res_free(kind: u64, res_id: u32) -> Result<(), i32> {
     match kind {
         1 => {
-            if let Some(mh) = NATIVE_TABLES.with(|t| t.borrow_mut().memories.remove(&res_id)) {
-                with_store(|store| store.release_memory(mh));
+            if let Some(mh) = NATIVE_TABLES.with(|t| t.borrow_mut().memories.remove(&res_id))
+                && !with_store(|store| store.release_memory(mh))
+            {
+                NATIVE_TABLES.with(|t| t.borrow_mut().pending_free_memories.push(mh));
             }
         }
         2 => {
-            if let Some(th) = NATIVE_TABLES.with(|t| t.borrow_mut().tables.remove(&res_id)) {
-                with_store(|store| store.release_table(th));
+            if let Some(th) = NATIVE_TABLES.with(|t| t.borrow_mut().tables.remove(&res_id))
+                && !with_store(|store| store.release_table(th))
+            {
+                NATIVE_TABLES.with(|t| t.borrow_mut().pending_free_tables.push(th));
             }
         }
         3 => {
-            if let Some(gh) = NATIVE_TABLES.with(|t| t.borrow_mut().globals.remove(&res_id)) {
-                with_store(|store| store.release_global(gh));
+            if let Some(gh) = NATIVE_TABLES.with(|t| t.borrow_mut().globals.remove(&res_id))
+                && !with_store(|store| store.release_global(gh))
+            {
+                NATIVE_TABLES.with(|t| t.borrow_mut().pending_free_globals.push(gh));
             }
         }
         _ => return Err(RING_EINVAL),
@@ -574,6 +661,11 @@ pub fn host_wasm_instantiate(
     let mut exports = Vec::with_capacity(raw_exports.len());
     NATIVE_TABLES.with(|t| {
         let mut tables = t.borrow_mut();
+        tables
+            .instances_by_mod
+            .entry(mod_id)
+            .or_default()
+            .push(inst_id);
         for (_name, ext) in raw_exports {
             let entry = match ext {
                 ExternVal::Func(fh) => HostWasmExport::FuncSlot(tables.register_func(fh, mod_id)),

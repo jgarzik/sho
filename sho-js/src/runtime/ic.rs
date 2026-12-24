@@ -648,7 +648,9 @@ impl super::Runtime {
             if let Some(Some(script)) = self.scripts.get_mut(sid as usize) {
                 script.tier2_pending = None;
                 script.clif_module = None;
-                if let Some((arena, offsets)) = outcome {
+                if let Some((arena, offsets)) = outcome
+                    && offsets.len() == script.export_slots.len()
+                {
                     if let Some(old) = script.native_code.replace(arena.clone()) {
                         script.retired_arenas.push(old);
                     }
@@ -676,6 +678,7 @@ impl super::Runtime {
             self.script_fast_ok[idx] = 0;
         }
         let removed = self.scripts.get_mut(idx).and_then(Option::take);
+        self.pending_tier2_scripts.retain(|&id| id != script_id);
         if let Some(ref script) = removed {
             for &slot in &script.export_slots {
                 self.free_func_table_slot(slot);
@@ -762,6 +765,7 @@ impl super::Runtime {
 
         let mut unloaded_unopt = 0u32;
         let mut slots_to_free: Vec<u32> = Vec::new();
+        let mut unloaded_sids: Vec<u32> = Vec::new();
         for (idx, slot) in self.scripts.iter_mut().enumerate() {
             let sid = idx as u32;
             if let Some(script) = slot
@@ -771,6 +775,7 @@ impl super::Runtime {
                     unloaded_unopt = unloaded_unopt.saturating_add(1);
                 }
                 slots_to_free.extend_from_slice(&script.export_slots);
+                unloaded_sids.push(sid);
                 *slot = None;
                 if idx < self.script_ic_ptrs.len() {
                     self.script_ic_ptrs[idx] = 0;
@@ -779,6 +784,10 @@ impl super::Runtime {
                     self.script_fast_ok[idx] = 0;
                 }
             }
+        }
+        if !unloaded_sids.is_empty() && !self.pending_tier2_scripts.is_empty() {
+            self.pending_tier2_scripts
+                .retain(|id| unloaded_sids.binary_search(id).is_err());
         }
         for slot in slots_to_free {
             self.free_func_table_slot(slot);
