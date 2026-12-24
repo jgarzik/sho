@@ -1,25 +1,23 @@
-//! Sandboxed headless browser page backed by a default-deny `shoken` domain
-//! linking `unicode`, `regexp`, `dom`, `html`, `css`, `font`, `layout`, and
-//! browser `js`, paired with an isolated host compositor (`image`, `raster`).
+//! Sandboxed headless browser page backed by a per-site `execve` child
+//! renderer process jailed with Linux x86-64 `seccomp-bpf` (running native
+//! `shomado-js` + `dom`/`html`/`css`/`font`/`layout`/`regexp`/`unicode`),
+//! paired with an isolated host WebAssembly compositor (`font`, `image`,
+//! `raster`).
 //!
-//! Every top-level navigation respawns a fresh isolated `shoken` domain on the
-//! page's `Kernel` while carrying over only host-side origin-partitioned
-//! cookies, Web Storage, and console sinks — guaranteeing complete JS realm,
-//! listener, global-binding, and DOM memory isolation between pages.
+//! Every top-level navigation kills the previous renderer process and spawns a
+//! brand-new `execve` child (fresh ASLR, empty env, zero leaked fds, strict
+//! `seccomp-bpf` allowlist) while carrying over only host-side
+//! origin-partitioned cookies, Web Storage, and console sinks.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use sho_abi::session::{REQ_BROWSER_HOST, SessionReply, decode_reply, frame_header};
-use shoken::{
-    CapTable, ChannelEndpoint, ChannelError, DomainHandle, DomainSpec, InstanceConfig, Kernel, Val,
-};
+use std::time::Duration;
 
 use crate::broker::{BrowserBrokerState, BrowserServiceBroker, ConsoleSink};
 use crate::compositor::{BG_TRANSPARENT, BG_WHITE, SCALE_ONE};
 use crate::cookies::CookieJar;
 use crate::http_client::{FetchRequest, HttpClient};
 use crate::json;
+use crate::renderer::RendererProcess;
 
 /// Maximum chained guest-initiated `location` navigations followed automatically.
 const MAX_GUEST_NAV_HOPS: usize = 5;
@@ -96,22 +94,21 @@ pub struct ScreenshotResult {
     pub height: u32,
 }
 
-/// Live headless browser page running inside a default-deny `shoken` domain.
+/// Live headless browser page backed by a per-site `seccomp-bpf` jailed
+/// renderer child process.
 pub struct BrowserPage {
-    kernel: Kernel,
     config: BrowserConfig,
-    handle: Option<DomainHandle>,
-    in_tx: Option<ChannelEndpoint>,
-    out_rx: Option<ChannelEndpoint>,
+    renderer: Option<RendererProcess>,
+    broker: BrowserServiceBroker,
     broker_state: Arc<BrowserBrokerState>,
     timeout: Duration,
     current_url: String,
 }
 
 impl BrowserPage {
-    /// Spawns a fresh default-deny browser domain linked with all 8 AOT-compiled
-    /// renderer modules (`unicode`, `regexp`, `dom`, `html`, `css`, `font`,
-    /// `layout`, `js`), backed by the isolated host compositor (`image`, `raster`).
+    /// Spawns a fresh `seccomp-bpf` jailed renderer child running native
+    /// `shomado-js` + DOM/HTML/CSS/layout/font, backed by the isolated host
+    /// WebAssembly compositor (`font`, `image`, `raster`).
     pub fn new(config: BrowserConfig) -> Result<Self, String> {
         let timeout = Duration::from_millis(config.timeout_ms.max(100));
         let cookies = Arc::new(Mutex::new(CookieJar::default()));
@@ -122,15 +119,13 @@ impl BrowserPage {
             config.user_agent.clone(),
         );
         let broker_state = BrowserBrokerState::new(http, config.initial_url.clone());
-        let kernel = Kernel::new(config.workers.max(1));
+        let broker = BrowserServiceBroker::new(Arc::clone(&broker_state));
         let initial_url = config.initial_url.clone();
 
         let mut page = Self {
-            kernel,
             config,
-            handle: None,
-            in_tx: None,
-            out_rx: None,
+            renderer: None,
+            broker,
             broker_state,
             timeout,
             current_url: initial_url.clone(),
@@ -139,82 +134,41 @@ impl BrowserPage {
         Ok(page)
     }
 
-    /// Tears down the active WASM domain and spawns a completely fresh
-    /// default-deny domain (clean JS realm, clean DOM/CSS/HTML linear memory)
-    /// bound to the shared host [`BrowserBrokerState`].
+    /// Kills the active renderer child process and `execve`s a brand-new
+    /// `seccomp-bpf` jailed renderer process (fresh ASLR, clean JS realm,
+    /// clean DOM/CSS/HTML state) bound to the shared host [`BrowserBrokerState`].
     fn spawn_fresh_domain(&mut self, initial_url: &str) -> Result<(), String> {
         self.shutdown_inner();
         self.broker_state.reset_visual();
         let _ = self.broker_state.take_pending_navigation();
         self.broker_state.set_active_url(initial_url.to_owned());
 
-        let (in_tx, in_rx) = self.kernel.create_channel(64, 16 * 1024 * 1024);
-        let (out_tx, out_rx) = self.kernel.create_channel(64, 16 * 1024 * 1024);
+        let mut proc = RendererProcess::spawn(self.config.fuel)?;
 
-        // Default-deny capability table: ZERO FS, proc, env, or raw-net caps.
-        let mut caps = CapTable::new();
-        caps.set_allow_log(true);
-        caps.set_allow_code_load(true);
-        let h_in = caps
-            .insert(in_rx)
-            .map_err(|e| format!("insert in_rx: {e:?}"))?;
-        let h_out = caps
-            .insert(out_tx)
-            .map_err(|e| format!("insert out_tx: {e:?}"))?;
-        let h_svc = caps
-            .insert_service(
-                BrowserServiceBroker::new(Arc::clone(&self.broker_state)),
-                16 * 1024 * 1024,
-                16 * 1024 * 1024,
-            )
-            .map_err(|e| format!("insert svc: {e:?}"))?;
-
-        let mut spec = DomainSpec::new(crate::js_browser::compiled_module(), "eval_ipc")
-            .with_linked_module("unicode", crate::unicode::compiled_module())
-            .with_linked_module("regexp", crate::regexp::compiled_module())
-            .with_linked_module("dom", crate::dom::compiled_module())
-            .with_linked_module("html", crate::html::compiled_module())
-            .with_linked_module("css", crate::css::compiled_module())
-            .with_linked_module("font", crate::font::compiled_module())
-            .with_linked_module("layout", crate::layout::compiled_module());
-        spec.caps = caps;
-        spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
-        spec.config = InstanceConfig {
-            max_memory_pages: 8192,
-            stack_bytes: 1 << 20,
-            fuel_budget: self
-                .config
-                .fuel
-                .unwrap_or(InstanceConfig::default().fuel_budget),
-            ..InstanceConfig::default()
-        };
-
-        let handle = self
-            .kernel
-            .spawn(spec)
-            .map_err(|e| format!("spawn browser domain: {e:?}"))?;
-
-        let svc_str = h_svc.raw().to_string();
         let vw_str = self.config.viewport_w.to_string();
         let vh_str = self.config.viewport_h.to_string();
-        let boot_frame = encode_browser_boot(&[
-            ("svc_call", &svc_str),
+        let boot_kv = encode_browser_boot_kv(&[
+            ("svc_call", "1"),
             ("url", initial_url),
             ("viewport_w", &vw_str),
             ("viewport_h", &vh_str),
             ("user_agent", &self.config.user_agent),
         ]);
+        proc.boot(&boot_kv, &mut self.broker, self.timeout)?;
 
-        self.handle = Some(handle);
-        self.in_tx = Some(in_tx);
-        self.out_rx = Some(out_rx);
+        self.renderer = Some(proc);
         self.current_url = initial_url.to_owned();
-
-        let boot_reply = self.send_frame(boot_frame)?;
-        if boot_reply != "ok" {
-            return Err(format!("browser boot failed: {boot_reply}"));
-        }
         Ok(())
+    }
+
+    /// Queries the jailed renderer child to verify `seccomp-bpf` blocks
+    /// `openat`, `socket`, and `fork` with `EPERM` and exposes zero host env.
+    pub fn probe_renderer_sandbox(&mut self) -> Result<String, String> {
+        let proc = self
+            .renderer
+            .as_mut()
+            .ok_or_else(|| "browser page already closed".to_owned())?;
+        proc.probe_sandbox(&mut self.broker, self.timeout)
     }
 
     /// Installs an optional real-time callback for guest `console.*` messages.
@@ -492,65 +446,16 @@ impl BrowserPage {
     }
 
     fn eval_raw(&mut self, script: &str) -> Result<String, String> {
-        self.send_frame(script.as_bytes().to_vec())
-    }
-
-    fn send_frame(&mut self, frame: Vec<u8>) -> Result<String, String> {
-        let tx = self
-            .in_tx
-            .as_ref()
+        let proc = self
+            .renderer
+            .as_mut()
             .ok_or_else(|| "browser page already closed".to_owned())?;
-        tx.send_host(frame)
-            .map_err(|e| format!("send to browser domain failed: {e:?}"))?;
-
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            let rx = self
-                .out_rx
-                .as_ref()
-                .ok_or_else(|| "browser page already closed".to_owned())?;
-            match rx.recv_host() {
-                Ok(raw) => {
-                    return match decode_reply(&raw) {
-                        Some(SessionReply::Value(s)) => Ok(s.to_owned()),
-                        Some(SessionReply::Error(e)) => Err(e.to_owned()),
-                        Some(SessionReply::Exit { body, .. }) => Ok(body.to_owned()),
-                        None => Ok(String::from_utf8_lossy(&raw).into_owned()),
-                    };
-                }
-                Err(ChannelError::Empty) => {
-                    if Instant::now() >= deadline {
-                        if let Some(handle) = &self.handle {
-                            handle.cancel();
-                        }
-                        self.shutdown_inner();
-                        return Err(format!(
-                            "browser script timed out after {} ms",
-                            self.timeout.as_millis()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(e) => {
-                    if let Some(handle) = self.handle.take() {
-                        let outcome = handle.join();
-                        return Err(format!(
-                            "browser domain terminated ({e:?}): {:?}",
-                            outcome.result
-                        ));
-                    }
-                    return Err(format!("browser channel closed: {e:?}"));
-                }
-            }
-        }
+        proc.eval(script, &mut self.broker, self.timeout)
     }
 
     fn shutdown_inner(&mut self) {
-        self.in_tx.take();
-        self.out_rx.take();
-        if let Some(handle) = self.handle.take() {
-            handle.cancel();
-            let _ = handle.join();
+        if let Some(mut proc) = self.renderer.take() {
+            proc.kill_and_reap();
         }
     }
 }
@@ -577,9 +482,8 @@ fn wrap_plain_text_as_html(text: &str) -> String {
     out
 }
 
-fn encode_browser_boot(pairs: &[(&str, &str)]) -> Vec<u8> {
+fn encode_browser_boot_kv(pairs: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&frame_header(REQ_BROWSER_HOST));
     for &(k, v) in pairs {
         out.extend_from_slice(&(k.len() as u32).to_le_bytes());
         out.extend_from_slice(k.as_bytes());
