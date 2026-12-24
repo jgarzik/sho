@@ -533,6 +533,15 @@ pub struct CodeArena {
     code_len: usize,
 }
 
+impl std::fmt::Debug for CodeArena {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeArena")
+            .field("base", &self.base())
+            .field("code_len", &self.code_len)
+            .finish()
+    }
+}
+
 // SAFETY: `MmapRegion` (published `PROT_READ | PROT_EXEC`), `WxSlabSlice`
 // (strictly immutable `Executable` slab slice), and `Static` (`'static` ELF
 // `.text`) are safe to move and execute concurrently across threads.

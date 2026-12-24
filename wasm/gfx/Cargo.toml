@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "sho-gfx"
 version = "0.1.0"

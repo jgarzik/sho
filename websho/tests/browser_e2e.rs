@@ -370,6 +370,19 @@ fn sandbox_default_deny_file_urls_opt_in_file_and_fuel_cap() {
         loop_err.contains("OutOfFuel") || loop_err.contains("terminated"),
         "unexpected fuel error: {loop_err}"
     );
+
+    // 4. Jailed renderer child enforces strict seccomp-bpf allowlist:
+    //    `openat("/etc/passwd")`, `socket(AF_INET, ...)`, and non-thread `fork`
+    //    all fail with EPERM and inherited host environment is empty.
+    let mut jail_page = BrowserPage::new(BrowserConfig::default()).expect("spawn jailed page");
+    let probe = jail_page
+        .probe_renderer_sandbox()
+        .expect("probe renderer seccomp sandbox");
+    assert_eq!(
+        probe, "openat=EPERM,socket=EPERM,fork=EPERM,env=0",
+        "unexpected renderer sandbox probe output: {probe}"
+    );
+    jail_page.close();
 }
 
 #[test]

@@ -1,6 +1,22 @@
 [workspace]
-members = [".", "shojs", "websho", "wasm/abi", "wasm/guest", "wasm/http"]
-exclude = ["wasm/css", "wasm/dom", "wasm/font", "wasm/gfx", "wasm/html", "wasm/image", "wasm/js", "wasm/layout", "wasm/raster", "wasm/regexp", "wasm/unicode", "wasm/wasi"]
+members = [
+    ".",
+    "sho-js",
+    "shojs",
+    "websho",
+    "wasm/abi",
+    "wasm/css",
+    "wasm/dom",
+    "wasm/font",
+    "wasm/gfx",
+    "wasm/guest",
+    "wasm/html",
+    "wasm/http",
+    "wasm/layout",
+    "wasm/regexp",
+    "wasm/unicode",
+]
+exclude = ["wasm/image", "wasm/raster", "wasm/wasi"]
 resolver = "3"
 
 [package]

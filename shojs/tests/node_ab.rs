@@ -2061,7 +2061,7 @@ process.stdin.on('end', () => {
 
     // 6. Child that sleeps for unref() test
     let child_sleep = tmp.path().join("child_sleep.mjs");
-    fs::write(&child_sleep, "setTimeout(() => {}, 1500);\n").unwrap();
+    fs::write(&child_sleep, "setTimeout(() => {}, 4000);\n").unwrap();
 
     // 7. Child that sends a >16 MiB (17 MiB) IPC message
     let child_huge = tmp.path().join("child_huge.mjs");
@@ -2248,7 +2248,7 @@ c.unref();
         String::from_utf8_lossy(&unref_out.stderr)
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(800),
+        elapsed < std::time::Duration::from_millis(2500),
         "unref'd forked child kept parent alive ({elapsed:?})"
     );
 

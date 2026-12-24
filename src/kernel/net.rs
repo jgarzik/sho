@@ -934,7 +934,7 @@ pub(super) fn map_net_sockopt(opt_id: u64) -> Option<(i32, i32)> {
     }
 }
 
-fn check_multicast_policy(policy: &NetPolicy, mcast_ip: IpAddr) -> bool {
+pub(super) fn check_multicast_policy(policy: &NetPolicy, mcast_ip: IpAddr) -> bool {
     if !policy.allow_udp {
         return false;
     }

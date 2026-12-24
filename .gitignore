@@ -1,6 +1,5 @@
 /target
 /wasm/abi/target
-/wasm/js/target
 /wasm/regexp/target
 /wasm/unicode/target
 /wasm/dom/target

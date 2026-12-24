@@ -263,9 +263,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
     match mode {
         RunMode::WitOnly { .. } => unreachable!(),
         RunMode::Test { paths } => {
-            let modules = builtins.resolve_js_modules()?;
             let opts = make_opts(build_node_argv("", &[]));
-            run_test_suite(modules, paths, cli.input_type, cli.test_concurrency, opts)
+            run_test_suite(paths, cli.input_type, cli.test_concurrency, opts)
         }
         RunMode::Check { entry } => {
             let path = Path::new(entry);
@@ -280,10 +279,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             let source = std::str::from_utf8(&bytes)
                 .map_err(|e| CliError::Io(format!("script is not valid UTF-8: {e}")))?;
             let abs_entry = fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path));
-            let modules = builtins.resolve_js_modules()?;
             let opts = make_opts(build_node_argv(&abs_entry.to_string_lossy(), &[]));
             check_js_syntax(
-                modules,
                 Some(&abs_entry),
                 input_type == InputType::Module,
                 source,
@@ -321,11 +318,10 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             is_module,
         } => {
             let opts = make_opts(build_node_argv("", cli.script_args()));
-            let modules = builtins.resolve_js_modules()?;
             if is_module {
-                run_js_module(modules, None, code, opts)
+                run_js_module(None, code, opts)
             } else {
-                run_js_script(modules, None, code, print_result, opts)
+                run_js_script(None, code, print_result, opts)
             }
         }
         RunMode::Stdin {
@@ -369,9 +365,8 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             )
         }
         RunMode::Repl => {
-            let modules = builtins.resolve_js_modules()?;
             let opts = make_opts(build_node_argv("", &[]));
-            run_repl(modules, opts)
+            run_repl(opts)
         }
     }
 }
@@ -384,33 +379,21 @@ mod tests {
     use std::time::Instant;
 
     use clap::Parser;
-    use shoken::{CapTable, DomainSpec, Kernel, Val};
+    use shoken::CapTable;
 
     use crate::cli::{
-        BuiltinRegistry, Cli, InputType, JsModules, detect_input_type,
-        extract_top_level_json_string,
+        BuiltinRegistry, Cli, InputType, detect_input_type, extract_top_level_json_string,
     };
     use crate::run;
     use crate::runner::{
         RunOptions, collect_relative_esm_graph, extract_relative_esm_specifiers, run_bytes,
-        run_repl_io,
+        run_js_script, run_repl_io,
     };
     use crate::sandbox::{SandboxPolicy, build_net_policy_from_rules};
     use crate::service::{self, HostServiceBroker};
 
-    fn test_modules() -> JsModules {
-        let cli = Cli::try_parse_from(["shojs"]).unwrap();
-        BuiltinRegistry::from_cli(&cli)
-            .resolve_js_modules()
-            .unwrap()
-    }
-
     #[test]
-    fn compiled_in_js_module_is_static_and_executes() {
-        let mods = test_modules();
-        assert!(mods.js.is_static());
-        assert!(mods.unicode.is_static());
-        assert!(mods.regexp.is_static());
+    fn compiled_in_wasi_builtin_is_static_and_native_js_executes() {
         let cli = Cli::try_parse_from(["shojs"]).unwrap();
         assert!(
             BuiltinRegistry::from_cli(&cli)
@@ -418,47 +401,30 @@ mod tests {
                 .unwrap()
                 .is_static()
         );
-        assert_eq!(mods.node_bundles.len(), 14);
-        for (id, loader, meta) in &mods.node_bundles {
-            let m = loader();
-            assert!(m.is_static(), "node_bundle_{id} must be static AOT");
-            assert!(meta.starts_with(b"SJSM"), "node_bundle_{id} meta magic");
-        }
 
-        let kernel = Kernel::new(1);
-        let (in_tx, in_rx) = kernel.create_channel(4, 64 * 1024);
-        let (out_tx, out_rx) = kernel.create_channel(4, 64 * 1024);
-
-        let mut caps = CapTable::new();
-        caps.set_allow_log(true);
-        caps.set_allow_code_load(true);
-        let h_in = caps.insert(in_rx).unwrap();
-        let h_out = caps.insert(out_tx).unwrap();
-
-        let mut spec = DomainSpec::new(mods.js, "eval_ipc")
-            .with_linked_module("unicode", mods.unicode)
-            .with_linked_module("regexp", mods.regexp);
-        spec.caps = caps;
-        spec.args = vec![Val::I32(h_in.raw() as i32), Val::I32(h_out.raw() as i32)];
-
-        let handle = kernel.spawn(spec).unwrap();
-        in_tx
-            .send_host(b"const f = (a, b) => a * b + 1; console.log('ok'); f(6, 7)".to_vec())
-            .unwrap();
-        drop(in_tx);
-
-        let outcome = handle.join();
-        assert!(
-            outcome.result.is_ok(),
-            "unexpected trap: {:?}",
-            outcome.result
-        );
-        assert_eq!(outcome.logs, vec!["ok".to_owned()]);
-        let reply = out_rx.recv_host().expect("js reply");
-        assert_eq!(
-            sho_abi::session::decode_reply(&reply),
-            Some(sho_abi::session::SessionReply::Value("43"))
-        );
+        let policy = SandboxPolicy::default();
+        let code = run_js_script(
+            None,
+            "const f = (a, b) => a * b + 1; if (f(6, 7) !== 43) process.exit(9);",
+            false,
+            RunOptions {
+                fuel: u64::MAX,
+                max_memory_pages: crate::cli::DEFAULT_MAX_MEMORY_PAGES,
+                workers: 1,
+                policy: &policy,
+                argv: vec!["shojs".into()],
+                exec_argv: &[],
+                conditions: &[],
+                preloads: &[],
+                code_cache: None,
+                no_osr: false,
+                no_strip_types: false,
+                test_name_pattern: None,
+                wasi_dirs: &[],
+            },
+        )
+        .expect("native js script");
+        assert_eq!(code, 0);
     }
 
     #[test]
@@ -506,19 +472,19 @@ mod tests {
             "shojs",
             "--no-builtins",
             "--builtin",
-            "js=/tmp/custom.wasm",
+            "wasi=/tmp/custom.wasm",
             "-p",
             "1",
         ])
         .unwrap();
         assert!(cli.no_builtins);
         assert_eq!(cli.builtin.len(), 1);
-        assert_eq!(cli.builtin[0].name, "js");
+        assert_eq!(cli.builtin[0].name, "wasi");
         assert_eq!(cli.builtin[0].path, PathBuf::from("/tmp/custom.wasm"));
 
         assert!(Cli::try_parse_from(["shojs", "--no-builtin", "nonexistent"]).is_err());
         assert!(Cli::try_parse_from(["shojs", "--builtin", "nonexistent=/tmp/x.wasm"]).is_err());
-        assert!(Cli::try_parse_from(["shojs", "--builtin", "js"]).is_err());
+        assert!(Cli::try_parse_from(["shojs", "--builtin", "wasi"]).is_err());
         assert!(Cli::try_parse_from(["shojs", "--workers", "0"]).is_err());
     }
 
@@ -681,29 +647,21 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_respects_no_builtins_and_no_builtin_js() {
+    fn builtin_registry_respects_no_builtins_and_no_builtin_wasi() {
         let cli_all = Cli::try_parse_from(["shojs", "--no-builtins"]).unwrap();
         let reg_all = BuiltinRegistry::from_cli(&cli_all);
-        let Err(err) = reg_all.resolve("js") else {
-            panic!("expected js builtin to be disabled");
+        let Err(err) = reg_all.resolve("wasi") else {
+            panic!("expected wasi builtin to be disabled");
         };
         assert!(err.to_string().contains("disabled"), "got: {err}");
 
-        let cli_one = Cli::try_parse_from(["shojs", "--no-builtin", "js"]).unwrap();
+        let cli_one = Cli::try_parse_from(["shojs", "--no-builtin", "wasi"]).unwrap();
         let reg_one = BuiltinRegistry::from_cli(&cli_one);
-        assert!(reg_one.resolve("js").is_err());
-        assert!(reg_one.resolve("regexp").unwrap().is_static());
-
-        let cli_rx = Cli::try_parse_from(["shojs", "--no-builtin", "regexp"]).unwrap();
-        let reg_rx = BuiltinRegistry::from_cli(&cli_rx);
-        assert!(reg_rx.resolve("regexp").is_err());
-        assert!(reg_rx.resolve("js").unwrap().is_static());
+        assert!(reg_one.resolve("wasi").is_err());
 
         let cli_def = Cli::try_parse_from(["shojs"]).unwrap();
         let reg_def = BuiltinRegistry::from_cli(&cli_def);
-        assert!(reg_def.resolve("js").unwrap().is_static());
-        assert!(reg_def.resolve("regexp").unwrap().is_static());
-        assert!(reg_def.resolve("unicode").unwrap().is_static());
+        assert!(reg_def.resolve("wasi").unwrap().is_static());
     }
 
     #[test]
@@ -742,7 +700,6 @@ mod tests {
         let mut err = Vec::new();
         let policy = SandboxPolicy::default();
         let code = run_repl_io(
-            test_modules(),
             &input[..],
             Arc::clone(&out),
             &mut err,
@@ -783,7 +740,6 @@ mod tests {
         let mut err = Vec::new();
         let policy = SandboxPolicy::default();
         let code = run_repl_io(
-            test_modules(),
             input.as_bytes(),
             Arc::clone(&out),
             &mut err,

@@ -19,10 +19,18 @@ pub mod aot;
 pub mod binary;
 pub(crate) mod cache;
 pub mod component;
+pub mod jit;
 #[doc(hidden)]
 pub mod types;
 pub(crate) mod validate;
 pub mod wit;
+
+/// Linux 6.6+ `io_uring` proactor ring primitives exposed for native hosts
+/// (`shojs`) reusing `shoken`'s single-issuer ring driver.
+pub mod io_uring {
+    pub use crate::io::OpenHow;
+    pub use crate::uring::{IoUring, IoUringCqe, IoUringFd, KernelTimespec, RingFull};
+}
 
 /// Guest-facing `sho.ring_enter` ABI opcodes, flags, status codes, and wire
 /// layouts re-exported from the single-source-of-truth `sho-abi` crate.
@@ -60,7 +68,7 @@ pub use ipc::{
 };
 pub use kernel::{
     CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel,
-    LogSink, PrecompiledModule, RingError, Sqe,
+    LogSink, NativeRing, NativeRingCancelHandle, NativeSqe, PrecompiledModule, RingError, Sqe,
 };
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,

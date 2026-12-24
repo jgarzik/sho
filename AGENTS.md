@@ -26,8 +26,9 @@ Rules that are easy to miss:
 - Pin Cargo dependencies to major versions only.
 - Do not hyper-split the core engine into many small crates, and do not extract
   native engine/kernel primitives into guest WASM unnecessarily. Keep the
-  native engine in `shoken`, CLI/app binaries in their app crates (`shojs`,
-  `websho`), and modular guest `.wasm` components under `wasm/<name>`.
+  native WASM/IO engine in `shoken`, the native x86-64-v3 JS engine in
+  `sho-js`, CLI/app binaries in their app crates (`shojs`, `websho`), and
+  modular guest `.wasm` components under `wasm/<name>`.
 - An unimplemented WebAssembly instruction or proposal must fail explicitly,
   never act as a no-op.
 - Always delete dead code. Never hide obsolete code behind conditional
@@ -37,8 +38,8 @@ Rules that are easy to miss:
     (`sho-http`); never duplicate ring, broker, SHCP, DOM, or HTTP/1.1
     constants/parsers across crates.
   - Zero `use super::*` in non-test code; use explicit minimal imports.
-  - Zero raw `.shadow.push(` calls outside `wasm/js/src/gc/` and
-    `wasm/js/src/runtime/mod.rs`; use `Runtime::root_push` / `ShadowScope`.
+  - Zero raw `.shadow.push(` calls outside `sho-js/src/gc/` and
+    `sho-js/src/runtime/mod.rs`; use `Runtime::root_push` / `ShadowScope`.
   - Every `unsafe` block and `unsafe impl` must carry an accurate
     `// SAFETY:` comment (`-D clippy::undocumented_unsafe_blocks`).
   - Keep non-generated, non-test source files focused and ideally under

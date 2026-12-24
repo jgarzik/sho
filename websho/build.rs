@@ -44,7 +44,6 @@ fn build_and_emit_builtin(
     out_dir: &Path,
     cargo: &str,
     rel_dir: &str,
-    features: Option<&str>,
     wasm_filename: &str,
     builtin_name: &str,
 ) {
@@ -66,9 +65,6 @@ fn build_and_emit_builtin(
         .env("CARGO_TARGET_DIR", &wasm_target_dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
-    if let Some(feat) = features {
-        cmd.args(["--features", feat]);
-    }
 
     let status = cmd
         .status()
@@ -90,10 +86,10 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
 
-    // Track shared ABI/contract crates and bundled fonts that guest modules depend on.
+    // Track shared ABI/contract crates and bundled fonts used by the isolated
+    // WebAssembly compositor (`font`, `image`, `raster`).
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/abi");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/guest");
-    let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/http");
     let _ = emit_rerun_for_crate(&manifest_dir, "../wasm/gfx");
     let fonts_dir = manifest_dir
         .join("../wasm/font/fonts")
@@ -105,53 +101,7 @@ fn main() {
         &manifest_dir,
         &out_dir,
         &cargo,
-        "../wasm/unicode",
-        None,
-        "shomado_unicode.wasm",
-        "unicode",
-    );
-    build_and_emit_builtin(
-        &manifest_dir,
-        &out_dir,
-        &cargo,
-        "../wasm/regexp",
-        None,
-        "shomado_regexp.wasm",
-        "regexp",
-    );
-    build_and_emit_builtin(
-        &manifest_dir,
-        &out_dir,
-        &cargo,
-        "../wasm/dom",
-        None,
-        "shomado_dom.wasm",
-        "dom",
-    );
-    build_and_emit_builtin(
-        &manifest_dir,
-        &out_dir,
-        &cargo,
-        "../wasm/html",
-        None,
-        "shomado_html.wasm",
-        "html",
-    );
-    build_and_emit_builtin(
-        &manifest_dir,
-        &out_dir,
-        &cargo,
-        "../wasm/css",
-        None,
-        "shomado_css.wasm",
-        "css",
-    );
-    build_and_emit_builtin(
-        &manifest_dir,
-        &out_dir,
-        &cargo,
         "../wasm/font",
-        None,
         "shomado_font.wasm",
         "font",
     );
@@ -160,7 +110,6 @@ fn main() {
         &out_dir,
         &cargo,
         "../wasm/image",
-        None,
         "shomado_image.wasm",
         "image",
     );
@@ -168,27 +117,8 @@ fn main() {
         &manifest_dir,
         &out_dir,
         &cargo,
-        "../wasm/layout",
-        None,
-        "shomado_layout.wasm",
-        "layout",
-    );
-    build_and_emit_builtin(
-        &manifest_dir,
-        &out_dir,
-        &cargo,
         "../wasm/raster",
-        None,
         "shomado_raster.wasm",
         "raster",
-    );
-    build_and_emit_builtin(
-        &manifest_dir,
-        &out_dir,
-        &cargo,
-        "../wasm/js",
-        Some("browser"),
-        "shomado_js.wasm",
-        "js_browser",
     );
 }

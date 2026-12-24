@@ -81,7 +81,7 @@ pub(crate) const FS_STAT_RECORD_BYTES: usize = 88;
 /// Linux `struct open_how` (exact 24-byte ABI layout from `linux/openat2.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct OpenHow {
+pub struct OpenHow {
     pub flags: u64,
     pub mode: u64,
     pub resolve: u64,

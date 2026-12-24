@@ -1,6 +1,13 @@
 {
   "max_soft_lines": 2000,
   "files": {
+    "sho-js/src/abi.rs": 3297,
+    "sho-js/src/compiler/mod.rs": 3587,
+    "sho-js/src/intl.rs": 4326,
+    "sho-js/src/runtime/property.rs": 2806,
+    "sho-js/src/temporal.rs": 4829,
+    "sho-js/src/typed_array.rs": 2932,
+    "sho-js/src/wasm_api.rs": 2809,
     "src/binary.rs": 3029,
     "src/compile/func.rs": 2733,
     "src/component.rs": 2540,
@@ -8,13 +15,6 @@
     "src/runtime/store.rs": 2230,
     "src/validate.rs": 3239,
     "wasm/html/src/tree.rs": 2029,
-    "wasm/js/src/abi.rs": 3457,
-    "wasm/js/src/compiler/mod.rs": 3663,
-    "wasm/js/src/intl.rs": 4326,
-    "wasm/js/src/runtime/property.rs": 2806,
-    "wasm/js/src/temporal.rs": 4829,
-    "wasm/js/src/typed_array.rs": 2932,
-    "wasm/js/src/wasm_api.rs": 2848,
     "wasm/regexp/src/parser.rs": 2109,
     "wasm/wasi/src/canon.rs": 2405,
     "wasm/wasi/src/component.rs": 2667

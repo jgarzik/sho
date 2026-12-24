@@ -1,9 +1,9 @@
-//! Domain-isolated multi-file `--test` runner and `-c`/`--check` syntax checker.
+//! Isolated multi-file `--test` runner and `-c`/`--check` syntax checker.
 //!
-//! Runs every discovered test file inside its own isolated `shoken` `NodeDomain`
-//! on one shared SMP `Kernel` with dedicated per-domain stdout/stderr pipes
-//! (zero fork/exec overhead, no interleaved output, full isolation of
-//! `process.exit`, globals, and capabilities).
+//! Runs every discovered test file inside its own isolated native `shomado-js`
+//! runtime with a dedicated single-issuer `io_uring` ring and per-test
+//! stdout/stderr pipes (zero fork/exec overhead, no interleaved output, full
+//! isolation of `process.exit`, globals, and capabilities).
 
 use std::fs;
 use std::io::Read;
@@ -13,32 +13,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use shoken::Kernel;
-
-use crate::cli::{CliError, InputType, JsModules, build_node_argv, detect_input_type};
+use crate::cli::{CliError, InputType, build_node_argv, detect_input_type};
 use crate::runner::{
-    BootOutcome, GuestReply, NodeDomain, NodeDomainConfig, RunOptions, collect_relative_esm_graph,
-    decode_guest_reply, default_log_sink, encode_eval_script_frame, encode_register_module_frame,
-    encode_run_module_frame, parse_guest_reply, validate_module_spec, write_stdout_line,
+    BootParams, NativeNodeSession, NativeSessionConfig, RunOptions, collect_relative_esm_graph,
+    default_log_sink, outcome_to_exit_code, validate_module_spec, write_stdout_line,
 };
 use crate::sandbox::normalize_lexical_path;
-
-fn encode_check_syntax_frame(is_module: bool, path: &str, source: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(7 + path.len() + source.len());
-    out.extend_from_slice(&sho_abi::session::frame_header(
-        sho_abi::session::REQ_CHECK_SYNTAX,
-    ));
-    out.push(u8::from(is_module));
-    out.extend_from_slice(&(path.len() as u32).to_le_bytes());
-    out.extend_from_slice(path.as_bytes());
-    out.extend_from_slice(source.as_bytes());
-    out
-}
 
 /// Performs a parse-only syntax check (including erasable TypeScript stripping
 /// for `.ts`/`.mts`/`.cts` unless `--no-strip-types`) without executing code.
 pub(crate) fn check_js_syntax(
-    modules: JsModules,
     path: Option<&Path>,
     is_module: bool,
     source: &str,
@@ -47,11 +31,7 @@ pub(crate) fn check_js_syntax(
     let path_str = path
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let frame = encode_check_syntax_frame(is_module, &path_str, source);
-    let kernel = Arc::new(Kernel::new(1));
-    let domain = NodeDomain::spawn(NodeDomainConfig {
-        kernel,
-        modules,
+    let mut session = NativeNodeSession::new(NativeSessionConfig {
         policy: opts.policy,
         fuel: opts.fuel,
         max_memory_pages: opts.max_memory_pages,
@@ -60,11 +40,7 @@ pub(crate) fn check_js_syntax(
         cwd_override: None,
         attach_stdio: false,
         stdio_override: None,
-        in_slots: 4,
-        in_max_msg: frame.len().max(128 * 1024),
-        out_slots: 4,
         log_sink: default_log_sink(),
-        unlimited_logs: false,
         conditions: opts.conditions.to_vec(),
         active_workers: Arc::new(AtomicUsize::new(0)),
         worker_parent_channels: None,
@@ -74,34 +50,21 @@ pub(crate) fn check_js_syntax(
         test_name_pattern: None,
     })?;
 
-    match domain.boot(
-        opts.conditions,
-        &[],
-        path.and_then(Path::to_str),
-        "check",
-        false,
-    )? {
-        BootOutcome::Ready => {}
-        BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
-        BootOutcome::ChannelClosed => {
-            return domain.finish_with_trap_check(Err(CliError::Runtime(
-                "guest domain exited unexpectedly during syntax check bootstrap".to_owned(),
-            )));
-        }
+    if let Some(early) = session.boot(&BootParams {
+        worker_id: 0,
+        worker_data: None,
+        conditions: opts.conditions,
+        preloads: &[],
+        entry_path: path.and_then(Path::to_str),
+        mode: "check",
+        print_result: false,
+    }) {
+        return outcome_to_exit_code(early, false);
     }
 
-    domain.send(frame)?;
-    let (outcome, out_rx) = domain.finish();
-    match outcome.result {
-        Ok(_) => match out_rx.recv_host() {
-            Ok(reply) => match parse_guest_reply(&reply) {
-                GuestReply::Error(err) => Err(CliError::Guest(err)),
-                GuestReply::Exit { code, .. } => Ok((code & 0xff) as u8),
-                GuestReply::Value(_) => Ok(0),
-            },
-            Err(_) => Ok(0),
-        },
-        Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
+    match session.check_syntax(is_module, &path_str, source) {
+        Ok(()) => Ok(0),
+        Err(msg) => Err(CliError::Guest(msg)),
     }
 }
 
@@ -198,8 +161,6 @@ struct TestFileOutcome {
 }
 
 fn run_single_test_file(
-    kernel: Arc<Kernel>,
-    modules: JsModules,
     file_path: &Path,
     explicit_type: Option<InputType>,
     opts: &RunOptions<'_>,
@@ -267,7 +228,7 @@ fn run_single_test_file(
         });
 
         let mut bundle = Vec::new();
-        let (in_slots, in_max_msg) = if is_module {
+        if is_module {
             if let Err(e) = validate_module_spec(&entry_spec) {
                 return Err((e, String::new(), String::new()));
             }
@@ -275,21 +236,9 @@ fn run_single_test_file(
             if opts.policy.deny_fs || !opts.policy.allow_read.is_empty() {
                 collect_relative_esm_graph(&abs_path, source, opts.policy, &mut bundle);
             }
-            let max_msg = bundle
-                .iter()
-                .map(|(k, v)| k.len() + v.len() + 16)
-                .max()
-                .unwrap_or(128 * 1024)
-                .max(128 * 1024);
-            (bundle.len() + 8, max_msg)
-        } else {
-            let frame_len = source.len() + 16;
-            (8, frame_len.max(128 * 1024))
-        };
+        }
 
-        let domain = NodeDomain::spawn(NodeDomainConfig {
-            kernel,
-            modules,
+        let mut session = NativeNodeSession::new(NativeSessionConfig {
             policy: opts.policy,
             fuel: opts.fuel,
             max_memory_pages: opts.max_memory_pages,
@@ -298,11 +247,7 @@ fn run_single_test_file(
             cwd_override: None,
             attach_stdio: true,
             stdio_override: Some((out_pipe_tx.as_raw_fd(), err_pipe_tx.as_raw_fd())),
-            in_slots,
-            in_max_msg,
-            out_slots: in_slots,
             log_sink,
-            unlimited_logs: true,
             conditions: opts.conditions.to_vec(),
             active_workers: Arc::new(AtomicUsize::new(0)),
             worker_parent_channels: None,
@@ -314,11 +259,11 @@ fn run_single_test_file(
         .map_err(|e| (e, String::new(), String::new()))?;
 
         // Drop host copies of write ends immediately so pipe readers see EOF
-        // as soon as the guest domain closes its duplicated descriptors.
+        // as soon as the session closes its duplicated descriptors.
         drop(out_pipe_tx);
         drop(err_pipe_tx);
 
-        // Drain stdout/stderr pipes concurrently so large outputs never block the domain.
+        // Drain stdout/stderr pipes concurrently so large outputs never block the session.
         let mut pipe_stdout = String::new();
         let mut pipe_stderr = String::new();
         let run_res: Result<u8, CliError> = std::thread::scope(|s| {
@@ -335,58 +280,30 @@ fn run_single_test_file(
 
             let exec_res = (|| -> Result<u8, CliError> {
                 let mode = if is_module { "module" } else { "commonjs" };
-                match domain.boot(
-                    opts.conditions,
-                    opts.preloads,
-                    Some(&entry_spec),
+                if let Some(early) = session.boot(&BootParams {
+                    worker_id: 0,
+                    worker_data: None,
+                    conditions: opts.conditions,
+                    preloads: opts.preloads,
+                    entry_path: Some(&entry_spec),
                     mode,
-                    false,
-                )? {
-                    BootOutcome::Ready => {}
-                    BootOutcome::EarlyExit(early) => return domain.finish_with_trap_check(early),
-                    BootOutcome::ChannelClosed => {
-                        return domain.finish_with_trap_check(Err(CliError::Runtime(
-                            "guest domain exited unexpectedly during bootstrap".to_owned(),
-                        )));
-                    }
+                    print_result: false,
+                }) {
+                    return outcome_to_exit_code(early, false);
                 }
-                if is_module {
+                let outcome = if is_module {
                     for (mod_spec, mod_src) in &bundle {
-                        domain.send(encode_register_module_frame(mod_spec, mod_src))?;
-                        match domain.recv() {
-                            Ok(reply) => match parse_guest_reply(&reply) {
-                                GuestReply::Exit { code, .. } => {
-                                    return domain.finish_with_trap_check(Ok((code & 0xff) as u8));
-                                }
-                                GuestReply::Error(err) => {
-                                    return domain
-                                        .finish_with_trap_check(Err(CliError::Guest(err)));
-                                }
-                                GuestReply::Value(_) => {}
-                            },
-                            Err(_) => {
-                                return domain.finish_with_trap_check(Err(CliError::Runtime(
-                                    "guest domain exited while registering ES module".to_owned(),
-                                )));
-                            }
-                        }
+                        session.register_module(mod_spec, mod_src);
                     }
-                    domain.send(encode_run_module_frame(&entry_spec))?;
+                    session.run_module(&entry_spec)
                 } else {
-                    domain.send(encode_eval_script_frame(source))?;
-                }
-                let (outcome, out_rx) = domain.finish();
-                match outcome.result {
-                    Ok(_) => {
-                        if let Ok(reply) = out_rx.recv_host() {
-                            decode_guest_reply(&reply, false)
-                        } else {
-                            Ok(0)
-                        }
-                    }
-                    Err(trap) => Err(CliError::Runtime(format!("error: {trap}"))),
-                }
+                    session.eval_script(source)
+                };
+                outcome_to_exit_code(outcome, false)
             })();
+
+            // Drop session before joining pipe readers so duplicated stdout/stderr fds close!
+            drop(session);
 
             pipe_stdout = out_reader.join().unwrap_or_default();
             pipe_stderr = err_reader.join().unwrap_or_default();
@@ -422,10 +339,9 @@ fn run_single_test_file(
     }
 }
 
-/// Runs discovered test files in isolated per-file `shoken` domains on a single
-/// shared SMP `Kernel`, emitting deterministic TAP v13 output.
+/// Runs discovered test files in isolated per-file native `shomado-js`
+/// runtimes, emitting deterministic TAP v13 output.
 pub(crate) fn run_test_suite(
-    modules: JsModules,
     paths: &[String],
     explicit_type: Option<InputType>,
     concurrency_override: Option<usize>,
@@ -455,7 +371,6 @@ pub(crate) fn run_test_suite(
         .unwrap_or(fallback_conc)
         .min(files.len())
         .max(1);
-    let kernel = Arc::new(Kernel::new(concurrency));
 
     let next_idx = AtomicUsize::new(0);
     let results: Vec<Mutex<Option<TestFileOutcome>>> =
@@ -463,8 +378,6 @@ pub(crate) fn run_test_suite(
 
     std::thread::scope(|s| {
         for _ in 0..concurrency {
-            let kernel = Arc::clone(&kernel);
-            let modules = modules.clone();
             let files = &files;
             let results = &results;
             let next_idx = &next_idx;
@@ -475,13 +388,7 @@ pub(crate) fn run_test_suite(
                     if idx >= files.len() {
                         break;
                     }
-                    let outcome = run_single_test_file(
-                        Arc::clone(&kernel),
-                        modules.clone(),
-                        &files[idx],
-                        explicit_type,
-                        opts,
-                    );
+                    let outcome = run_single_test_file(&files[idx], explicit_type, opts);
                     if let Ok(mut slot) = results[idx].lock() {
                         *slot = Some(outcome);
                     }

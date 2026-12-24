@@ -124,52 +124,57 @@ fn raw_wasm_auto_detection_from_file_and_stdin_and_builtin_disable_controls() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "[I32(42)]\n");
 
-    // `--no-builtins` and `--no-builtin js` prevent autoloading compiled-in `js`.
+    // Native JS runs without any `.wasm` builtins even under `--no-builtins`.
+    let out = run_shojs(&["--no-builtins", "-p", "1+1"], None);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "2\n");
+
+    // Minimal WASI preview1 module importing `wasi_snapshot_preview1.proc_exit`.
+    let wasi_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+        0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00, // type 0: (i32) -> ()
+        0x02, 0x24, 0x01, // import section: 1 import
+        0x16, b'w', b'a', b's', b'i', b'_', b's', b'n', b'a', b'p', b's', b'h', b'o', b't', b'_',
+        b'p', b'r', b'e', b'v', b'i', b'e', b'w', b'1', 0x09, b'p', b'r', b'o', b'c', b'_', b'e',
+        b'x', b'i', b't', 0x00, 0x00,
+    ];
+    let wasi_path = tmp.path().join("sample_wasi.wasm");
+    fs::write(&wasi_path, wasi_wasm).unwrap();
+
+    // `--no-builtins` and `--no-builtin wasi` prevent autoloading compiled-in `wasi`.
     for flags in [
-        &["--no-builtins", "-p", "1+1"][..],
-        &["--no-builtin", "js", "-p", "1+1"][..],
+        &["--no-builtins", wasi_path.to_str().unwrap()][..],
+        &["--no-builtin", "wasi", wasi_path.to_str().unwrap()][..],
     ] {
         let out = run_shojs(flags, None);
         assert!(!out.status.success());
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
-            stderr.contains("compiled-in module `js` is disabled"),
+            stderr.contains("compiled-in module `wasi` is disabled"),
             "got stderr: {stderr}"
         );
     }
 
-    // `--no-builtins --builtin js=<path>` loads an external module instead of compiled-in `js`
-    // (using a missing path proves `--builtin` is consulted rather than the compiled-in ELF).
-    let missing_js = tmp.path().join("missing_js.wasm");
-    let override_arg = format!("js={}", missing_js.display());
+    // `--no-builtins --builtin wasi=<path>` consults the override path.
+    let missing_wasi = tmp.path().join("missing_wasi.wasm");
+    let override_arg = format!("wasi={}", missing_wasi.display());
     let out = run_shojs(
-        &["--no-builtins", "--builtin", &override_arg, "-p", "1+1"],
+        &[
+            "--no-builtins",
+            "--builtin",
+            &override_arg,
+            wasi_path.to_str().unwrap(),
+        ],
         None,
     );
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("failed to read builtin `js`"),
-        "got stderr: {stderr}"
-    );
-
-    // `--no-builtin regexp` disables the compiled-in `regexp` library module.
-    let out = run_shojs(&["--no-builtin", "regexp", "-p", "1+1"], None);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("compiled-in module `regexp` is disabled"),
-        "got stderr: {stderr}"
-    );
-
-    // `--builtin regexp=<path>` consults the override path.
-    let missing_rx = tmp.path().join("missing_regexp.wasm");
-    let rx_override = format!("regexp={}", missing_rx.display());
-    let out = run_shojs(&["--builtin", &rx_override, "-p", "1+1"], None);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("failed to read builtin `regexp`"),
+        stderr.contains("failed to read builtin `wasi`"),
         "got stderr: {stderr}"
     );
 }

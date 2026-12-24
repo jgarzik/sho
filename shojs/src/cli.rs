@@ -10,17 +10,10 @@ use std::sync::Arc;
 use clap::{ArgAction, Parser, ValueEnum};
 use shoken::{Engine, Module};
 
-shoken::include_builtin!(js);
-shoken::include_builtin!(regexp);
-shoken::include_builtin!(unicode);
 shoken::include_builtin!(wasi);
 
-pub(crate) type PrecompiledNodeBundle = (u32, fn() -> Arc<Module>, &'static [u8]);
-
-include!(concat!(env!("OUT_DIR"), "/node_bundles.rs"));
-
 /// Compiled-in guest WebAssembly components embedded in this binary.
-pub(crate) const KNOWN_BUILTINS: &[&str] = &["js", "regexp", "unicode", "wasi"];
+pub(crate) const KNOWN_BUILTINS: &[&str] = &["wasi"];
 
 /// WebAssembly binary magic header (`\0asm`).
 pub(crate) const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -96,7 +89,7 @@ fn parse_wasi_dir(raw: &str) -> Result<WasiDirMap, String> {
 fn parse_builtin_override(raw: &str) -> Result<BuiltinOverride, String> {
     let Some((name, path)) = raw.split_once('=') else {
         return Err(format!(
-            "invalid --builtin `{raw}` (expected `NAME=PATH`, e.g. `js=./shomado_js.wasm`)"
+            "invalid --builtin `{raw}` (expected `NAME=PATH`, e.g. `wasi=./shomado_wasi.wasm`)"
         ));
     };
     validate_builtin_name(name)?;
@@ -306,7 +299,7 @@ pub(crate) struct Cli {
     #[arg(long = "wit-world", value_name = "WORLD")]
     pub(crate) wit_world: Option<String>,
 
-    /// Disable autoloading all compiled-in modules (currently: js, regexp, unicode, wasi)
+    /// Disable autoloading all compiled-in modules (currently: wasi)
     #[arg(long = "no-builtins")]
     pub(crate) no_builtins: bool,
 
@@ -431,16 +424,6 @@ pub(crate) struct BuiltinRegistry {
     overrides: HashMap<String, PathBuf>,
 }
 
-/// Resolved bundle of compiled guest modules (`js`, `unicode`, `regexp`, plus
-/// optional build-time AOT-compiled Node/Web JS runtime bundles).
-#[derive(Clone)]
-pub(crate) struct JsModules {
-    pub(crate) js: Arc<Module>,
-    pub(crate) unicode: Arc<Module>,
-    pub(crate) regexp: Arc<Module>,
-    pub(crate) node_bundles: Vec<PrecompiledNodeBundle>,
-}
-
 impl BuiltinRegistry {
     pub(crate) fn from_cli(cli: &Cli) -> Self {
         let disabled = cli.no_builtin.iter().cloned().collect();
@@ -473,30 +456,11 @@ impl BuiltinRegistry {
             )));
         }
         match name {
-            "js" => Ok(js::compiled_module()),
-            "regexp" => Ok(regexp::compiled_module()),
-            "unicode" => Ok(unicode::compiled_module()),
             "wasi" => Ok(wasi::compiled_module()),
             other => Err(CliError::Config(format!(
                 "unknown builtin module `{other}`"
             ))),
         }
-    }
-
-    pub(crate) fn resolve_js_modules(&self) -> Result<JsModules, CliError> {
-        let js_is_builtin = !self.overrides.contains_key("js")
-            && !self.disable_all
-            && !self.disabled.contains("js");
-        Ok(JsModules {
-            js: self.resolve("js")?,
-            unicode: self.resolve("unicode")?,
-            regexp: self.resolve("regexp")?,
-            node_bundles: if js_is_builtin {
-                compiled_in_node_bundles()
-            } else {
-                Vec::new()
-            },
-        })
     }
 }
 

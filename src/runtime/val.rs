@@ -546,7 +546,7 @@ impl Imports {
     }
 
     /// Appends a positional external import binding matching `module.imports` order.
-    pub(crate) fn push_positional_extern(&mut self, val: ExternVal) {
+    pub fn push_positional_extern(&mut self, val: ExternVal) {
         self.positional
             .get_or_insert_with(Vec::new)
             .push(ImportEntry::Extern(val));

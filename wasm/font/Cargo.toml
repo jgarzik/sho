@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "shomado-font"
 version = "0.1.0"
@@ -17,10 +15,3 @@ sho-gfx = { path = "../gfx" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sho-abi = { path = "../abi" }
 sho-guest = { path = "../guest" }
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "symbols"

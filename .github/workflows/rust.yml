@@ -35,18 +35,9 @@ jobs:
           cache-on-failure: true
           workspaces: |
             .
-            wasm/dom
-            wasm/html
-            wasm/css
-            wasm/gfx
-            wasm/layout
-            wasm/font
             wasm/image
             wasm/raster
-            wasm/unicode
-            wasm/regexp
             wasm/wasi
-            wasm/js
       - name: Lint, guardrails, clippy, and wasm/* unit + gc-stress tests
         run: python3 -B tools/check.py --lint
 
@@ -78,20 +69,11 @@ jobs:
           cache-on-failure: true
           workspaces: |
             .
-            wasm/dom
-            wasm/html
-            wasm/css
-            wasm/gfx
-            wasm/layout
-            wasm/font
             wasm/image
             wasm/raster
-            wasm/unicode
-            wasm/regexp
             wasm/wasi
-            wasm/js
       - name: Run workspace release tests (excluding sharded Test262)
-        run: cargo test --workspace --release --locked -- --skip test262_curated_ecmascript_compliance
+        run: python3 -B tools/check.py --test-release
 
   test-overflow:
     runs-on: ubuntu-24.04
@@ -127,20 +109,11 @@ jobs:
           cache-on-failure: true
           workspaces: |
             .
-            wasm/dom
-            wasm/html
-            wasm/css
-            wasm/gfx
-            wasm/layout
-            wasm/font
             wasm/image
             wasm/raster
-            wasm/unicode
-            wasm/regexp
             wasm/wasi
-            wasm/js
       - name: Run workspace overflow-checked tests (excluding sharded Test262)
-        run: cargo test --workspace --locked -- --skip test262_curated_ecmascript_compliance
+        run: python3 -B tools/check.py --test-overflow
 
   build-release:
     runs-on: ubuntu-24.04
@@ -184,10 +157,7 @@ jobs:
           cache-on-failure: true
           workspaces: |
             .
-            wasm/unicode
-            wasm/regexp
             wasm/wasi
-            wasm/js
       - name: Run Test262 shard ${{ matrix.shard }}/4 (${{ matrix.profile }})
         env:
           SHO_TEST262_SHARD: ${{ matrix.shard }}/4
@@ -201,7 +171,7 @@ jobs:
           CARGO_PROFILE_TEST_OVERFLOW_CHECKS: true
         run: |
           if [ "${{ matrix.profile }}" = "release" ]; then
-            cargo test -p shoken --release --locked --test test262
+            cargo test -p sho-js --release --locked --test test262
           else
-            cargo test -p shoken --locked --test test262
+            cargo test -p sho-js --locked --test test262
           fi
