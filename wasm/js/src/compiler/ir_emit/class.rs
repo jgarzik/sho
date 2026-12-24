@@ -85,8 +85,7 @@ fn try_collect_pure_inline_fields(
             return None;
         }
         let name = match key {
-            PropKey::Ident(s) => s.clone(),
-            PropKey::Str(s) => s.to_rust_string_lossy(),
+            PropKey::Ident(s) | PropKey::Str(crate::js_string::JsString::Ascii(s)) => s.clone(),
             _ => return None,
         };
         if !seen.insert(name.clone()) || out.len() >= MAX_PURE_INLINE_FIELDS {
@@ -270,10 +269,10 @@ fn expr_uses_new_target(mut expr: &Expr) -> bool {
                 None => return false,
             },
             Expr::Binary(_, left, right) | Expr::Logical(_, left, right) => {
-                if expr_uses_new_target(left) {
+                if expr_uses_new_target(right) {
                     return true;
                 }
-                expr = right;
+                expr = left;
             }
             Expr::Assign { left, right, .. } => {
                 if target_uses_new_target(left) {
@@ -993,6 +992,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             && all_const_bits
             && !self.is_suspendable()
         {
+            // Guard: shape == EMPTY && kind_tag == 0 && flags == WRITABLE && heap_ptr == 0.
+            // Wrap in `$done` so both guard misses share one cold `InitFieldsShape` fallback
+            // without duplicating ShadowStack temp allocations in `lazy_frame` constructors.
+            self.body.block_void(); // $done
+            self.wasm_depth += 1;
+
             // Load `this_val` into `self.l_tmp_i64_a`.
             if self.is_fast_reg {
                 self.body.local_get(P_FAST_THIS);
@@ -1023,7 +1028,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_add();
             self.body.local_tee(self.l_tmp_i32_a);
 
-            // Guard: shape == EMPTY && kind_tag == 0 && flags == WRITABLE && heap_ptr == 0.
             self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
             self.body.i32_const(crate::gc::ShapeTable::EMPTY.0 as i32);
             self.body.i32_eq();
@@ -1059,15 +1063,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body
                     .i64_store(3, crate::gc::OBJ_OFF_SLOTS_INLINE + (i as u32) * 8);
             }
+            self.body.br(2); // exit `$done`
 
-            self.body.else_op();
-            self.emit_init_fields_shape_call(fields, Err(shape_id));
+            self.body.end();
+            self.wasm_depth -= 1;
             self.body.end();
             self.wasm_depth -= 1;
 
-            self.body.else_op();
             self.emit_init_fields_shape_call(fields, Err(shape_id));
-            self.body.end();
+
+            self.body.end(); // $done
             self.wasm_depth -= 1;
             return;
         }
@@ -1080,6 +1085,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         fields: &[PureClassField],
         shape_expr: Result<u32, u32>,
     ) {
+        let mark = self.save_temps();
         let this_slot = self.alloc_slot();
         if self.is_fast_reg {
             self.body.local_get(self.l_faddr);
@@ -1124,5 +1130,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(fields.len() as i32);
         self.body.call(f_init);
         self.emit_check_throw();
+        self.restore_temps(mark);
     }
 }

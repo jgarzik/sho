@@ -2192,3 +2192,137 @@ console.log("CLASS_FIELDS_6A2_OK");
         "CLASS_FIELDS_6A2_OK\n"
     );
 }
+
+#[test]
+fn numeric_unboxing_buffer_proto_surrogate_fields_pow_and_require_esm_edge_cases() {
+    let dir = TempDir::new("shojs_edge_cases");
+
+    let sync_esm = dir.path().join("sync_await_prop.mjs");
+    fs::write(
+        &sync_esm,
+        r#"
+export const o = { await: 1, async m() { return await 2; } };
+"#,
+    )
+    .unwrap();
+
+    let async_heritage = dir.path().join("async_heritage.mjs");
+    fs::write(
+        &async_heritage,
+        r#"
+export class Sub extends (await Promise.resolve(class Base {})) {}
+"#,
+    )
+    .unwrap();
+
+    let script = dir.path().join("edge_cases.cjs");
+    fs::write(
+        &script,
+        r#"
+const assert = require("node:assert");
+
+// 1. Labeled-block conditional break must not unbox skipped `var` as 0.
+function labeledVar(skip) {
+  lbl: {
+    if (skip) break lbl;
+    var x = 42;
+  }
+  return x;
+}
+assert.strictEqual(labeledVar(true), undefined);
+assert.strictEqual(labeledVar(false), 42);
+
+// 2. Dynamic-bound loop with quadratic init & variable step must not wrap Int50.
+function bigStepLoop() {
+  let last = 0;
+  for (let s = 1 << 24; s <= 1 << 24; s++) {
+    for (let j = s * s; j < 562950000000000; j += s) {
+      last = j;
+      if (j > 562949953421312) break;
+    }
+  }
+  return last;
+}
+assert.strictEqual(bigStepLoop(), 562949970198528);
+
+// 3. Wide Add tree inside bitwise op must preserve IEEE-754 f64 rounding past 2^53.
+function wideAddBitOr() {
+  const b = 281474976710656; // 2^48
+  const p2 = b + b;
+  const p4 = p2 + p2;
+  const p8 = p4 + p4;
+  const p16 = p8 + p8;
+  const p32 = p16 + p16; // 2^53
+  return (p32 + 1) | 0;
+}
+assert.strictEqual(wideAddBitOr(), 0);
+
+// 4. Lone-surrogate class field key preserves exact UTF-16 code unit.
+class SurrogateField {
+  "\uD800" = 123;
+}
+const sf = new SurrogateField();
+assert.strictEqual(sf["\uD800"], 123);
+assert.strictEqual(sf["\uFFFD"], undefined);
+
+// 5. Prefix ++/-- on LHS of `**` is valid UpdateExpression; `-++x ** 2` is SyntaxError.
+let u = 2;
+assert.strictEqual(++u ** 2, 9);
+assert.strictEqual(--u ** 3, 8);
+assert.throws(() => new Function("let x = 2; return -++x ** 2;"), SyntaxError);
+
+// 6. Buffer.prototype length override invalidates inline TypedArray.length fast path.
+const buf = Buffer.from([1, 2, 3]);
+assert.strictEqual(buf.length, 3);
+const origDesc = Object.getOwnPropertyDescriptor(Buffer.prototype, "length");
+Object.defineProperty(Buffer.prototype, "length", {
+  get() { return 999; },
+  configurable: true,
+});
+assert.strictEqual(buf.length, 999);
+if (origDesc) {
+  Object.defineProperty(Buffer.prototype, "length", origDesc);
+} else {
+  delete Buffer.prototype.length;
+}
+assert.strictEqual(buf.length, 3);
+
+// 7. Deleting Math.imul and churning GC must never alias another function slot.
+const origImul = Math.imul;
+delete Math.imul;
+const trash = [];
+for (let i = 0; i < 4000; i++) trash.push({ i }, (a, b) => a + b);
+const addFn = (a, b) => a + b;
+assert.strictEqual(addFn(3, 4), 7);
+Math.imul = origImul;
+
+// 8. require(esm) uses parsed AST for top-level await detection.
+const syncMod = require("./sync_await_prop.mjs");
+assert.strictEqual(syncMod.o.await, 1);
+let asyncCode = null;
+try {
+  require("./async_heritage.mjs");
+} catch (e) {
+  asyncCode = e.code;
+}
+assert.strictEqual(asyncCode, "ERR_REQUIRE_ASYNC_MODULE");
+
+// 9. SharedArrayBuffer.prototype.slice saturates >32-bit bounds on wasm32.
+const sab = new SharedArrayBuffer(8);
+assert.strictEqual(sab.slice(2, 0x100000000).byteLength, 6);
+assert.strictEqual(sab.slice(0x100000000, 7).byteLength, 0);
+
+console.log("EDGE_CASES_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "numeric_unboxing_buffer_proto_surrogate_fields_pow_and_require_esm_edge_cases failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "EDGE_CASES_OK\n");
+}

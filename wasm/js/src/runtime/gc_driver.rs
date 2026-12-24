@@ -114,6 +114,9 @@ impl Runtime {
         for &r in self.realm_exports.iter().flatten() {
             roots.push(GcRoot::Object(r));
         }
+        if self.fast_math_imul_fn != crate::gc::FAST_BUILTIN_INVALID {
+            roots.push(GcRoot::Object(GcRef(self.fast_math_imul_fn)));
+        }
         if !self.wasm_externrefs.is_empty() {
             if let Ok(live_ids) = crate::host::host_wasm_externref_live_ids() {
                 let mut live_set: HashSet<u64> = live_ids.into_iter().collect();

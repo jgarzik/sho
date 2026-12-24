@@ -1047,15 +1047,17 @@ impl<'ast> IrArena<'ast> {
     }
 
     /// Returns `true` when `id` can be evaluated directly as a signed `i64`
-    /// whose low 32 bits match exact ECMA-262 `ToInt32` (an `UnboxedInt` or a
-    /// bounded `Add`/`Sub` tree of `UnboxedInt`s staying strictly within `±2^52`).
-    pub(super) fn can_eval_i64_for_bitop(&self, id: IrId, depth: u8) -> bool {
+    /// whose low 32 bits match exact ECMA-262 `ToInt32`: an `UnboxedInt` or an
+    /// `Add`/`Sub` tree with at most `leaf_budget` `UnboxedInt` leaves (at most
+    /// 8 leaves each in `[-2^49, 2^49)` guarantees `|sum| <= 8 * 2^49 = 2^52 < 2^53`).
+    pub(super) fn can_eval_i64_for_bitop(&self, id: IrId, leaf_budget: &mut u8) -> bool {
         let node = self.get(id);
         if node.flags.is_unboxed_int() {
+            if *leaf_budget == 0 {
+                return false;
+            }
+            *leaf_budget -= 1;
             return true;
-        }
-        if depth == 0 {
-            return false;
         }
         if let IrKind::Binary {
             op: BinOp::Add | BinOp::Sub,
@@ -1063,8 +1065,8 @@ impl<'ast> IrArena<'ast> {
             rhs,
         } = node.kind
         {
-            return self.can_eval_i64_for_bitop(lhs, depth - 1)
-                && self.can_eval_i64_for_bitop(rhs, depth - 1);
+            return self.can_eval_i64_for_bitop(lhs, leaf_budget)
+                && self.can_eval_i64_for_bitop(rhs, leaf_budget);
         }
         false
     }
@@ -1098,10 +1100,14 @@ impl<'ast> IrArena<'ast> {
         if matches!(
             op,
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
-        ) && self.can_eval_i64_for_bitop(l_id, 8)
-            && self.can_eval_i64_for_bitop(r_id, 8)
-        {
-            flags = flags.union(IrFlags::UNBOXED_INT);
+        ) {
+            let mut l_budget = 8u8;
+            let mut r_budget = 8u8;
+            if self.can_eval_i64_for_bitop(l_id, &mut l_budget)
+                && self.can_eval_i64_for_bitop(r_id, &mut r_budget)
+            {
+                flags = flags.union(IrFlags::UNBOXED_INT);
+            }
         }
         let def_num = match op {
             BinOp::Add => l.flags.is_definitely_number() && r.flags.is_definitely_number(),

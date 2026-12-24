@@ -626,7 +626,11 @@ impl<'a> Collector<'a> {
                 self.control_depth -= 1;
                 self.pop_scope();
             }
-            Stmt::Labeled { body, .. } => self.visit_stmt(body),
+            Stmt::Labeled { body, .. } => {
+                self.control_depth += 1;
+                self.visit_stmt(body);
+                self.control_depth -= 1;
+            }
             Stmt::Try {
                 body,
                 catch,
@@ -1050,6 +1054,7 @@ fn is_bounded_for_int(
         return false;
     };
 
+    let mut is_sq_init = false;
     let init_ok = match init {
         Expr::Number(n) => as_safe_i64_lit(*n).is_some_and(|v| (0..=MAX_LOOP_BOUND).contains(&v)),
         Expr::Ident(_) => ident_res
@@ -1073,6 +1078,7 @@ fn is_bounded_for_int(
             (Expr::Ident(_), Expr::Ident(_)) => {
                 let la = ident_res.get(&(l.as_ref() as *const Expr as usize));
                 let lb = ident_res.get(&(r.as_ref() as *const Expr as usize));
+                is_sq_init = true;
                 la.is_some() && la == lb && bounded_small_ints.contains(la.unwrap())
             }
             _ => false,
@@ -1083,20 +1089,28 @@ fn is_bounded_for_int(
         return false;
     }
 
-    let test_ok = match test {
-        Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => match l.as_ref() {
-            // Simple `i < bound` / `i <= bound` stays safely inside `Int50` (`±2^49`)
-            // even for dynamic bounds (parameters, `.length`) because `init` starts in
-            // `[0, 2^30]` and `update` adds at most 1024 per iteration.
-            Expr::Ident(_) => ident_res.get(&(l.as_ref() as *const Expr as usize)) == Some(&id),
-            Expr::Binary(BinOp::Mul, ml, mr) => {
-                known_pos_bound(r, ident_res, const_ints).is_some()
-                    && ident_res.get(&(ml.as_ref() as *const Expr as usize)) == Some(&id)
-                    && ident_res.get(&(mr.as_ref() as *const Expr as usize)) == Some(&id)
+    let (test_ok, has_static_bound) = match test {
+        Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => {
+            let static_bound = known_pos_bound(r, ident_res, const_ints).is_some();
+            match l.as_ref() {
+                // Simple `i < bound` / `i <= bound` stays safely inside `Int50` (`±2^49`)
+                // even for dynamic bounds (parameters, `.length`) when `init` is non-quadratic
+                // (`!is_sq_init`) and `update` adds at most 1024 per iteration.
+                Expr::Ident(_) => (
+                    ident_res.get(&(l.as_ref() as *const Expr as usize)) == Some(&id)
+                        && (static_bound || !is_sq_init),
+                    static_bound,
+                ),
+                Expr::Binary(BinOp::Mul, ml, mr) => (
+                    static_bound
+                        && ident_res.get(&(ml.as_ref() as *const Expr as usize)) == Some(&id)
+                        && ident_res.get(&(mr.as_ref() as *const Expr as usize)) == Some(&id),
+                    static_bound,
+                ),
+                _ => (false, false),
             }
-            _ => false,
-        },
-        _ => false,
+        }
+        _ => (false, false),
     };
     if !test_ok {
         return false;
@@ -1114,9 +1128,12 @@ fn is_bounded_for_int(
             right,
         } => match right.as_ref() {
             Expr::Number(step) => as_safe_i64_lit(*step).is_some_and(|v| (1..=1024).contains(&v)),
-            Expr::Ident(_) => ident_res
-                .get(&(right.as_ref() as *const Expr as usize))
-                .is_some_and(|sid| bounded_small_ints.contains(sid)),
+            Expr::Ident(_) => {
+                has_static_bound
+                    && ident_res
+                        .get(&(right.as_ref() as *const Expr as usize))
+                        .is_some_and(|sid| bounded_small_ints.contains(sid))
+            }
             _ => false,
         },
         _ => false,

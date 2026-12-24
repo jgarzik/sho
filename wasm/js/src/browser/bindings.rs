@@ -12,9 +12,7 @@ use crate::browser::bridge::{AttachMode, DomError, GetKey, Namespace, NodeKind};
 use crate::browser::state::{browser_state, browser_state_mut};
 use crate::compiler::eval_script_source;
 use crate::ext::HostFnCallback;
-use crate::gc::{
-    ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
-};
+use crate::gc::{ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayKind};
 use crate::host::{CLOCK_MONOTONIC_NS, host_clock_now_ms, host_clock_read_u64, host_random_bytes};
 use crate::runtime::Runtime;
 use crate::typed_array::typed_array_live_len;

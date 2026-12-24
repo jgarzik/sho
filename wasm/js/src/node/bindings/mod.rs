@@ -113,6 +113,13 @@ fn alloc_u8_with_proto(rt: &mut Runtime, data: Vec<u8>, proto: GcRef) -> JsResul
         false,
     ));
     let ta_ref = rt.heap.alloc_object(ta_obj);
+    rt.heap.get_object_mut(proto).is_proto = true;
+    if rt.fast_ta_valid != 0
+        && proto != rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()]
+        && rt.has_own_property(proto, crate::intern::SYM_LENGTH)
+    {
+        rt.fast_ta_valid = 0;
+    }
     rt.shadow.pop_to(saved);
     Ok(JsValue::from_object(ta_ref))
 }

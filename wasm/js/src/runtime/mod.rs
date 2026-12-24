@@ -350,8 +350,8 @@ pub struct Runtime {
     /// Non-zero while `%TypedArray%.prototype`, typed-array prototypes, and
     /// `Object.prototype` remain unmutated (offset 64 = `RT_OFF_FAST_TA_VALID`).
     pub fast_ta_valid: u32,
-    /// Cached `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID` if
-    /// mutated, offset 68 = `RT_OFF_FAST_MATH_IMUL_FN`).
+    /// GC-rooted `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID`
+    /// before installation, offset 68 = `RT_OFF_FAST_MATH_IMUL_FN`).
     pub fast_math_imul_fn: u32,
     /// Raw `wasm32` pointer to `self.script_fast_ok.as_ptr()` (`1` iff script
     /// is Tier-2 promoted or AOT; offset 72 = `RT_OFF_SCRIPT_FAST_OK_PTR`).
@@ -1635,7 +1635,9 @@ impl Runtime {
         if self.fast_ta_valid != 0
             && (obj_ref == self.intrinsics.typed_array_proto
                 || obj_ref == self.intrinsics.object_proto
-                || self.intrinsics.typed_array_protos.contains(&obj_ref))
+                || self.intrinsics.typed_array_protos.contains(&obj_ref)
+                || (self.heap.get_object(obj_ref).is_proto
+                    && (key.is_none() || key == Some(crate::intern::SYM_LENGTH))))
         {
             self.fast_ta_valid = 0;
         }

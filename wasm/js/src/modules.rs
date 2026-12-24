@@ -1510,16 +1510,16 @@ fn check_graph_top_level_await(
     } else {
         raw_src
     };
-    if crate::ts_strip::has_top_level_await(&src) {
-        return Err(throw_module_coded_error(
-            rt,
-            "ERR_REQUIRE_ASYNC_MODULE",
-            &format!(
-                "require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, check '{spec}'"
-            ),
-        ));
-    }
     if let Ok(prog) = parse_module_with_lazy(&src, rt.lazy_parse_config) {
+        if program_has_top_level_await(&prog.body) {
+            return Err(throw_module_coded_error(
+                rt,
+                "ERR_REQUIRE_ASYNC_MODULE",
+                &format!(
+                    "require() cannot be used on an ESM graph with top-level await. Use import() instead. To see where the top-level await comes from, check '{spec}'"
+                ),
+            ));
+        }
         let deps = collect_module_deps(rt, spec, &prog);
         for dep in deps {
             check_graph_top_level_await(rt, &dep, visited)?;

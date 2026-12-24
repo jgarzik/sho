@@ -673,7 +673,9 @@ impl<'a> Parser<'a> {
             }
             break expr;
         };
-        if !prefixes.is_empty() && matches!(self.cur_kind(), TokenKind::StarStar) {
+        if prefixes.iter().any(|p| !matches!(p, PrefixOp::Update(_)))
+            && matches!(self.cur_kind(), TokenKind::StarStar)
+        {
             return Err(syntax_err(
                 "unary or await operator cannot be the base of exponentiation".to_owned(),
             ));

@@ -920,7 +920,7 @@ fn to_slice_bound(rt: &mut Runtime, v: JsValue, default: isize) -> JsResult<isiz
     if v.is_undefined() {
         Ok(default)
     } else if let Some(i) = v.as_int() {
-        Ok(i as isize)
+        Ok(i.clamp(isize::MIN as i64, isize::MAX as i64) as isize)
     } else {
         Ok(to_integer_or_infinity(rt.to_number(v)?) as isize)
     }
