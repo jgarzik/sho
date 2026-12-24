@@ -257,14 +257,21 @@ fn instantiate_and_run_compiled(
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
 /// executes natively on `shoken`'s x86-64-v3 backend, and returns the completion value.
 pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
-    eval_script_source_inner(rt, src, force_strict, false)
+    eval_script_source_inner(rt, src, force_strict, false, None)
 }
 
 /// Parses, verifies CommonJS wrapper containment (a single top-level function
 /// expression, preventing `}); ... (function(){` breakout), compiles, and
 /// returns the compiled CommonJS wrapper closure in a single parse pass.
-pub fn eval_cjs_wrapper_source(rt: &mut Runtime, wrapped: &str) -> JsResult<JsValue> {
-    eval_script_source_inner(rt, wrapped, false, true)
+/// Sets `module_specifier` on both Tier-0 and WASM script records so relative
+/// dynamic `import()` inside lazily delazified functions resolves against the
+/// CommonJS file path.
+pub fn eval_cjs_wrapper_source(
+    rt: &mut Runtime,
+    wrapped: &str,
+    module_specifier: Option<String>,
+) -> JsResult<JsValue> {
+    eval_script_source_inner(rt, wrapped, false, true, module_specifier)
 }
 
 fn eval_script_source_inner(
@@ -272,6 +279,7 @@ fn eval_script_source_inner(
     src: &str,
     force_strict: bool,
     require_cjs_wrapper: bool,
+    module_specifier: Option<String>,
 ) -> JsResult<JsValue> {
     let script_id = reserve_script_id(rt);
     let lazy_cfg = rt.lazy_parse_config;
@@ -304,7 +312,7 @@ fn eval_script_source_inner(
     });
     let compiled = match plan {
         Ok(ScriptPlan::Tier0(bc)) => {
-            return crate::vm::run_script_tier0(rt, script_id, src, bc);
+            return crate::vm::run_script_tier0(rt, script_id, src, bc, module_specifier);
         }
         Ok(ScriptPlan::Wasm(c)) => c,
         Err(err) => {
@@ -326,7 +334,10 @@ fn eval_script_source_inner(
         lazy_source,
         global_this,
         None,
-        ScriptModuleContext::default(),
+        ScriptModuleContext {
+            module_specifier,
+            ..ScriptModuleContext::default()
+        },
     )
 }
 

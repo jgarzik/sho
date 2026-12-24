@@ -613,6 +613,70 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    /// Dense-array and TypedArray GET fast path when `key_f` is an unboxed `f64`
+    /// (e.g. a dynamic-bound `for` loop counter). Exact non-negative u32 integers
+    /// dispatch directly to [`Self::emit_get_elem_fast_int_val`].
+    pub(super) fn emit_get_elem_fast_f64_val(&mut self, obj_val: u32, key_f: u32, res_loc: u32) {
+        let key_i64 = self.alloc_i64_temp();
+        self.body.local_get(key_f);
+        self.body.f64_const(0.0);
+        self.body.f64_ge();
+        self.body.local_get(key_f);
+        self.body.f64_const(4_294_967_296.0);
+        self.body.f64_lt();
+        self.body.i32_and();
+        self.body.local_get(key_f);
+        self.body.f64_trunc();
+        self.body.local_get(key_f);
+        self.body.f64_eq();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(key_f);
+        self.body.i64_trunc_f64_s();
+        self.body.local_set(key_i64);
+        self.emit_get_elem_fast_int_val(obj_val, key_i64, res_loc);
+        self.body.else_op();
+        self.body.local_get(key_f);
+        self.body.i64_reinterpret_f64();
+        self.body.local_set(key_i64);
+        self.emit_get_elem_fast_val(obj_val, key_i64, res_loc);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.free_i64_temp(key_i64);
+    }
+
+    /// Dense-array and TypedArray SET fast path when `key_f` is an unboxed `f64`.
+    pub(super) fn emit_set_elem_fast_f64_val(&mut self, obj_val: u32, key_f: u32, val_loc: u32) {
+        let key_i64 = self.alloc_i64_temp();
+        self.body.local_get(key_f);
+        self.body.f64_const(0.0);
+        self.body.f64_ge();
+        self.body.local_get(key_f);
+        self.body.f64_const(4_294_967_296.0);
+        self.body.f64_lt();
+        self.body.i32_and();
+        self.body.local_get(key_f);
+        self.body.f64_trunc();
+        self.body.local_get(key_f);
+        self.body.f64_eq();
+        self.body.i32_and();
+        self.body.if_void();
+        self.wasm_depth += 1;
+        self.body.local_get(key_f);
+        self.body.i64_trunc_f64_s();
+        self.body.local_set(key_i64);
+        self.emit_set_elem_fast_int_val(obj_val, key_i64, val_loc);
+        self.body.else_op();
+        self.body.local_get(key_f);
+        self.body.i64_reinterpret_f64();
+        self.body.local_set(key_i64);
+        self.emit_set_elem_fast_val(obj_val, key_i64, val_loc);
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.free_i64_temp(key_i64);
+    }
+
     /// Dense-array and TypedArray GET fast path for boxed `key_val`.
     pub(super) fn emit_get_elem_fast_val(&mut self, obj_val: u32, key_val: u32, res_loc: u32) {
         self.body.block_void();

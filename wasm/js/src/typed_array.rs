@@ -926,18 +926,23 @@ fn to_slice_bound(rt: &mut Runtime, v: JsValue, default: isize) -> JsResult<isiz
     }
 }
 
+fn checked_ta_byte_len(rt: &mut Runtime, len: usize, elem_size: usize) -> JsResult<usize> {
+    len.checked_mul(elem_size).ok_or_else(|| {
+        rt.throw_range_error("Invalid typed array length");
+        JsThrow
+    })
+}
+
 pub(crate) fn construct_typed_array_len(
     rt: &mut Runtime,
     kind: TypedArrayKind,
     len: usize,
 ) -> JsResult<JsValue> {
-    let Some(byte_len) = len.checked_mul(kind.elem_size()) else {
-        rt.throw_range_error("Invalid typed array length");
-        return Err(JsThrow);
-    };
+    let byte_len = checked_ta_byte_len(rt, len, kind.elem_size())?;
     let ab = alloc_array_buffer(rt, byte_len)?;
-    let ta = alloc_typed_array(rt, kind, ab, 0, len);
-    Ok(JsValue::from_object(ta))
+    Ok(JsValue::from_object(alloc_typed_array(
+        rt, kind, ab, 0, len,
+    )))
 }
 
 fn construct_typed_array(
@@ -952,20 +957,12 @@ fn construct_typed_array(
     }
     let elem_size = kind.elem_size();
     if args.is_empty() {
-        let ab = alloc_array_buffer(rt, 0)?;
-        let ta = alloc_typed_array(rt, kind, ab, 0, 0);
-        return Ok(JsValue::from_object(ta));
+        return construct_typed_array_len(rt, kind, 0);
     }
     let first = args[0];
     if !first.is_object() {
         let len = to_index(rt, first)?;
-        let Some(byte_len) = len.checked_mul(elem_size) else {
-            rt.throw_range_error("Invalid typed array length");
-            return Err(JsThrow);
-        };
-        let ab = alloc_array_buffer(rt, byte_len)?;
-        let ta = alloc_typed_array(rt, kind, ab, 0, len);
-        return Ok(JsValue::from_object(ta));
+        return construct_typed_array_len(rt, kind, len);
     }
     let first_ref = first.as_object_ref().unwrap();
     // Case A: `new TypedArray(arrayBuffer | sharedArrayBuffer [, byteOffset [, length]])`
@@ -1032,7 +1029,7 @@ fn construct_typed_array(
             rt.throw_type_error("Cannot mix BigInt and other types in TypedArray constructor");
             return Err(JsThrow);
         }
-        let byte_len = len * elem_size;
+        let byte_len = checked_ta_byte_len(rt, len, elem_size)?;
         let ab = alloc_array_buffer(rt, byte_len)?;
         let ta_ref = alloc_typed_array(rt, kind, ab, 0, len);
         let ta_val = JsValue::from_object(ta_ref);
@@ -1081,7 +1078,8 @@ fn construct_typed_array(
             ObjectKind::Array(e) => e.len(),
             _ => 0,
         };
-        let ab = alloc_array_buffer(rt, len * elem_size)?;
+        let byte_len = checked_ta_byte_len(rt, len, elem_size)?;
+        let ab = alloc_array_buffer(rt, byte_len)?;
         let ta_ref = alloc_typed_array(rt, kind, ab, 0, len);
         let ta_val = JsValue::from_object(ta_ref);
         rt.root_push(ta_val)?;
@@ -2930,4 +2928,23 @@ fn atomics_compare_exchange(
         write_atomic_bits(rt, &ta, idx, replacement)?;
     }
     Ok(bits_to_atomic_jsval(rt, ta.kind, old))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_ta_byte_len;
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn checked_ta_byte_len_rejects_multiplication_overflow_with_range_error() {
+        let mut rt = Runtime::new();
+        assert_eq!(checked_ta_byte_len(&mut rt, 16, 8).unwrap(), 128);
+        let overflow_len = (usize::MAX / 8) + 1;
+        assert!(checked_ta_byte_len(&mut rt, overflow_len, 8).is_err());
+        let msg = rt.format_display(rt.pending_exception);
+        assert!(
+            msg.contains("RangeError") && msg.contains("Invalid typed array length"),
+            "unexpected error: {msg}"
+        );
+    }
 }

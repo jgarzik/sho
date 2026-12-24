@@ -1680,6 +1680,91 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.wasm_depth -= 1;
     }
+
+    /// Evaluates `lhs_f <op> r_val` as `i32` (`0`/`1`) when `lhs_f` is already an
+    /// unboxed IEEE-754 `f64`, avoiding `$__binop_slow` whenever `r_val` is any
+    /// JS Number (`Int50` or `f64`).
+    pub(super) fn emit_cmp_f64_any(&mut self, op: BinOp, lhs_f: u32, r_val: u32) {
+        self.body.local_get(r_val);
+        self.body.i64_const(V_INT_LO as i64);
+        self.body.i64_ge_u();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.local_get(lhs_f);
+        self.body.local_get(r_val);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.f64_convert_i64_s();
+        emit_f64_cmp_op(&mut self.body, op);
+        self.body.else_op();
+
+        self.body.local_get(r_val);
+        self.body.i64_const(V_TAG_BASE as i64);
+        self.body.i64_lt_u();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.local_get(lhs_f);
+        self.body.local_get(r_val);
+        self.body.f64_reinterpret_i64();
+        emit_f64_cmp_op(&mut self.body, op);
+        self.body.else_op();
+
+        let l_boxed = self.alloc_i64_temp();
+        self.body.local_get(lhs_f);
+        self.body.i64_reinterpret_f64();
+        self.body.local_set(l_boxed);
+        self.emit_binop_cold_call(binop_code(op), l_boxed, r_val, None, None);
+        self.free_i64_temp(l_boxed);
+        self.body.i64_const(V_BOOL_TRUE as i64);
+        self.body.i64_eq();
+
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
+
+    /// Evaluates `l_val <op> rhs_f` as `i32` (`0`/`1`) when `rhs_f` is already an
+    /// unboxed IEEE-754 `f64`.
+    pub(super) fn emit_cmp_any_f64(&mut self, op: BinOp, l_val: u32, rhs_f: u32) {
+        self.body.local_get(l_val);
+        self.body.i64_const(V_INT_LO as i64);
+        self.body.i64_ge_u();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.local_get(l_val);
+        self.body.i64_const(V_INT_BIAS as i64);
+        self.body.i64_sub();
+        self.body.f64_convert_i64_s();
+        self.body.local_get(rhs_f);
+        emit_f64_cmp_op(&mut self.body, op);
+        self.body.else_op();
+
+        self.body.local_get(l_val);
+        self.body.i64_const(V_TAG_BASE as i64);
+        self.body.i64_lt_u();
+        self.body.if_i32();
+        self.wasm_depth += 1;
+        self.body.local_get(l_val);
+        self.body.f64_reinterpret_i64();
+        self.body.local_get(rhs_f);
+        emit_f64_cmp_op(&mut self.body, op);
+        self.body.else_op();
+
+        let r_boxed = self.alloc_i64_temp();
+        self.body.local_get(rhs_f);
+        self.body.i64_reinterpret_f64();
+        self.body.local_set(r_boxed);
+        self.emit_binop_cold_call(binop_code(op), l_val, r_boxed, None, None);
+        self.free_i64_temp(r_boxed);
+        self.body.i64_const(V_BOOL_TRUE as i64);
+        self.body.i64_eq();
+
+        self.body.end();
+        self.wasm_depth -= 1;
+        self.body.end();
+        self.wasm_depth -= 1;
+    }
 }
 
 #[inline]

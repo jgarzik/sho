@@ -26,24 +26,8 @@ pub(super) fn b_compile_cjs_wrapper(
     let stripped = crate::node::loader::preprocess_ts_source(rt, &filename, clean)?;
     let wrapped =
         format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
-    let fn_val = crate::compiler::eval_cjs_wrapper_source(rt, &wrapped)?;
-    if !filename.is_empty() {
-        let cjs_script_id = fn_val.as_object_ref().and_then(|r| {
-            if let crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) =
-                &rt.heap.get_object(r).kind
-            {
-                Some(cf.script_id)
-            } else {
-                None
-            }
-        });
-        if let Some(sid) = cjs_script_id
-            && let Some(script) = rt.scripts.get_mut(sid as usize).and_then(Option::as_mut)
-        {
-            script.module_specifier = Some(filename);
-        }
-    }
-    Ok(fn_val)
+    let spec = (!filename.is_empty()).then_some(filename);
+    crate::compiler::eval_cjs_wrapper_source(rt, &wrapped, spec)
 }
 
 pub(super) fn b_is_file_esm(

@@ -1037,6 +1037,25 @@ fn expr_is_definitely_number(
     }
 }
 
+/// Returns `true` when `expr` is guaranteed to evaluate to an `i32` or `u32`
+/// integer in `[-2^31, 2^32 - 1]` (always safely within `[-2^48, 2^48]`).
+fn expr_has_i32_or_u32_bound(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Unary(UnaryOp::BitNot, _)
+            | Expr::Binary(
+                BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::UShr,
+                _,
+                _
+            )
+    )
+}
+
 fn is_bounded_for_int(
     id: usize,
     info: &VarInfo<'_>,
@@ -1092,13 +1111,21 @@ fn is_bounded_for_int(
     let (test_ok, has_static_bound) = match test {
         Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => {
             let static_bound = known_pos_bound(r, ident_res, const_ints).is_some();
+            // Require a provable upper bound <= 2^32 (static literal/const,
+            // bounded outer counter, or i32/u32 bitwise expression) so the
+            // counter can never wrap past Int50 (`±2^49`). Truly dynamic bounds
+            // (e.g. parameters, `.length`, `Infinity`) fall through to exact
+            // IEEE-754 `LocalNumKind::F64`.
+            let safe_upper_bound = static_bound
+                || expr_has_i32_or_u32_bound(r)
+                || (matches!(r.as_ref(), Expr::Ident(_))
+                    && ident_res
+                        .get(&(r.as_ref() as *const Expr as usize))
+                        .is_some_and(|rid| bounded_small_ints.contains(rid)));
             match l.as_ref() {
-                // Simple `i < bound` / `i <= bound` stays safely inside `Int50` (`±2^49`)
-                // even for dynamic bounds (parameters, `.length`) when `init` is non-quadratic
-                // (`!is_sq_init`) and `update` adds at most 1024 per iteration.
                 Expr::Ident(_) => (
                     ident_res.get(&(l.as_ref() as *const Expr as usize)) == Some(&id)
-                        && (static_bound || !is_sq_init),
+                        && (static_bound || (safe_upper_bound && !is_sq_init)),
                     static_bound,
                 ),
                 Expr::Binary(BinOp::Mul, ml, mr) => (
@@ -1380,4 +1407,55 @@ pub(super) fn infer_local_numeric_kinds(
         }
     }
     NumericAnalysis { locals, vars }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LocalNumKind, infer_local_numeric_kinds};
+    use crate::ast::Stmt;
+    use crate::fxhash::FxHashSet as HashSet;
+    use crate::parser::parse_program;
+
+    fn analyze_fn(src: &str) -> super::NumericAnalysis {
+        let prog = parse_program(src, false).expect("parse");
+        let Stmt::FuncDecl(f) = &prog.body[0] else {
+            panic!("expected FuncDecl");
+        };
+        infer_local_numeric_kinds(
+            &f.params,
+            f.rest.as_deref(),
+            &f.body,
+            &HashSet::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn dynamic_for_bounds_use_f64_while_static_and_bitwise_bounds_use_int() {
+        let inf = analyze_fn(
+            "function f() { for (let i = 0; i < Infinity; i += 1024) { if (i > 0) break; } }",
+        );
+        assert_eq!(
+            inf.locals.values().copied().collect::<Vec<_>>(),
+            vec![LocalNumKind::F64]
+        );
+
+        let dyn_p = analyze_fn("function f(n) { for (let i = 0; i < n; i++) {} }");
+        assert_eq!(
+            dyn_p.locals.values().copied().collect::<Vec<_>>(),
+            vec![LocalNumKind::F64]
+        );
+
+        let bit_b = analyze_fn("function f(n) { for (let i = 0; i < (n | 0); i++) {} }");
+        assert_eq!(
+            bit_b.locals.values().copied().collect::<Vec<_>>(),
+            vec![LocalNumKind::Int]
+        );
+
+        let lit_b = analyze_fn("function f() { for (let i = 0; i < 1000; i++) {} }");
+        assert_eq!(
+            lit_b.locals.values().copied().collect::<Vec<_>>(),
+            vec![LocalNumKind::Int]
+        );
+    }
 }

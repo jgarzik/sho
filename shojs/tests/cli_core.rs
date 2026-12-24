@@ -963,3 +963,267 @@ console.log(JSON.stringify({
         r#"{"dynInt":45,"dynFloat":6,"dynNeg":0,"dynNaN":0,"dynStr":6,"varK":1952,"hoisted":[true,42],"condF":"undef","condT":7}"#
     );
 }
+
+#[test]
+fn else_if_depth_limit_and_chain_execution() {
+    let script = r#"
+let okChain = "let y = -1; if (x === 0) { y = 0; }";
+for (let i = 1; i < 100; i++) okChain += ` else if (x === ${i}) { y = ${i}; }`;
+okChain += " return y;";
+const fnOk = new Function("x", okChain);
+
+let hugeChain = "let y = -1; if (x === 0) { y = 0; }";
+for (let i = 1; i < 5000; i++) hugeChain += ` else if (x === ${i}) { y = ${i}; }`;
+hugeChain += " return y;";
+let caughtName = "";
+try {
+  new Function("x", hugeChain);
+} catch (e) {
+  caughtName = e.name;
+}
+console.log(JSON.stringify({ first: fnOk(0), mid: fnOk(57), last: fnOk(99), miss: fnOk(100), caughtName }));
+"#;
+    let out = run_shojs(&["-e", script], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "else-if test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        r#"{"first":0,"mid":57,"last":99,"miss":-1,"caughtName":"SyntaxError"}"#
+    );
+}
+
+#[test]
+fn esm_tla_large_module_unsettled_rejection_and_long_chains() {
+    let dir = std::env::temp_dir().join(format!(
+        "shojs_tla_edge_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Large TLA module (>350 top-level `if`s -> >900 CFG blocks, plus 2,000 top-level calls).
+    let mut big_mod = String::from("let acc = 0;\nfunction bump(v) { return v + 1; }\n");
+    for i in 0..400 {
+        big_mod.push_str(&format!("if (acc === {i}) {{ acc = {}; }}\n", i + 1));
+    }
+    for _ in 0..2000 {
+        big_mod.push_str("acc = bump(acc);\n");
+    }
+    big_mod.push_str(
+        "const settled = await Promise.resolve(acc);\nconsole.log('BIG_TLA=' + settled);\n",
+    );
+    let big_path = dir.join("big_tla.mjs");
+    std::fs::write(&big_path, &big_mod).unwrap();
+
+    let out_big = run_shojs(&[big_path.to_str().unwrap()], None);
+    let stdout_big = String::from_utf8_lossy(&out_big.stdout);
+    let stderr_big = String::from_utf8_lossy(&out_big.stderr);
+    assert!(
+        out_big.status.success(),
+        "Large TLA module failed:\nstdout:\n{stdout_big}\nstderr:\n{stderr_big}"
+    );
+    assert_eq!(stdout_big.trim(), "BIG_TLA=2400");
+
+    // 2. Unsettled top-level await must exit non-zero and not execute trailing code.
+    let unsettled_path = dir.join("unsettled.mjs");
+    std::fs::write(
+        &unsettled_path,
+        "await new Promise(() => {});\nconsole.log('SHOULD_NOT_RUN');\n",
+    )
+    .unwrap();
+    let out_unsettled = run_shojs(&[unsettled_path.to_str().unwrap()], None);
+    let stdout_unsettled = String::from_utf8_lossy(&out_unsettled.stdout);
+    let stderr_unsettled = String::from_utf8_lossy(&out_unsettled.stderr);
+    assert!(
+        !out_unsettled.status.success(),
+        "Unsettled TLA must fail with non-zero exit:\nstdout:\n{stdout_unsettled}\nstderr:\n{stderr_unsettled}"
+    );
+    assert!(
+        !stdout_unsettled.contains("SHOULD_NOT_RUN"),
+        "Trailing statement after unsettled TLA must not run"
+    );
+
+    // 3. Long left-nested binary & member/call chains in an ES module must not overflow `expr_has_tla`.
+    let mut chain_mod = String::from("const p = 1;\nexport const s = p");
+    for _ in 0..2000 {
+        chain_mod.push_str(" + p");
+    }
+    chain_mod.push_str(";\nconst o = { a() { return this; }, v: 7 };\nexport const c = o");
+    for _ in 0..2000 {
+        chain_mod.push_str(".a()");
+    }
+    chain_mod.push_str(".v;\nconsole.log(JSON.stringify({ s, c }));\n");
+    let chain_path = dir.join("long_chain.mjs");
+    std::fs::write(&chain_path, &chain_mod).unwrap();
+    let out_chain = run_shojs(&[chain_path.to_str().unwrap()], None);
+    let stdout_chain = String::from_utf8_lossy(&out_chain.stdout);
+    let stderr_chain = String::from_utf8_lossy(&out_chain.stderr);
+    assert!(
+        out_chain.status.success(),
+        "Long chain ESM failed:\nstdout:\n{stdout_chain}\nstderr:\n{stderr_chain}"
+    );
+    assert_eq!(stdout_chain.trim(), r#"{"s":2001,"c":7}"#);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cjs_tier0_lazy_child_preserves_dynamic_import_referrer() {
+    let dir = std::env::temp_dir().join(format!(
+        "shojs_cjs_dynimport_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let lib_dir = dir.join("lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::write(lib_dir.join("chunk.mjs"), "export const answer = 42;\n").unwrap();
+
+    // >32 KiB CJS file whose eager top-level code is Tier-0-compatible and whose
+    // cold exported function is lazily pre-parsed and performs relative `import('./chunk.mjs')`.
+    let mut big_cjs = String::from("const pad = '");
+    for _ in 0..35_000 {
+        big_cjs.push('x');
+    }
+    big_cjs.push_str(
+        "';\n\
+         function loadChunk() {\n\
+           const a = 1; const b = 2; const c = 3; const d = 4; const e = 5;\n\
+           const f = 6; const g = 7; const h = 8; const i = 9; const j = 10;\n\
+           const k = a + b + c + d + e + f + g + h + i + j + pad.length;\n\
+           return import('./chunk.mjs').then((m) => m.answer + (k > 0 ? 0 : 1));\n\
+         }\n\
+         module.exports = { loadChunk };\n",
+    );
+    std::fs::write(lib_dir.join("big.cjs"), &big_cjs).unwrap();
+    let entry_path = dir.join("entry.cjs");
+    std::fs::write(
+        &entry_path,
+        "const { loadChunk } = require('./lib/big.cjs');\n\
+         loadChunk().then((v) => console.log('CJS_DYN=' + v));\n",
+    )
+    .unwrap();
+
+    let out = run_shojs(&[entry_path.to_str().unwrap()], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "CJS Tier-0 dynamic import failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(stdout.trim(), "CJS_DYN=42");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wasm_memory_over_64mib_syncs_across_host_chunks() {
+    // Minimal Wasm module importing `env.mem` (1025 pages = 64 MiB + 64 KiB)
+    // and exporting `rw(off, val) -> i32` that reads old byte at `off` and writes `val`.
+    // Built inline as a tiny valid Wasm binary:
+    // type 0: (i32, i32) -> i32
+    // import env.mem: memory min=1025
+    // func 0: type 0
+    // export "rw": func 0
+    // code 0: (local i32) local.get 0; i32.load8_u 0 0; local.set 2; local.get 0; local.get 1; i32.store8 0 0; local.get 2
+    let script = r#"
+const mem = new WebAssembly.Memory({ initial: 1025 });
+const u8 = new Uint8Array(mem.buffer);
+const hiOff = 64 * 1024 * 1024 + 17;
+u8[0] = 7;
+u8[hiOff] = 99;
+const wasmBytes = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  // Type section: 1 type (i32, i32) -> i32
+  0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+  // Import section: env.mem memory min=1025 (LEB128: 0x81, 0x08)
+  0x02, 0x0d, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x81, 0x08,
+  // Function section: 1 func of type 0
+  0x03, 0x02, 0x01, 0x00,
+  // Export section: "rw" -> func 0
+  0x07, 0x06, 0x01, 0x02, 0x72, 0x77, 0x00, 0x00,
+  // Code section: 1 body
+  0x0a, 0x16, 0x01, 0x14, 0x01, 0x01, 0x7f,
+    0x20, 0x00, 0x2d, 0x00, 0x00, 0x21, 0x02,
+    0x20, 0x00, 0x20, 0x01, 0x3a, 0x00, 0x00,
+    0x20, 0x02, 0x0b,
+]);
+const inst = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), { env: { mem } });
+const old0 = inst.exports.rw(0, 42);
+const oldHi = inst.exports.rw(hiOff, 123);
+console.log(JSON.stringify({ old0, oldHi, new0: u8[0], newHi: u8[hiOff] }));
+"#;
+    let out = run_shojs(&["-e", script], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        ">64 MiB WebAssembly.Memory sync failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        r#"{"old0":7,"oldHi":99,"new0":42,"newHi":123}"#
+    );
+}
+
+#[test]
+fn dynamic_for_loop_f64_indexing_and_large_counter_precision() {
+    let script = r#"
+function sumTyped(ta, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    s += ta[i];
+  }
+  return s;
+}
+function fillArray(arr, n) {
+  for (let i = 0; i < n; i++) {
+    arr[i] = i * 2;
+  }
+  return arr[n - 1];
+}
+function highCounter() {
+  const out = [];
+  for (let i = 2 ** 49 - 2048; i < 2 ** 49 + 2048; i += 1024) {
+    out.push(i);
+  }
+  return out;
+}
+function infLoopBreak() {
+  let last = -1;
+  for (let i = 0; i < Infinity; i += 1024) {
+    last = i;
+    if (i >= 4096) break;
+  }
+  return last;
+}
+const u32 = new Uint32Array([10, 20, 30, 40]);
+const arr = new Array(5);
+console.log(JSON.stringify({
+  sum: sumTyped(u32, u32.length),
+  fill: fillArray(arr, 5),
+  high: highCounter(),
+  inf: infLoopBreak(),
+}));
+"#;
+    let out = run_shojs(&["-e", script], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "Dynamic for-loop f64 test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        r#"{"sum":100,"fill":8,"high":[562949953419264,562949953420288,562949953421312,562949953422336],"inf":4096}"#
+    );
+}

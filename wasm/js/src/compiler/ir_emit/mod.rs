@@ -1032,6 +1032,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 emit_f64_cmp_op(&mut self.body, op);
                 return Ok(());
             }
+            if l_flags.is_definitely_number() {
+                let lhs_f = self.alloc_f64_temp();
+                let r_val = self.alloc_i64_temp();
+                self.emit_ir(arena, lhs, ValRepr::Float64)?;
+                self.body.local_set(lhs_f);
+                self.emit_ir(arena, rhs, ValRepr::JsVal)?;
+                self.body.local_set(r_val);
+                self.emit_cmp_f64_any(op, lhs_f, r_val);
+                self.free_i64_temp(r_val);
+                self.free_f64_temp(lhs_f);
+                return Ok(());
+            }
+            if r_flags.is_definitely_number() {
+                let mark = self.save_temps();
+                let l_val = self.alloc_i64_temp();
+                let rhs_f = self.alloc_f64_temp();
+                self.emit_ir(arena, lhs, ValRepr::JsVal)?;
+                self.body.local_set(l_val);
+                if !r_flags.cannot_gc() && !l_flags.is_const_local() {
+                    self.emit_root_i64_across_gc(l_val);
+                }
+                self.emit_ir(arena, rhs, ValRepr::Float64)?;
+                self.body.local_set(rhs_f);
+                self.emit_cmp_any_f64(op, l_val, rhs_f);
+                self.free_f64_temp(rhs_f);
+                self.free_i64_temp(l_val);
+                self.restore_temps(mark);
+                return Ok(());
+            }
             let mark = self.save_temps();
             let l_val = self.alloc_i64_temp();
             let r_val = self.alloc_i64_temp();
@@ -1638,6 +1667,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_ir(arena, key, ValRepr::Int64)?;
             self.body.local_set(key_val);
             self.emit_get_elem_fast_int_val(obj_val, key_val, res_loc);
+        } else if key_flags.is_definitely_number() {
+            let key_f = self.alloc_f64_temp();
+            self.emit_ir(arena, key, ValRepr::Float64)?;
+            self.body.local_set(key_f);
+            self.emit_get_elem_fast_f64_val(obj_val, key_f, res_loc);
+            self.free_f64_temp(key_f);
         } else {
             self.emit_ir(arena, key, ValRepr::JsVal)?;
             self.body.local_set(key_val);

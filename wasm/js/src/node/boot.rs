@@ -278,21 +278,8 @@ pub fn try_run_cjs_entry(rt: &mut Runtime, src: &str) -> JsResult<Option<JsValue
     let stripped = preprocess_ts_source(&mut rt, &entry_path, clean)?;
     let wrapped =
         format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
-    let fn_val = eval_cjs_wrapper_source(&mut rt, &wrapped)?;
-    let cjs_script_id = fn_val.as_object_ref().and_then(|r| {
-        if let crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) =
-            &rt.heap.get_object(r).kind
-        {
-            Some(cf.script_id)
-        } else {
-            None
-        }
-    });
-    if let Some(sid) = cjs_script_id
-        && let Some(script) = rt.scripts.get_mut(sid as usize).and_then(Option::as_mut)
-    {
-        script.module_specifier = Some(normalize_posix_path(&entry_path));
-    }
+    let fn_val =
+        eval_cjs_wrapper_source(&mut rt, &wrapped, Some(normalize_posix_path(&entry_path)))?;
     rt.root(fn_val)?;
     rt.call_value(
         fn_val,

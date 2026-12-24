@@ -41,6 +41,7 @@ pub(crate) fn run_script_tier0(
     script_id: u32,
     src: &str,
     compiled: CompiledBytecode,
+    module_specifier: Option<String>,
 ) -> JsResult<JsValue> {
     let has_lazy = !compiled.lazy_entries.is_empty();
     if has_lazy {
@@ -62,7 +63,7 @@ pub(crate) fn run_script_tier0(
                 import_namespaces: Vec::new(),
                 import_ns_names: Vec::new(),
                 module_meta: None,
-                module_specifier: None,
+                module_specifier,
                 hotness: u32::MAX,
                 tier_up_threshold: u32::MAX,
                 wasm_bytes: 0,
@@ -320,7 +321,7 @@ mod tests {
         let prog = parse_program_with_lazy(src, false, LazyParseConfig::DEFAULT)
             .unwrap_or_else(|e| panic!("parse failed: {e}"));
         let bc = compile_script_tier0(rt, 0, &prog).expect("expected Tier-0 bytecode compilation");
-        run_script_tier0(rt, 0, src, bc).expect("Tier-0 execution failed")
+        run_script_tier0(rt, 0, src, bc, None).expect("Tier-0 execution failed")
     }
 
     #[test]
@@ -345,7 +346,7 @@ mod tests {
         )
         .expect("parse");
         let bc = compile_script_tier0(&mut rt, 1, &prog).expect("tier0");
-        assert!(run_script_tier0(&mut rt, 1, "typeof late; const late = 1;", bc).is_err());
+        assert!(run_script_tier0(&mut rt, 1, "typeof late; const late = 1;", bc, None).is_err());
 
         // Direct eval reading an outer closure `JsEnv` variable.
         let mut env = crate::gc::JsEnv::new(None, vec![JsValue::from_i32(41)]);
@@ -483,7 +484,7 @@ mod tests {
         );
         assert!(fib_bc.module.funcs[1].parent_lazy.is_some());
         assert_eq!(
-            run_script_tier0(&mut rt, 10, fib_src, fib_bc)
+            run_script_tier0(&mut rt, 10, fib_src, fib_bc, None)
                 .unwrap()
                 .as_int(),
             Some(8)
@@ -534,10 +535,22 @@ mod tests {
             parse_program_with_lazy(def_src, false, LazyParseConfig::FORCE_ALL).expect("parse");
         let def_bc = compile_script_tier0(&mut rt, 13, &def_prog).expect("tier0");
         assert_eq!(
-            run_script_tier0(&mut rt, 13, def_src, def_bc)
-                .unwrap()
-                .as_int(),
+            run_script_tier0(
+                &mut rt,
+                13,
+                def_src,
+                def_bc,
+                Some("/tmp/lib/big.cjs".to_owned()),
+            )
+            .unwrap()
+            .as_int(),
             Some(1)
+        );
+        assert_eq!(
+            rt.scripts[13]
+                .as_ref()
+                .and_then(|s| s.module_specifier.as_deref()),
+            Some("/tmp/lib/big.cjs")
         );
     }
 }

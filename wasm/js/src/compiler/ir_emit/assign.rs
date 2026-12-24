@@ -960,6 +960,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.emit_ir(arena, right, ValRepr::JsVal)?;
             self.body.local_set(val_loc);
             self.emit_set_elem_fast_int_val(obj_val, key_val, val_loc);
+        } else if key_flags.is_definitely_number() {
+            let key_f = self.alloc_f64_temp();
+            self.emit_ir(arena, key, ValRepr::Float64)?;
+            self.body.local_set(key_f);
+            self.emit_ir(arena, right, ValRepr::JsVal)?;
+            self.body.local_set(val_loc);
+            self.emit_set_elem_fast_f64_val(obj_val, key_f, val_loc);
+            self.free_f64_temp(key_f);
         } else {
             self.emit_ir(arena, key, ValRepr::JsVal)?;
             self.body.local_set(key_val);
