@@ -93,7 +93,7 @@ const IORING_ASYNC_CANCEL_USERDATA: u32 = 1 << 4;
 /// Kernel `struct __kernel_timespec` for `IORING_OP_TIMEOUT`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct KernelTimespec {
+pub struct KernelTimespec {
     pub tv_sec: i64,
     pub tv_nsec: i64,
 }
@@ -157,7 +157,7 @@ impl Default for IoUringSqe {
 /// Linux `struct io_uring_cqe` (exact 16-byte ABI layout).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IoUringCqe {
+pub struct IoUringCqe {
     pub user_data: u64,
     pub res: i32,
     pub flags: u32,
@@ -226,7 +226,7 @@ const _: () = {
 /// Holding an `Arc<IoUringFd>` guarantees the kernel ring fd remains open (and
 /// never subject to fd-number reuse) for cross-thread `IORING_OP_MSG_RING`
 /// wakeups until every reference is dropped.
-pub(crate) struct IoUringFd(OwnedFd);
+pub struct IoUringFd(OwnedFd);
 
 impl IoUringFd {
     #[inline]
@@ -242,7 +242,7 @@ impl IoUringFd {
 
 /// Error returned when the local SQ ring has no free slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RingFull;
+pub struct RingFull;
 
 /// Single-issuer Linux 6.6+ `io_uring` instance backed by RAII [`MmapRegion`]s.
 ///
@@ -250,7 +250,7 @@ pub(crate) struct RingFull;
 /// into the `sqes` array without an indirection table. Intentionally `!Send`
 /// and `!Sync` because `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN`
 /// binds submissions to the creating OS thread.
-pub(crate) struct IoUring {
+pub struct IoUring {
     fd: Arc<IoUringFd>,
     /// Optional per-thread registered ring fd index from
     /// `IORING_REGISTER_RING_FDS` (set only on `IORING_SETUP_SINGLE_ISSUER`

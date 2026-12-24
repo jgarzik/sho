@@ -178,7 +178,7 @@ fn build_x86_64_v3_isa(opt_level: &str) -> Result<OwnedTargetIsa, CompileError> 
 /// Returns the process-wide cached x86-64-v3 Cranelift ISA configured for
 /// 100% PIC `opt_level=speed` emission with preserved frame pointers and no
 /// `probestack` (`SIGILL`/`SIGFPE` traps recover via sorted `TrapSite` tables).
-fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
+pub(crate) fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
     static ISA: std::sync::OnceLock<OwnedTargetIsa> = std::sync::OnceLock::new();
     if let Some(isa) = ISA.get() {
         return Ok(isa.as_ref());
@@ -190,7 +190,7 @@ fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
 /// Returns the process-wide cached x86-64-v3 Cranelift ISA configured for
 /// 100% PIC `opt_level=none` emission for monolithic functions above
 /// [`LARGE_FUNC_FAST_OPT_INSTRS`].
-fn cached_fast_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
+pub(crate) fn cached_fast_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
     static FAST_ISA: std::sync::OnceLock<OwnedTargetIsa> = std::sync::OnceLock::new();
     if let Some(isa) = FAST_ISA.get() {
         return Ok(isa.as_ref());

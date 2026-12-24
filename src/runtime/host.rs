@@ -565,14 +565,7 @@ impl<'a> HostCaller<'a> {
     }
 
     pub(crate) fn dynamic_memory_pages(&self, h: MemoryHandle) -> Option<u32> {
-        if h.store_id != self.store.id {
-            return None;
-        }
-        let ent = self.store.memories.get(h.id as usize)?;
-        if ent.released {
-            return None;
-        }
-        Some(ent.mem.pages() as u32)
+        self.store.memory_pages(h)
     }
 
     pub(crate) fn grow_dynamic_memory(
@@ -580,34 +573,7 @@ impl<'a> HostCaller<'a> {
         h: MemoryHandle,
         delta: u32,
     ) -> Result<u32, LinkError> {
-        if h.store_id != self.store.id {
-            return Err(LinkError::Memory(MemoryError::LimitExceeded));
-        }
-        let ent = self
-            .store
-            .memories
-            .get_mut(h.id as usize)
-            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-        if ent.released {
-            return Err(LinkError::Memory(MemoryError::LimitExceeded));
-        }
-        let old = ent.mem.pages() as u32;
-        let new_total = self
-            .store
-            .total_memory_pages
-            .checked_add(delta)
-            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-        if new_total > self.store.max_memory_pages {
-            return Err(LinkError::Memory(MemoryError::LimitExceeded));
-        }
-        ent.mem
-            .grow(u64::from(delta))
-            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-        ent.view.base = ent.mem.base_ptr();
-        ent.view.byte_len = ent.mem.byte_len();
-        self.store.total_memory_pages = new_total;
-        self.store.sync_runtime_pointers();
-        Ok(old)
+        self.store.grow_memory(h, delta)
     }
 
     pub(crate) fn read_dynamic_memory(
@@ -678,34 +644,11 @@ impl<'a> HostCaller<'a> {
     }
 
     pub(crate) fn dynamic_table_len(&self, h: TableHandle) -> Option<u32> {
-        if h.store_id != self.store.id {
-            return None;
-        }
-        let tab = self.store.tables.get(h.id as usize)?;
-        if tab.released {
-            return None;
-        }
-        Some(tab.elems().len() as u32)
+        self.store.table_len(h)
     }
 
     pub(crate) fn dynamic_table_get(&self, h: TableHandle, idx: u32) -> Result<Val, LinkError> {
-        if h.store_id != self.store.id {
-            return Err(LinkError::Memory(MemoryError::LimitExceeded));
-        }
-        let tab = self
-            .store
-            .tables
-            .get(h.id as usize)
-            .filter(|t| !t.released)
-            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-        let raw = *tab
-            .elems()
-            .get(idx as usize)
-            .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
-        Ok(self.store.slot_to_val(
-            CanonValType::Ref(tab.canon_elem_type),
-            ValSlot::from_raw(raw),
-        ))
+        self.store.table_get(h, idx)
     }
 
     pub(crate) fn dynamic_table_set(
@@ -714,31 +657,7 @@ impl<'a> HostCaller<'a> {
         idx: u32,
         val: Val,
     ) -> Result<(), LinkError> {
-        if h.store_id != self.store.id {
-            return Err(LinkError::Memory(MemoryError::LimitExceeded));
-        }
-        let (elem_type, canon_rt, len) = {
-            let tab = self
-                .store
-                .tables
-                .get(h.id as usize)
-                .filter(|t| !t.released)
-                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-            (tab.elem_type, tab.canon_elem_type, tab.elems().len())
-        };
-        if (idx as usize) >= len {
-            return Err(LinkError::Trap(Trap::UndefinedElement));
-        }
-        self.store.validate_val_canon(
-            0,
-            val,
-            CanonValType::Ref(canon_rt),
-            ValType::from_ref_type(elem_type),
-        )?;
-        let raw = self.store.val_to_slot_checked(val)?.as_raw();
-        let tab = &mut self.store.tables[h.id as usize];
-        tab.set_elem(idx as usize, raw, &self.store.func_entries);
-        Ok(())
+        self.store.table_set(h, idx, val)
     }
 
     pub(crate) fn dynamic_table_grow(
@@ -747,26 +666,7 @@ impl<'a> HostCaller<'a> {
         delta: u32,
         init: Val,
     ) -> Result<u32, LinkError> {
-        if h.store_id != self.store.id {
-            return Err(LinkError::Memory(MemoryError::LimitExceeded));
-        }
-        let (elem_type, canon_rt) = {
-            let tab = self
-                .store
-                .tables
-                .get(h.id as usize)
-                .filter(|t| !t.released)
-                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
-            (tab.elem_type, tab.canon_elem_type)
-        };
-        self.store.validate_val_canon(
-            0,
-            init,
-            CanonValType::Ref(canon_rt),
-            ValType::from_ref_type(elem_type),
-        )?;
-        let raw = self.store.val_to_slot_checked(init)?.as_raw();
-        self.store.grow_table_raw(h.id, delta, raw)
+        self.store.grow_table(h, delta, init)
     }
 
     pub(crate) fn create_dynamic_global(
@@ -831,91 +731,20 @@ impl<'a> HostCaller<'a> {
     /// Releases a standalone dynamic linear memory's backing pages and slab
     /// when no `InstanceState` in the store references it.
     pub(crate) fn release_dynamic_memory(&mut self, h: MemoryHandle) {
-        if h.store_id != self.store.id {
-            return;
-        }
-        if self
-            .store
-            .instances
-            .iter()
-            .any(|inst| inst.memory_ids.contains(&h.id))
-        {
-            return;
-        }
-        let Some(ent) = self.store.memories.get_mut(h.id as usize) else {
-            return;
-        };
-        if ent.released {
-            return;
-        }
-        let pages = ent.mem.pages() as u32;
-        let slab_start = ent.mem.base_ptr() as u64;
-        let slab_end = slab_start.saturating_add(ent.mem.slab_len() as u64);
-        ent.mem.release();
-        ent.released = true;
-        ent.view = MemoryView {
-            base: ptr::null_mut(),
-            byte_len: 0,
-        };
-        if slab_start != 0
-            && let Some(pos) = self
-                .store
-                .mem_slabs
-                .iter()
-                .position(|s| s.start == slab_start && s.end == slab_end)
-        {
-            self.store.mem_slabs.swap_remove(pos);
-        }
-        self.store.total_memory_pages = self.store.total_memory_pages.saturating_sub(pages);
-        self.store.sync_runtime_pointers();
+        self.store.release_memory(h);
     }
 
     /// Releases a standalone dynamic table's element storage and quota when no
     /// `InstanceState` in the store references it.
     pub(crate) fn release_dynamic_table(&mut self, h: TableHandle) {
-        if h.store_id != self.store.id {
-            return;
-        }
-        if self
-            .store
-            .instances
-            .iter()
-            .any(|inst| inst.table_ids.contains(&h.id))
-        {
-            return;
-        }
-        let Some(tab) = self.store.tables.get_mut(h.id as usize) else {
-            return;
-        };
-        if tab.released {
-            return;
-        }
-        let elems = tab.elems().len() as u32;
-        tab.released = true;
-        tab.clear_all();
-        self.store.total_table_elements = self.store.total_table_elements.saturating_sub(elems);
-        self.store.sync_runtime_pointers();
+        self.store.release_table(h);
     }
 
     /// Clears a standalone dynamic global's value slot (releasing any GC ref or
     /// externref it holds) and tombstones the handle when no `InstanceState`
     /// in the store references it.
     pub(crate) fn release_dynamic_global(&mut self, h: GlobalHandle) {
-        if h.store_id != self.store.id {
-            return;
-        }
-        if self
-            .store
-            .instances
-            .iter()
-            .any(|inst| inst.global_ids.contains(&h.id))
-        {
-            return;
-        }
-        if let Some(g) = self.store.globals.get_mut(h.id as usize) {
-            g.val = default_slot_for_storage(CanonStorageType::Val(g.canon_val_type));
-            g.released = true;
-        }
+        self.store.release_global(h);
     }
 
     /// Instantiates `compiled` with explicit `Imports` (for `WASM_CTL_INSTANTIATE`),
@@ -1240,4 +1069,198 @@ pub(super) fn find_caller_funcref_table(store: &Store, caller_inst: InstanceId) 
         }
     }
     None
+}
+
+impl Store {
+    /// Returns the current page count of `h`, or `None` if released or foreign.
+    pub fn memory_pages(&self, h: MemoryHandle) -> Option<u32> {
+        if h.store_id != self.id {
+            return None;
+        }
+        let ent = self.memories.get(h.id as usize)?;
+        if ent.released {
+            return None;
+        }
+        Some(ent.mem.pages() as u32)
+    }
+
+    /// Grows `h` by `delta` 64 KiB pages, returning the previous page count.
+    pub fn grow_memory(&mut self, h: MemoryHandle, delta: u32) -> Result<u32, LinkError> {
+        if h.store_id != self.id {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let ent = self
+            .memories
+            .get_mut(h.id as usize)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if ent.released {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let old = ent.mem.pages() as u32;
+        let new_total = self
+            .total_memory_pages
+            .checked_add(delta)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        if new_total > self.max_memory_pages {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        ent.mem
+            .grow(u64::from(delta))
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        ent.view.base = ent.mem.base_ptr();
+        ent.view.byte_len = ent.mem.byte_len();
+        self.total_memory_pages = new_total;
+        self.sync_runtime_pointers();
+        Ok(old)
+    }
+
+    /// Returns the current element count of `h`, or `None` if released or foreign.
+    pub fn table_len(&self, h: TableHandle) -> Option<u32> {
+        if h.store_id != self.id {
+            return None;
+        }
+        let tab = self.tables.get(h.id as usize)?;
+        if tab.released {
+            return None;
+        }
+        Some(tab.elems().len() as u32)
+    }
+
+    /// Reads element `idx` from table `h`.
+    pub fn table_get(&self, h: TableHandle, idx: u32) -> Result<Val, LinkError> {
+        if h.store_id != self.id {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let tab = self
+            .tables
+            .get(h.id as usize)
+            .filter(|t| !t.released)
+            .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+        let raw = *tab
+            .elems()
+            .get(idx as usize)
+            .ok_or(LinkError::Trap(Trap::UndefinedElement))?;
+        Ok(self.slot_to_val(
+            CanonValType::Ref(tab.canon_elem_type),
+            ValSlot::from_raw(raw),
+        ))
+    }
+
+    /// Writes `val` into element `idx` of table `h`.
+    pub fn table_set(&mut self, h: TableHandle, idx: u32, val: Val) -> Result<(), LinkError> {
+        if h.store_id != self.id {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let (elem_type, canon_rt, len) = {
+            let tab = self
+                .tables
+                .get(h.id as usize)
+                .filter(|t| !t.released)
+                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+            (tab.elem_type, tab.canon_elem_type, tab.elems().len())
+        };
+        if (idx as usize) >= len {
+            return Err(LinkError::Trap(Trap::UndefinedElement));
+        }
+        self.validate_val_canon(
+            0,
+            val,
+            CanonValType::Ref(canon_rt),
+            ValType::from_ref_type(elem_type),
+        )?;
+        let raw = self.val_to_slot_checked(val)?.as_raw();
+        let tab = &mut self.tables[h.id as usize];
+        tab.set_elem(idx as usize, raw, &self.func_entries);
+        Ok(())
+    }
+
+    /// Grows table `h` by `delta` elements initialized to `init`, returning the old length.
+    pub fn grow_table(&mut self, h: TableHandle, delta: u32, init: Val) -> Result<u32, LinkError> {
+        if h.store_id != self.id {
+            return Err(LinkError::Memory(MemoryError::LimitExceeded));
+        }
+        let (elem_type, canon_rt) = {
+            let tab = self
+                .tables
+                .get(h.id as usize)
+                .filter(|t| !t.released)
+                .ok_or(LinkError::Memory(MemoryError::LimitExceeded))?;
+            (tab.elem_type, tab.canon_elem_type)
+        };
+        self.validate_val_canon(
+            0,
+            init,
+            CanonValType::Ref(canon_rt),
+            ValType::from_ref_type(elem_type),
+        )?;
+        let raw = self.val_to_slot_checked(init)?.as_raw();
+        self.grow_table_raw(h.id, delta, raw)
+    }
+
+    /// Releases a standalone linear memory when no live instance references it.
+    pub fn release_memory(&mut self, h: MemoryHandle) {
+        if h.store_id != self.id || self.instances.iter().any(|i| i.memory_ids.contains(&h.id)) {
+            return;
+        }
+        let Some(ent) = self.memories.get_mut(h.id as usize) else {
+            return;
+        };
+        if ent.released {
+            return;
+        }
+        let pages = ent.mem.pages() as u32;
+        let slab_start = ent.mem.base_ptr() as u64;
+        let slab_end = slab_start.saturating_add(ent.mem.slab_len() as u64);
+        ent.mem.release();
+        ent.released = true;
+        ent.view = MemoryView {
+            base: ptr::null_mut(),
+            byte_len: 0,
+        };
+        if slab_start != 0
+            && let Some(pos) = self
+                .mem_slabs
+                .iter()
+                .position(|s| s.start == slab_start && s.end == slab_end)
+        {
+            self.mem_slabs.swap_remove(pos);
+        }
+        self.total_memory_pages = self.total_memory_pages.saturating_sub(pages);
+        self.sync_runtime_pointers();
+    }
+
+    /// Releases a standalone table when no live instance references it.
+    pub fn release_table(&mut self, h: TableHandle) {
+        if h.store_id != self.id || self.instances.iter().any(|i| i.table_ids.contains(&h.id)) {
+            return;
+        }
+        let Some(tab) = self.tables.get_mut(h.id as usize) else {
+            return;
+        };
+        if tab.released {
+            return;
+        }
+        let elems = tab.elems().len() as u32;
+        tab.released = true;
+        tab.clear_all();
+        self.total_table_elements = self.total_table_elements.saturating_sub(elems);
+        self.sync_runtime_pointers();
+    }
+
+    /// Releases a standalone global when no live instance references it.
+    pub fn release_global(&mut self, h: GlobalHandle) {
+        if h.store_id != self.id || self.instances.iter().any(|i| i.global_ids.contains(&h.id)) {
+            return;
+        }
+        if let Some(g) = self.globals.get_mut(h.id as usize) {
+            g.val = default_slot_for_storage(CanonStorageType::Val(g.canon_val_type));
+            g.released = true;
+        }
+    }
+
+    /// Runs WasmGC collection and returns all live host-externref `u64` payloads.
+    pub fn collect_live_externref_ids(&mut self) -> Vec<u64> {
+        self.collect_gc();
+        self.gc.live_host_extern_ids()
+    }
 }
