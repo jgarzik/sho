@@ -36,21 +36,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_eq();
         self.body.if_void();
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_tee(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_const(kind_tag as i32);
         self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.i32_eqz();
         self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
         self.body.local_get(P_RT);
         self.body.i32_load(2, fast_proto_off);
@@ -320,23 +319,22 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_eq();
         self.body.if_void();
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_tee(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.i32_eqz();
         self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.local_tee(self.l_tmp_i32_b);
         self.body.i32_const(crate::gc::OBJ_KIND_MAP as i32);
         self.body.i32_eq();
         self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
         self.body.local_get(P_RT);
         self.body.i32_load(2, crate::gc::RT_OFF_FAST_MAP_PROTO);
@@ -350,7 +348,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(crate::gc::OBJ_KIND_SET as i32);
         self.body.i32_eq();
         self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
         self.body.local_get(P_RT);
         self.body.i32_load(2, crate::gc::RT_OFF_FAST_SET_PROTO);
@@ -546,27 +544,26 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_eq();
         self.body.if_void();
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_tee(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
         self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.i32_eqz();
         self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FLAGS_U32);
         self.body
             .i32_const(crate::gc::OBJ_FLAGS_WRITABLE_ARRAY as i32);
         self.body.i32_eq();
         self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
         self.body.local_get(P_RT);
         self.body.i32_load(2, crate::gc::RT_OFF_FAST_ARRAY_PROTO);
@@ -591,33 +588,32 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Reload `obj_ptr` after evaluating `arg_expr` (in case GC/alloc grew ObjectArena).
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_set(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_set(self.l_ptr_a);
 
         // Fast inline append when `len < cap` (and still writable if `arg_expr` could mutate `obj`).
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
         self.body.local_tee(self.l_tmp_i32_b);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_CAP);
         self.body.i32_lt_u();
         if need_root {
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_FLAGS_U32);
             self.body
                 .i32_const(crate::gc::OBJ_FLAGS_WRITABLE_ARRAY as i32);
             self.body.i32_eq();
             self.body.i32_and();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
             self.body.i32_eqz();
             self.body.i32_and();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_PROTO_RAW);
             self.body.local_get(P_RT);
             self.body.i32_load(2, crate::gc::RT_OFF_FAST_ARRAY_PROTO);
@@ -627,7 +623,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.if_void();
         self.body.block_void(); // $fallback
         self.body.block_void(); // $stored
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_ARRAY_ELEM_KIND);
         self.body.i32_const(crate::gc::ARRAY_ELEM_I32 as i32);
         self.body.i32_eq();
@@ -639,30 +635,28 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_const(0x1_0000_0000u64 as i64);
         self.body.i64_ge_u();
         self.body.br_if(2); // -> $fallback
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::OBJ_OFF_ARRAY_PTR);
         self.body.local_get(self.l_tmp_i32_b);
-        self.body.i32_const(2);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(2);
+        self.body.ptr_add();
         self.body.local_get(val_loc);
         self.body.i32_wrap_i64();
         self.body.i32_store(2, 0);
         self.body.br(1); // -> $stored
         self.body.else_op();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_ARRAY_ELEM_KIND);
         self.body.i32_eqz(); // ARRAY_ELEM_BOXED == 0
         self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::OBJ_OFF_ARRAY_PTR);
         self.body.local_get(self.l_tmp_i32_b);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.local_get(val_loc);
         self.body.i64_store(3, 0);
-        self.emit_obj_gc_barrier_ptr(self.l_tmp_i32_a, val_loc);
+        self.emit_obj_gc_barrier_ptr(self.l_ptr_a, val_loc);
         self.body.br(2); // -> $stored
         self.body.else_op();
         // `ARRAY_ELEM_F64`: store raw `f64` or convert `Int50 -> f64`.
@@ -670,12 +664,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_const(V_TAG_BASE as i64);
         self.body.i64_lt_u();
         self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::OBJ_OFF_ARRAY_PTR);
         self.body.local_get(self.l_tmp_i32_b);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.local_get(val_loc);
         self.body.i64_store(3, 0);
         self.body.br(3); // -> $stored
@@ -684,12 +677,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_const(V_INT_LO as i64);
         self.body.i64_lt_u();
         self.body.br_if(4); // -> $fallback
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::OBJ_OFF_ARRAY_PTR);
         self.body.local_get(self.l_tmp_i32_b);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.local_get(val_loc);
         self.body.i64_const(V_INT_BIAS as i64);
         self.body.i64_sub();
@@ -701,7 +693,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.body.end(); // $stored
 
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.local_get(self.l_tmp_i32_b);
         self.body.i32_const(1);
         self.body.i32_add();
@@ -812,21 +804,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.block_void(); // $fast_done
         self.wasm_depth += 1;
 
-        // Load `str_slot = *(u32*)(P_RT + RT_OFF_STRINGS_PTR) + ((obj_val as i32) << STR_SLOT_SHIFT)`.
+        // Load `str_slot = *(usize*)(P_RT + RT_OFF_STRINGS_PTR) + ((obj_val as u32) << STR_SLOT_SHIFT)`.
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_STRINGS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_STRINGS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::STR_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_set(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::STR_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_set(self.l_ptr_a);
 
         // Compute `u64` index `l_tmp_i64_a` and check `<u str.len`.
         if unboxed_idx {
             self.body.local_get(idx_val);
             self.body.local_tee(self.l_tmp_i64_a);
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::STR_OFF_LEN);
             self.body.i64_extend_i32_u();
             self.body.i64_lt_u();
@@ -838,23 +829,24 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i64_const(V_INT_BIAS as i64);
             self.body.i64_sub();
             self.body.local_tee(self.l_tmp_i64_a);
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::STR_OFF_LEN);
             self.body.i64_extend_i32_u();
             self.body.i64_lt_u();
             self.body.i32_and();
         }
         self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::STR_OFF_IS_UTF16);
         self.body.i32_eqz();
         self.body.if_void();
         // ASCII: 1-byte load
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::STR_OFF_PTR);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::STR_OFF_PTR);
         self.body.local_get(self.l_tmp_i64_a);
         self.body.i32_wrap_i64();
-        self.body.i32_add();
+        self.body.ptr_extend_u32();
+        self.body.ptr_add();
         self.body.i32_load8_u(0, 0);
         self.body.i64_extend_i32_u();
         self.body.i64_const(V_INT_BIAS as i64);
@@ -862,13 +854,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(res_loc);
         self.body.else_op();
         // WTF-16: 2-byte load
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::STR_OFF_PTR);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::STR_OFF_PTR);
         self.body.local_get(self.l_tmp_i64_a);
         self.body.i32_wrap_i64();
-        self.body.i32_const(1);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(1);
+        self.body.ptr_add();
         self.body.i32_load16_u(1, 0);
         self.body.i64_extend_i32_u();
         self.body.i64_const(V_INT_BIAS as i64);

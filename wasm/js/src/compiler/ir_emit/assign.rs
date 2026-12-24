@@ -794,12 +794,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 let rhs_val = self.alloc_i64_temp();
                 let res_loc = self.alloc_i64_temp();
                 if r_flags.cannot_gc() {
-                    let slots_ptr = self.alloc_i32_temp();
+                    let slots_ptr = self.alloc_ptr_temp();
                     self.emit_env_get_hop0_with_slots(slot, cur_val, slots_ptr);
                     self.emit_ir(arena, right, ValRepr::JsVal)?;
                     self.body.local_set(rhs_val);
                     self.emit_binop_val(bin_op, cur_val, rhs_val, res_loc);
                     self.body.local_get(slots_ptr);
+                    self.body.ptr_is_non_null();
                     self.body.if_void();
                     self.wasm_depth += 1;
                     self.body.local_get(slots_ptr);
@@ -810,7 +811,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_env_set_hop0_val(slot, res_loc);
                     self.body.end();
                     self.wasm_depth -= 1;
-                    self.free_i32_temp(slots_ptr);
+                    self.free_ptr_temp(slots_ptr);
                 } else {
                     self.emit_env_get_hop0_val(slot, cur_val);
                     let root = self.alloc_slot();

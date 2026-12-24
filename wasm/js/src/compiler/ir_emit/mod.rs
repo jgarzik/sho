@@ -1594,37 +1594,35 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.if_void();
 
             self.body.local_get(P_RT);
-            self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+            self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
             self.body.local_get(obj_val);
             self.body.i32_wrap_i64();
-            self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-            self.body.i32_shl();
-            self.body.i32_add();
-            self.body.local_tee(self.l_tmp_i32_a);
+            self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+            self.body.ptr_add();
+            self.body.local_tee(self.l_ptr_a);
 
             self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
             self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
             self.body.i32_eq();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load8_u(0, crate::gc::OBJ_OFF_ARRAY_ELEM_KIND);
             self.body.i32_const(crate::gc::ARRAY_ELEM_I32 as i32);
             self.body.i32_eq();
             self.body.i32_and();
             self.body.local_get(idx_val);
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
             self.body.i64_extend_i32_u();
             self.body.i64_lt_u();
             self.body.i32_and();
             self.body.if_void();
 
-            self.body.local_get(self.l_tmp_i32_a);
-            self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_PTR);
+            self.body.local_get(self.l_ptr_a);
+            self.body.ptr_load(crate::gc::OBJ_OFF_ARRAY_PTR);
             self.body.local_get(idx_val);
             self.body.i32_wrap_i64();
-            self.body.i32_const(2);
-            self.body.i32_shl();
-            self.body.i32_add();
+            self.body.ptr_shl_u32(2);
+            self.body.ptr_add();
             self.body.i32_load(2, 0);
             self.body.i32_const(0);
             self.body.i32_ne();
@@ -1858,10 +1856,10 @@ mod tests {
         }
     }
 
-    /// Reads `num_slots` from the `i32.const <num_slots>; local.set 16`
+    /// Reads `num_slots` from the `i32.const <num_slots>; local.set 18`
     /// prologue of the first suspendable function in `wasm`.
     fn first_gen_num_slots(wasm: &[u8]) -> u32 {
-        // Scan code section (id = 10) function bodies for `0x41 <sleb128> 0x21 0x10`.
+        // Scan code section (id = 10) function bodies for `0x41 <sleb128> 0x21 0x12`.
         let mut i = 8usize;
         while i < wasm.len() {
             let sec_id = wasm[i];
@@ -1886,7 +1884,7 @@ mod tests {
                     if q < body_end && wasm[q] == 0x41 {
                         let (val, vs) = read_sleb(&wasm[q + 1..body_end]);
                         let after = q + 1 + vs;
-                        if after + 1 < body_end && wasm[after] == 0x21 && wasm[after + 1] == 0x10 {
+                        if after + 1 < body_end && wasm[after] == 0x21 && wasm[after + 1] == 0x12 {
                             return val as u32;
                         }
                     }

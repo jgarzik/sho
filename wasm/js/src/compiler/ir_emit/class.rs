@@ -1004,9 +1004,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             } else {
                 self.body.local_get(self.l_sbase);
                 self.emit_p_this();
-                self.body.i32_const(3);
-                self.body.i32_shl();
-                self.body.i32_add();
+                self.body.ptr_shl_u32(3);
+                self.body.ptr_add();
                 self.body.i64_load(3, 0);
             }
             self.body.local_tee(self.l_tmp_i64_a);
@@ -1018,47 +1017,46 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.if_void();
             self.wasm_depth += 1;
 
-            // l_tmp_i32_a = objects_ptr + ((this_val as i32) << OBJ_SLOT_SHIFT)
+            // l_ptr_a = objects_ptr + ((this_val as u32) << OBJ_SLOT_SHIFT)
             self.body.local_get(P_RT);
-            self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+            self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
             self.body.local_get(self.l_tmp_i64_a);
             self.body.i32_wrap_i64();
-            self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-            self.body.i32_shl();
-            self.body.i32_add();
-            self.body.local_tee(self.l_tmp_i32_a);
+            self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+            self.body.ptr_add();
+            self.body.local_tee(self.l_ptr_a);
 
             self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
             self.body.i32_const(crate::gc::ShapeTable::EMPTY.0 as i32);
             self.body.i32_eq();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
             self.body.i32_eqz();
             self.body.i32_and();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_FLAGS_U32);
             self.body
                 .i32_const(crate::gc::OBJ_FLAGS_WRITABLE_ARRAY as i32);
             self.body.i32_eq();
             self.body.i32_and();
-            self.body.local_get(self.l_tmp_i32_a);
-            self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-            self.body.i32_eqz();
+            self.body.local_get(self.l_ptr_a);
+            self.body.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+            self.body.ptr_is_null();
             self.body.i32_and();
             self.body.if_void();
             self.wasm_depth += 1;
 
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_const(shape_id as i32);
             self.body.i32_store(2, crate::gc::OBJ_OFF_SHAPE);
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_const(fields.len() as i32);
             self.body.i32_store(2, crate::gc::OBJ_OFF_SLOTS_LEN);
             for (i, f) in fields.iter().enumerate() {
                 let PureFieldVal::ConstBits(bits) = f.val else {
                     unreachable!();
                 };
-                self.body.local_get(self.l_tmp_i32_a);
+                self.body.local_get(self.l_ptr_a);
                 self.body.i64_const(bits as i64);
                 self.body
                     .i64_store(3, crate::gc::OBJ_OFF_SLOTS_INLINE + (i as u32) * 8);

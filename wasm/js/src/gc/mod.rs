@@ -46,11 +46,11 @@ pub use object::{
     ProxyData, RT_OFF_CALL_DEPTH, RT_OFF_ENVS_PTR, RT_OFF_FAST_ARRAY_PROTO,
     RT_OFF_FAST_CALL_DISABLED, RT_OFF_FAST_MAP_PROTO, RT_OFF_FAST_MATH_IMUL_FN,
     RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_PROMISE_PROTO, RT_OFF_FAST_SET_PROTO,
-    RT_OFF_FAST_STRING_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR,
-    RT_OFF_GLOBAL_OBJ, RT_OFF_IC_TABLE_PTR, RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH,
-    RT_OFF_SCRIPT_FAST_OK_PTR, RT_OFF_STRINGS_PTR, RegExpData, RegExpStringIterData,
-    STR_OFF_IS_UTF16, STR_OFF_LEN, STR_OFF_PTR, STR_SLOT_SHIFT, SetData, SharedArrayBufferData,
-    SuspendKind, TypedArrayData, TypedArrayKind, WasmExportFnData, WeakKey,
+    RT_OFF_FAST_STRING_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_FUNC_TABLE_PTR, RT_OFF_GLOBAL_LEX_LEN,
+    RT_OFF_GLOBAL_LEX_PTR, RT_OFF_GLOBAL_OBJ, RT_OFF_IC_TABLE_PTR, RT_OFF_OBJECTS_PTR,
+    RT_OFF_PROTO_EPOCH, RT_OFF_SCRIPT_FAST_OK_PTR, RT_OFF_STRINGS_PTR, RegExpData,
+    RegExpStringIterData, STR_OFF_IS_UTF16, STR_OFF_LEN, STR_OFF_PTR, STR_SLOT_SHIFT, SetData,
+    SharedArrayBufferData, SuspendKind, TypedArrayData, TypedArrayKind, WasmExportFnData, WeakKey,
 };
 pub use shape::{DICT_MODE_THRESHOLD, DictProps, PropertyAttrs, Shape, ShapeProp, ShapeTable};
 
@@ -1551,16 +1551,16 @@ fn finalize_and_clear_dead_object(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gc_barrier_obj(rt_ptr: u32, obj_id: u32) {
+pub extern "C" fn js_rt_gc_barrier_obj(rt_ptr: usize, obj_id: u32) {
     // SAFETY: `rt_ptr` is the active `Runtime` pointer passed by compiled JS code.
-    let rt = unsafe { &mut *(rt_ptr as usize as *mut crate::runtime::Runtime) };
+    let rt = unsafe { &mut *(rt_ptr as *mut crate::runtime::Runtime) };
     rt.heap.record_old_object_write(GcRef(obj_id));
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gc_barrier_env(rt_ptr: u32, env_id: u32) {
+pub extern "C" fn js_rt_gc_barrier_env(rt_ptr: usize, env_id: u32) {
     // SAFETY: `rt_ptr` is the active `Runtime` pointer passed by compiled JS code.
-    let rt = unsafe { &mut *(rt_ptr as usize as *mut crate::runtime::Runtime) };
+    let rt = unsafe { &mut *(rt_ptr as *mut crate::runtime::Runtime) };
     rt.heap.record_old_env_write(GcRef(env_id));
 }
 
@@ -1989,6 +1989,7 @@ impl Drop for Heap {
     }
 }
 
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "precompile")))]
 const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));

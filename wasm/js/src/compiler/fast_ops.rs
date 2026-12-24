@@ -57,7 +57,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 self.body.i32_load(2, crate::gc::RT_OFF_FAST_CALL_DISABLED);
                 self.body.i32_eqz();
                 self.body.local_get(P_RT);
-                self.body.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
+                self.body.ptr_load(crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
                 self.body.i32_load8_u(0, self.mc.script_id);
                 self.body.i32_and();
                 self.body.if_void();
@@ -217,26 +217,25 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.if_void();
         self.wasm_depth += 1;
 
-        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + ((callee_loc as i32) << OBJ_SLOT_SHIFT)`.
+        // 2. `obj_ptr = *(usize*)(P_RT + RT_OFF_OBJECTS_PTR) + ((callee_loc as u32) << OBJ_SLOT_SHIFT)`.
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(callee_loc);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_tee(self.l_ptr_a);
 
         // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && fast_arity == argc
         //    && script_fast_ok[callee.script_id] != 0` (same-script OR cross-script!).
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_const(crate::gc::OBJ_KIND_FUNCTION as i32);
         self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
         self.body.i32_eqz();
         self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FAST_ARITY);
         self.body.i32_const(argc as i32);
         self.body.i32_eq();
@@ -245,11 +244,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth += 1;
 
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.ptr_load(crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
         self.body.local_tee(self.l_tmp_i32_b);
-        self.body.i32_add();
+        self.body.ptr_extend_u32();
+        self.body.ptr_add();
         self.body.i32_load8_u(0, 0);
         self.body.if_void();
         self.wasm_depth += 1;
@@ -260,7 +260,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.local_get(self.l_tmp_i32_b);
             self.body.i32_const(self.mc.script_id as i32);
             self.body.i32_ne();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
             self.body.i32_const(-1);
             self.body.i32_ne();
@@ -274,13 +274,13 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 4. Direct register-ABI `call_indirect` into `$fn_fast`!
         self.body.local_get(P_RT);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
         self.body.local_get(this_loc);
         for &loc in &arg_locs {
             self.body.local_get(loc);
         }
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_FAST_TABLE_SLOT);
         self.body.call_indirect(self.mc.fast_reg_types[argc], 0);
         self.emit_fast_call_check_throw(res_loc);
@@ -347,15 +347,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.if_void();
         self.wasm_depth += 1;
 
-        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + (lo32 << OBJ_SLOT_SHIFT)`.
+        // 2. `obj_ptr = *(usize*)(P_RT + RT_OFF_OBJECTS_PTR) + (lo32 << OBJ_SLOT_SHIFT)`.
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(self.l_faddr);
         self.body.i32_load(2, callee_slot * 8);
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_tee(self.l_ptr_a);
 
         // 3. Check `kind_tag == FUNCTION && func_tag == COMPILED && (flags & SLOW_CALL_MASK) == 0
         //    && sloppy-this-ok && script_fast_ok[callee.script_id] != 0` (same-script OR cross-script;
@@ -363,11 +362,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_const(crate::gc::OBJ_KIND_FUNCTION as i32);
         self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
         self.body.i32_eqz();
         self.body.i32_and();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
         self.body
             .i32_const(crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK as i32);
@@ -376,7 +375,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_and();
         // Also ensure sloppy non-arrow doesn't need primitive `this` boxing:
         // allowed iff `(flags & (STRICT|ARROW)) != 0 || hi32(this) == TAG_OBJECT || (hi32(this) - TAG_UNDEFINED) <u 2`.
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
         self.body.i32_const(
             (crate::gc::CompiledFnData::FLAG_STRICT | crate::gc::CompiledFnData::FLAG_ARROW) as i32,
@@ -401,16 +400,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth += 1;
 
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.ptr_load(crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
-        self.body.i32_add();
+        self.body.ptr_extend_u32();
+        self.body.ptr_add();
         self.body.i32_load8_u(0, 0);
         self.body.if_void();
         self.wasm_depth += 1;
 
         // 4. For sloppy non-arrow with nullish `this`, box to `rt.global_obj`.
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
         self.body.i32_const(
             (crate::gc::CompiledFnData::FLAG_STRICT | crate::gc::CompiledFnData::FLAG_ARROW) as i32,
@@ -453,9 +453,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i64_or();
         self.emit_abs_slot(args_base);
         self.body.i32_const(argc as i32);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_FN_TABLE_SLOT);
         self.body.call_indirect(self.mc.js_fn_type, 0);
 
@@ -585,6 +585,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Fast path 0a: direct loop-invariant slot address (zero tag/shape/IC checks).
         if let Some(addr_loc) = set_addr.or(get_addr) {
             self.body.local_get(addr_loc);
+            self.body.ptr_is_non_null();
             self.body.if_void();
             self.body.local_get(addr_loc);
             self.body.i64_load(3, 0);
@@ -603,9 +604,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_ic_base);
         self.body
             .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         if let Some(ga) = get_addr {
             self.body.local_tee(ga);
         }
@@ -663,12 +663,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_eq();
             self.body.if_void();
             self.body.local_get(P_RT);
-            self.body.i32_load(2, crate::gc::RT_OFF_STRINGS_PTR);
+            self.body.ptr_load(crate::gc::RT_OFF_STRINGS_PTR);
             self.body.local_get(obj_val);
             self.body.i32_wrap_i64();
-            self.body.i32_const(crate::gc::STR_SLOT_SHIFT as i32);
-            self.body.i32_shl();
-            self.body.i32_add();
+            self.body.ptr_shl_u32(crate::gc::STR_SLOT_SHIFT);
+            self.body.ptr_add();
             self.body.i32_load(2, crate::gc::STR_OFF_LEN);
             self.body.i64_extend_i32_u();
             self.body.i64_const(V_INT_BIAS as i64);
@@ -688,24 +687,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.if_void();
         self.wasm_depth += 1;
 
-        // 2. `obj_ptr = *(u32*)(P_RT + RT_OFF_OBJECTS_PTR) + ((obj_val as i32) << OBJ_SLOT_SHIFT)`.
+        // 2. `obj_ptr = *(usize*)(P_RT + RT_OFF_OBJECTS_PTR) + ((obj_val as u32) << OBJ_SLOT_SHIFT)`.
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_set(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_set(self.l_ptr_a);
 
         // 2b. Fast inline `Array.length` and `TypedArray.length`.
         if matches!(sym, SymRef::Direct(id) if id == crate::intern::SYM_LENGTH.0) {
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
             self.body.i32_const(crate::gc::OBJ_KIND_ARRAY as i32);
             self.body.i32_eq();
             self.body.if_void();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_ARRAY_LEN);
             self.body.i64_extend_i32_u();
             self.body.i64_const(V_INT_BIAS as i64);
@@ -714,11 +712,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.br(2);
             self.body.end();
 
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
             self.body.i32_const(crate::gc::OBJ_KIND_TYPED_ARRAY as i32);
             self.body.i32_eq();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
             self.body.i32_eqz();
             self.body.i32_and();
@@ -726,7 +724,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.body.i32_load(2, crate::gc::RT_OFF_FAST_TA_VALID);
             self.body.i32_and();
             self.body.if_void();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_TA_LIVE_LEN);
             self.body.i64_extend_i32_u();
             self.body.i64_const(V_INT_BIAS as i64);
@@ -738,62 +736,62 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 3. Monomorphic Entry 0 own-data hit (proto entries set high bit on shape):
         //    `obj.shape == fast_ic[ic].entries[0].shape && obj.kind_tag == 0`.
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.local_get(self.l_ic_base);
         self.body.i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SHAPE);
         self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         self.body.i32_eqz();
         self.body.i32_and();
         self.body.if_void();
 
         // 4. Hit: load `slots[slot]` straight into `res_loc` and optionally populate CSE cache.
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-        self.body.local_tee(self.l_tmp_i32_b);
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
-        self.body.i32_add();
-        self.body.local_get(self.l_tmp_i32_b);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        self.body.local_tee(self.l_ptr_b);
+        self.body.local_get(self.l_ptr_a);
+        self.body
+            .ptr_const(crate::gc::OBJ_OFF_SLOTS_INLINE as usize);
+        self.body.ptr_add();
+        self.body.local_get(self.l_ptr_b);
+        self.body.ptr_is_non_null();
         self.body.select();
         if let Some((shape_loc, slots_base_loc, get_addr)) = populate_cse {
-            self.body.local_tee(self.l_tmp_i32_b);
+            self.body.local_tee(self.l_ptr_b);
             self.body.local_get(self.l_ic_base);
             self.body
                 .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-            self.body.i32_const(3);
-            self.body.i32_shl();
-            self.body.i32_add();
-            let slot_addr_tmp = self.alloc_i32_temp();
+            self.body.ptr_shl_u32(3);
+            self.body.ptr_add();
+            let slot_addr_tmp = self.alloc_ptr_temp();
             self.body.local_tee(slot_addr_tmp);
             self.body.i64_load(3, 0);
             self.body.local_set(res_loc);
             // Populate CSE only when `obj.is_proto == 0` so cached `shape_loc != 0`
             // guarantees non-prototype Ordinary status for subsequent SETs too.
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
             self.body.i32_eqz();
             self.body.if_void();
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
             self.body.local_set(shape_loc);
-            self.body.local_get(self.l_tmp_i32_b);
+            self.body.local_get(self.l_ptr_b);
             self.body.local_set(slots_base_loc);
             if let Some(ga) = get_addr {
                 self.body.local_get(slot_addr_tmp);
                 self.body.local_set(ga);
             }
             self.body.end();
-            self.free_i32_temp(slot_addr_tmp);
+            self.free_ptr_temp(slot_addr_tmp);
         } else {
             self.body.local_get(self.l_ic_base);
             self.body
                 .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-            self.body.i32_const(3);
-            self.body.i32_shl();
-            self.body.i32_add();
+            self.body.ptr_shl_u32(3);
+            self.body.ptr_add();
             self.body.i64_load(3, 0);
             self.body.local_set(res_loc);
         }
@@ -808,8 +806,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let poly_fn = self.mc.ensure_ic_get_poly();
             self.body.local_get(P_RT);
             self.body.local_get(self.l_ic_base);
-            self.body.i32_const(ic_off as i32);
-            self.body.i32_add();
+            self.body.ptr_const(ic_off as usize);
+            self.body.ptr_add();
             self.body.local_get(obj_val);
             self.emit_sym_ref(sym);
             self.body.call_defined(poly_fn);
@@ -876,6 +874,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Fast path 0a: direct loop-invariant writable slot address.
         if let Some(addr_loc) = set_addr {
             self.body.local_get(addr_loc);
+            self.body.ptr_is_non_null();
             self.body.if_void();
             self.body.local_get(addr_loc);
             self.body.local_get(val_loc);
@@ -897,9 +896,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_ic_base);
         self.body
             .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         if let Some(sa) = set_addr {
             self.body.local_tee(sa);
         }
@@ -948,7 +946,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let cur_val = self.alloc_i64_temp();
         let rhs_val = self.alloc_i64_temp();
         let res_loc = self.alloc_i64_temp();
-        let slot_addr_tmp = self.alloc_i32_temp();
+        let slot_addr_tmp = self.alloc_ptr_temp();
         let sym = self.mc.intern_sym(name);
 
         let set_ic = self.mc.alloc_prop_ic();
@@ -956,7 +954,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let set_ic_off = set_ic * crate::gc::FAST_IC_STRIDE;
 
         // 1. Resolve writable own-data `slot_addr_tmp` BEFORE evaluating `right`.
-        self.body.i32_const(0);
+        self.body.ptr_const(0);
         self.body.local_set(slot_addr_tmp);
 
         self.body.block_void();
@@ -964,6 +962,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         if let Some(sa) = set_addr {
             self.body.local_get(sa);
+            self.body.ptr_is_non_null();
             self.body.if_void();
             self.body.local_get(sa);
             self.body.local_set(slot_addr_tmp);
@@ -983,9 +982,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_ic_base);
         self.body
             .i32_load(2, set_ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.local_set(slot_addr_tmp);
         if let Some(sa) = set_addr {
             self.body.local_get(slot_addr_tmp);
@@ -1007,43 +1005,43 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_eq();
         self.body.if_void();
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_tee(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.local_get(self.l_ic_base);
         self.body
             .i32_load(2, set_ic_off + crate::gc::FAST_IC_OFF_SHAPE);
         self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
         self.body.i32_or();
         self.body.i32_eqz();
         self.body.i32_and();
         self.body.if_void();
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-        self.body.local_tee(self.l_tmp_i32_b);
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
-        self.body.i32_add();
-        self.body.local_get(self.l_tmp_i32_b);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        self.body.local_tee(self.l_ptr_b);
+        self.body.local_get(self.l_ptr_a);
+        self.body
+            .ptr_const(crate::gc::OBJ_OFF_SLOTS_INLINE as usize);
+        self.body.ptr_add();
+        self.body.local_get(self.l_ptr_b);
+        self.body.ptr_is_non_null();
         self.body.select();
         self.body.local_tee(slots_base_loc);
         self.body.local_get(self.l_ic_base);
         self.body
             .i32_load(2, set_ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.local_set(slot_addr_tmp);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.local_set(shape_loc);
         if let Some(sa) = set_addr {
@@ -1058,6 +1056,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 2. Read current value via direct slot address when resolved, else out-of-line GET helper.
         self.body.local_get(slot_addr_tmp);
+        self.body.ptr_is_non_null();
         self.body.if_void();
         self.wasm_depth += 1;
         self.body.local_get(slot_addr_tmp);
@@ -1075,8 +1074,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let poly_get = self.mc.ensure_ic_get_poly();
         self.body.local_get(P_RT);
         self.body.local_get(self.l_ic_base);
-        self.body.i32_const(get_ic_off as i32);
-        self.body.i32_add();
+        self.body.ptr_const(get_ic_off as usize);
+        self.body.ptr_add();
         self.body.local_get(obj_val);
         self.emit_sym_ref(sym);
         self.body.call_defined(poly_get);
@@ -1095,8 +1094,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // permanently zeroes `slot_addr_tmp` (unlike `shape_loc`, nothing inside
         // `right` can re-populate `slot_addr_tmp`).
         let inval_marks = self.body.save_inval_marks();
-        self.body.register_call_inval(slot_addr_tmp);
-        self.body.register_var_inval(var_loc, slot_addr_tmp);
+        self.body.register_call_inval_ptr(slot_addr_tmp);
+        self.body.register_var_inval_ptr(var_loc, slot_addr_tmp);
         if !self.expr_cannot_gc(right) {
             if !self.expr_is_const_local(obj) {
                 let root = self.alloc_slot();
@@ -1134,6 +1133,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 4. Write directly only if `slot_addr_tmp` survived Step 3 un-invalidated.
         self.body.local_get(slot_addr_tmp);
+        self.body.ptr_is_non_null();
         self.body.if_void();
         self.wasm_depth += 1;
         self.body.local_get(slot_addr_tmp);
@@ -1147,8 +1147,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let poly_set = self.mc.ensure_ic_set_poly();
         self.body.local_get(P_RT);
         self.body.local_get(self.l_ic_base);
-        self.body.i32_const(set_ic_off as i32);
-        self.body.i32_add();
+        self.body.ptr_const(set_ic_off as usize);
+        self.body.ptr_add();
         self.body.local_get(obj_val);
         self.body.local_get(res_loc);
         self.emit_sym_strict_i64(sym, strict_hi);
@@ -1157,7 +1157,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.end();
         self.wasm_depth -= 1;
 
-        self.free_i32_temp(slot_addr_tmp);
+        self.free_ptr_temp(slot_addr_tmp);
         self.free_i64_temp(res_loc);
         self.free_i64_temp(rhs_val);
         self.free_i64_temp(cur_val);
@@ -1207,22 +1207,21 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // 2. `obj_ptr`.
         self.body.local_get(P_RT);
-        self.body.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        self.body.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         self.body.local_get(obj_val);
         self.body.i32_wrap_i64();
-        self.body.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        self.body.i32_shl();
-        self.body.i32_add();
-        self.body.local_tee(self.l_tmp_i32_a);
+        self.body.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        self.body.ptr_add();
+        self.body.local_tee(self.l_ptr_a);
 
         // 3. Monomorphic Entry 0 own-writable hit (proto entries set high bit on shape).
         self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
         self.body.local_get(self.l_ic_base);
         self.body.i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SHAPE);
         self.body.i32_eq();
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i32_load8_u(0, crate::gc::OBJ_OFF_IS_PROTO);
         self.body.i32_or();
         self.body.i32_eqz();
@@ -1230,42 +1229,42 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.if_void();
 
         // 4. Hit: store `val_loc` straight into `slots[slot]` and optionally populate CSE cache.
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-        self.body.local_tee(self.l_tmp_i32_b);
-        self.body.local_get(self.l_tmp_i32_a);
-        self.body.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
-        self.body.i32_add();
-        self.body.local_get(self.l_tmp_i32_b);
+        self.body.local_get(self.l_ptr_a);
+        self.body.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        self.body.local_tee(self.l_ptr_b);
+        self.body.local_get(self.l_ptr_a);
+        self.body
+            .ptr_const(crate::gc::OBJ_OFF_SLOTS_INLINE as usize);
+        self.body.ptr_add();
+        self.body.local_get(self.l_ptr_b);
+        self.body.ptr_is_non_null();
         self.body.select();
         if let Some((shape_loc, slots_base_loc, set_addr)) = populate_cse {
             self.body.local_tee(slots_base_loc);
             self.body.local_get(self.l_ic_base);
             self.body
                 .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-            self.body.i32_const(3);
-            self.body.i32_shl();
-            self.body.i32_add();
+            self.body.ptr_shl_u32(3);
+            self.body.ptr_add();
             if let Some(sa) = set_addr {
                 self.body.local_tee(sa);
             }
             self.body.local_get(val_loc);
             self.body.i64_store(3, 0);
-            self.body.local_get(self.l_tmp_i32_a);
+            self.body.local_get(self.l_ptr_a);
             self.body.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
             self.body.local_set(shape_loc);
         } else {
             self.body.local_get(self.l_ic_base);
             self.body
                 .i32_load(2, ic_off + crate::gc::FAST_IC_OFF_SLOT_KIND);
-            self.body.i32_const(3);
-            self.body.i32_shl();
-            self.body.i32_add();
+            self.body.ptr_shl_u32(3);
+            self.body.ptr_add();
             self.body.local_get(val_loc);
             self.body.i64_store(3, 0);
         }
         if !val_non_gc {
-            self.emit_obj_gc_barrier_ptr(self.l_tmp_i32_a, val_loc);
+            self.emit_obj_gc_barrier_ptr(self.l_ptr_a, val_loc);
         }
         self.body.br(2);
         self.body.end();
@@ -1278,8 +1277,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let poly_fn = self.mc.ensure_ic_set_poly();
             self.body.local_get(P_RT);
             self.body.local_get(self.l_ic_base);
-            self.body.i32_const(ic_off as i32);
-            self.body.i32_add();
+            self.body.ptr_const(ic_off as usize);
+            self.body.ptr_add();
             self.body.local_get(obj_val);
             self.body.local_get(val_loc);
             self.emit_sym_strict_i64(sym, strict_hi);

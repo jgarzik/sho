@@ -25,9 +25,11 @@ impl<'a> ModuleCompiler<'a> {
         const P_SYM_ID: u32 = 3;
 
         let mut b = FuncBody::new();
-        let l_shadow_ptr = b.add_local(4, WasmType::I32);
-        let l_objs_ptr = b.add_local(4, WasmType::I32);
-        let l_obj_ptr = b.add_local(4, WasmType::I32);
+        let l_shadow_ptr = b.add_local(4, WasmType::PTR);
+        let l_objs_ptr = b.add_local(4, WasmType::PTR);
+        let l_obj_ptr = b.add_local(4, WasmType::PTR);
+        let l_ptr_tmp = b.add_local(4, WasmType::PTR);
+        let l_ptr_tmp2 = b.add_local(4, WasmType::PTR);
         let l_shape = b.add_local(4, WasmType::I32);
         let l_proto_shape = b.add_local(4, WasmType::I32);
         let l_kind_tag = b.add_local(4, WasmType::I32);
@@ -51,17 +53,16 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_eq();
         b.if_void();
 
-        // l_objs_ptr = *(u32*)(rt + RT_OFF_OBJECTS_PTR)
+        // l_objs_ptr = *(usize*)(rt + RT_OFF_OBJECTS_PTR)
         b.local_get(P_RT_H);
-        b.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        b.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         b.local_tee(l_objs_ptr);
 
-        // l_obj_ptr = l_objs_ptr + ((P_OBJ_VAL as i32) << OBJ_SLOT_SHIFT)
+        // l_obj_ptr = l_objs_ptr + ((P_OBJ_VAL as u32) << OBJ_SLOT_SHIFT)
         b.local_get(P_OBJ_VAL);
         b.i32_wrap_i64();
-        b.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        b.ptr_add();
         b.local_tee(l_obj_ptr);
 
         b.i32_load(2, crate::gc::OBJ_OFF_SHAPE);
@@ -91,17 +92,17 @@ impl<'a> ModuleCompiler<'a> {
         b.br(1); // miss -> exit own-data if
         b.end(); // $own_hit
         b.local_get(l_obj_ptr);
-        b.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-        b.local_tee(l_tmp);
+        b.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        b.local_tee(l_ptr_tmp);
         b.local_get(l_obj_ptr);
-        b.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
-        b.i32_add();
-        b.local_get(l_tmp);
+        b.ptr_const(crate::gc::OBJ_OFF_SLOTS_INLINE as usize);
+        b.ptr_add();
+        b.local_get(l_ptr_tmp);
+        b.ptr_is_non_null();
         b.select();
         b.local_get(l_sk);
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(3);
+        b.ptr_add();
         b.i64_load(3, 0);
         b.return_op();
         b.end();
@@ -170,25 +171,24 @@ impl<'a> ModuleCompiler<'a> {
         b.if_void();
         b.local_get(l_objs_ptr);
         b.local_get(l_holder_ref);
-        b.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        b.i32_shl();
-        b.i32_add();
-        b.local_set(l_tmp);
+        b.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        b.ptr_add();
+        b.local_set(l_ptr_tmp);
 
-        b.local_get(l_tmp);
-        b.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-        b.local_tee(l_tmp2);
-        b.local_get(l_tmp);
-        b.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
-        b.i32_add();
-        b.local_get(l_tmp2);
+        b.local_get(l_ptr_tmp);
+        b.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        b.local_tee(l_ptr_tmp2);
+        b.local_get(l_ptr_tmp);
+        b.ptr_const(crate::gc::OBJ_OFF_SLOTS_INLINE as usize);
+        b.ptr_add();
+        b.local_get(l_ptr_tmp2);
+        b.ptr_is_non_null();
         b.select();
         b.local_get(l_sk);
         b.i32_const(0xFFFF);
         b.i32_and();
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(3);
+        b.ptr_add();
         b.i64_load(3, 0);
         b.return_op();
         b.else_op();
@@ -197,18 +197,16 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_eq();
         b.if_void();
         b.local_get(P_RT_H);
-        b.i32_load(2, crate::gc::RT_OFF_ENVS_PTR);
+        b.ptr_load(crate::gc::RT_OFF_ENVS_PTR);
         b.local_get(l_holder_ref);
-        b.i32_const(crate::gc::ENV_SLOT_SHIFT as i32);
-        b.i32_shl();
-        b.i32_add();
-        b.i32_load(2, crate::gc::ENV_OFF_SLOTS_PTR);
+        b.ptr_shl_u32(crate::gc::ENV_SLOT_SHIFT);
+        b.ptr_add();
+        b.ptr_load(crate::gc::ENV_OFF_SLOTS_PTR);
         b.local_get(l_sk);
         b.i32_const(0xFFFF);
         b.i32_and();
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(3);
+        b.ptr_add();
         b.i64_load(3, 0);
         b.local_tee(l_val);
         b.i64_const(V_EMPTY as i64);
@@ -229,27 +227,27 @@ impl<'a> ModuleCompiler<'a> {
 
         b.local_get(l_objs_ptr);
         b.local_get(l_holder_ref);
-        b.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        b.i32_shl();
-        b.i32_add();
-        b.local_tee(l_tmp);
+        b.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        b.ptr_add();
+        b.local_tee(l_ptr_tmp);
 
         b.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
         b.i32_const(crate::gc::OBJ_KIND_FUNCTION as i32);
         b.i32_eq();
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load8_u(0, crate::gc::OBJ_OFF_FUNC_TAG);
         b.i32_eqz();
         b.i32_and();
         b.local_get(P_RT_H);
-        b.i32_load(2, crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
-        b.local_get(l_tmp);
+        b.ptr_load(crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR);
+        b.local_get(l_ptr_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_SCRIPT_ID);
         b.local_tee(l_tmp2);
-        b.i32_add();
+        b.ptr_extend_u32();
+        b.ptr_add();
         b.i32_load8_u(0, 0);
         b.i32_and();
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FLAGS);
         b.i32_const(crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK as i32);
         b.i32_and();
@@ -257,7 +255,7 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_and();
         b.if_void();
 
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load8_u(0, crate::gc::OBJ_OFF_FN_FAST_ARITY);
         b.i32_eqz();
         b.local_get(P_RT_H);
@@ -268,7 +266,7 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_and();
         b.if_void();
 
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
         b.local_tee(l_env_raw);
         b.i32_const(-1);
@@ -286,7 +284,7 @@ impl<'a> ModuleCompiler<'a> {
         b.local_get(P_RT_H);
         b.i32_const(-1);
         b.local_get(P_OBJ_VAL);
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_FAST_TABLE_SLOT);
         b.call_indirect(self.fast_reg_types[0], 0);
         b.local_set(l_val);
@@ -313,11 +311,10 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_le_u();
         b.if_void();
         b.local_get(P_RT_H);
-        b.i32_load(2, 8);
+        b.ptr_load(8);
         b.local_get(l_sp);
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(3);
+        b.ptr_add();
         b.local_get(l_holder_ref);
         b.i64_extend_i32_u();
         b.i64_const(((TAG_OBJECT as u64) << 32) as i64);
@@ -336,7 +333,7 @@ impl<'a> ModuleCompiler<'a> {
         b.local_get(P_RT_H);
         b.local_get(l_env_raw);
         b.local_get(P_OBJ_VAL);
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_FAST_TABLE_SLOT);
         b.call_indirect(self.fast_reg_types[0], 0);
         b.local_set(l_val);
@@ -376,24 +373,23 @@ impl<'a> ModuleCompiler<'a> {
         b.if_void();
 
         b.local_get(P_RT_H);
-        b.i32_load(2, 8);
+        b.ptr_load(8);
         b.local_tee(l_shadow_ptr);
         b.local_get(l_sp);
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
-        b.local_tee(l_tmp2);
+        b.ptr_shl_u32(3);
+        b.ptr_add();
+        b.local_tee(l_ptr_tmp2);
         b.local_get(l_holder_ref);
         b.i64_extend_i32_u();
         b.i64_const(((TAG_OBJECT as u64) << 32) as i64);
         b.i64_or();
         b.i64_store(3, 0);
 
-        b.local_get(l_tmp2);
+        b.local_get(l_ptr_tmp2);
         b.i64_const(V_UNDEFINED as i64);
         b.i64_store(3, 8);
 
-        b.local_get(l_tmp2);
+        b.local_get(l_ptr_tmp2);
         b.local_get(P_OBJ_VAL);
         b.i64_store(3, 16);
 
@@ -423,9 +419,9 @@ impl<'a> ModuleCompiler<'a> {
         b.i64_or();
         b.i32_const(0);
         b.i32_const(0);
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_ENV_RAW);
-        b.local_get(l_tmp);
+        b.local_get(l_ptr_tmp);
         b.i32_load(2, crate::gc::OBJ_OFF_FN_TABLE_SLOT);
         b.call_indirect(self.js_fn_type, 0);
         b.local_set(l_sk);
@@ -434,7 +430,7 @@ impl<'a> ModuleCompiler<'a> {
         b.local_get(l_depth);
         b.i32_store(2, crate::gc::RT_OFF_CALL_DEPTH);
 
-        b.local_get(l_tmp2);
+        b.local_get(l_ptr_tmp2);
         b.i64_load(3, 8);
         b.local_set(l_val);
 
@@ -481,15 +477,14 @@ impl<'a> ModuleCompiler<'a> {
         b.end();
 
         b.local_get(P_RT_H);
-        b.i32_load(2, 8);
+        b.ptr_load(8);
         b.local_get(l_sp);
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
-        b.local_tee(l_tmp2);
+        b.ptr_shl_u32(3);
+        b.ptr_add();
+        b.local_tee(l_ptr_tmp2);
         b.local_get(P_OBJ_VAL);
         b.i64_store(3, 0);
-        b.local_get(l_tmp2);
+        b.local_get(l_ptr_tmp2);
         b.i64_const(V_UNDEFINED as i64);
         b.i64_store(3, 8);
         b.local_get(P_RT_H);
@@ -500,9 +495,10 @@ impl<'a> ModuleCompiler<'a> {
         b.i64_const(((self.script_id as u64) << 32) as i64);
         b.local_get(P_IC);
         b.local_get(P_RT_H);
-        b.i32_load(2, crate::gc::RT_OFF_IC_TABLE_PTR);
-        b.i32_load(2, self.script_id * 4);
-        b.i32_sub();
+        b.ptr_load(crate::gc::RT_OFF_IC_TABLE_PTR);
+        b.ptr_load(self.script_id * crate::wasm_emit::PTR_SIZE);
+        b.ptr_sub();
+        b.ptr_wrap_u32();
         b.i32_const(crate::gc::FAST_IC_STRIDE as i32);
         b.i32_div_u();
         b.i64_extend_i32_u();
@@ -515,7 +511,7 @@ impl<'a> ModuleCompiler<'a> {
         b.call(f_get_ic);
         b.local_set(l_sk);
 
-        b.local_get(l_tmp2);
+        b.local_get(l_ptr_tmp2);
         b.i64_load(3, 8);
         b.local_set(l_val);
         b.local_get(P_RT_H);
@@ -553,7 +549,9 @@ impl<'a> ModuleCompiler<'a> {
         const P_SYM_STRICT: u32 = 4;
 
         let mut b = FuncBody::new();
-        let l_obj_ptr = b.add_local(5, WasmType::I32);
+        let l_obj_ptr = b.add_local(5, WasmType::PTR);
+        let l_ptr_tmp = b.add_local(5, WasmType::PTR);
+        let l_ptr_tmp2 = b.add_local(5, WasmType::PTR);
         let l_shape = b.add_local(5, WasmType::I32);
         let l_sk = b.add_local(5, WasmType::I32);
         let l_tmp = b.add_local(5, WasmType::I32);
@@ -570,12 +568,11 @@ impl<'a> ModuleCompiler<'a> {
         b.if_void();
 
         b.local_get(P_RT_H);
-        b.i32_load(2, crate::gc::RT_OFF_OBJECTS_PTR);
+        b.ptr_load(crate::gc::RT_OFF_OBJECTS_PTR);
         b.local_get(P_OBJ_VAL);
         b.i32_wrap_i64();
-        b.i32_const(crate::gc::OBJ_SLOT_SHIFT as i32);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(crate::gc::OBJ_SLOT_SHIFT);
+        b.ptr_add();
         b.local_tee(l_obj_ptr);
 
         b.i32_load8_u(0, crate::gc::OBJ_OFF_KIND_TAG);
@@ -612,17 +609,17 @@ impl<'a> ModuleCompiler<'a> {
         b.end(); // $set_hit
 
         b.local_get(l_obj_ptr);
-        b.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-        b.local_tee(l_tmp);
+        b.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        b.local_tee(l_ptr_tmp);
         b.local_get(l_obj_ptr);
-        b.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
-        b.i32_add();
-        b.local_get(l_tmp);
+        b.ptr_const(crate::gc::OBJ_OFF_SLOTS_INLINE as usize);
+        b.ptr_add();
+        b.local_get(l_ptr_tmp);
+        b.ptr_is_non_null();
         b.select();
         b.local_get(l_sk);
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(3);
+        b.ptr_add();
         b.local_get(P_VAL);
         b.i64_store(3, 0);
         b.local_get(P_VAL);
@@ -654,8 +651,8 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_eq();
         b.i32_and();
         b.local_get(l_obj_ptr);
-        b.i32_load(2, crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
-        b.i32_eqz();
+        b.ptr_load(crate::gc::OBJ_OFF_SLOTS_HEAP_PTR);
+        b.ptr_is_null();
         b.i32_and();
         b.if_void();
 
@@ -717,12 +714,11 @@ impl<'a> ModuleCompiler<'a> {
         b.i32_add();
         b.i32_store(2, crate::gc::OBJ_OFF_SLOTS_LEN);
         b.local_get(l_obj_ptr);
-        b.i32_const(crate::gc::OBJ_OFF_SLOTS_INLINE as i32);
-        b.i32_add();
+        b.ptr_const(crate::gc::OBJ_OFF_SLOTS_INLINE as usize);
+        b.ptr_add();
         b.local_get(l_sk);
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
+        b.ptr_shl_u32(3);
+        b.ptr_add();
         b.local_get(P_VAL);
         b.i64_store(3, 0);
         b.local_get(P_VAL);
@@ -769,15 +765,14 @@ impl<'a> ModuleCompiler<'a> {
         b.end();
 
         b.local_get(P_RT_H);
-        b.i32_load(2, 8);
+        b.ptr_load(8);
         b.local_get(l_sp);
-        b.i32_const(3);
-        b.i32_shl();
-        b.i32_add();
-        b.local_tee(l_tmp2);
+        b.ptr_shl_u32(3);
+        b.ptr_add();
+        b.local_tee(l_ptr_tmp2);
         b.local_get(P_OBJ_VAL);
         b.i64_store(3, 0);
-        b.local_get(l_tmp2);
+        b.local_get(l_ptr_tmp2);
         b.local_get(P_VAL);
         b.i64_store(3, 8);
         b.local_get(P_RT_H);
@@ -788,9 +783,10 @@ impl<'a> ModuleCompiler<'a> {
         b.i64_const(((self.script_id as u64) << 32) as i64);
         b.local_get(P_IC);
         b.local_get(P_RT_H);
-        b.i32_load(2, crate::gc::RT_OFF_IC_TABLE_PTR);
-        b.i32_load(2, self.script_id * 4);
-        b.i32_sub();
+        b.ptr_load(crate::gc::RT_OFF_IC_TABLE_PTR);
+        b.ptr_load(self.script_id * crate::wasm_emit::PTR_SIZE);
+        b.ptr_sub();
+        b.ptr_wrap_u32();
         b.i32_const(crate::gc::FAST_IC_STRIDE as i32);
         b.i32_div_u();
         b.i64_extend_i32_u();

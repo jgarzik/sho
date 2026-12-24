@@ -519,7 +519,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
 
             let shape_local = self.body.add_local(self.param_count, WasmType::I32);
-            let slots_base_local = self.body.add_local(self.param_count, WasmType::I32);
+            let slots_base_local = self.body.add_local(self.param_count, WasmType::PTR);
             self.body.i32_const(0);
             self.body.local_set(shape_local);
             self.body.register_call_inval(shape_local);
@@ -528,11 +528,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let mut props = Vec::new();
             for (prop_name, has_get, has_set) in uses.props.iter().take(MAX_CACHED_SLOTS_PER_OBJ) {
                 let set_addr = if *has_set {
-                    let loc = self.body.add_local(self.param_count, WasmType::I32);
-                    self.body.i32_const(0);
+                    let loc = self.body.add_local(self.param_count, WasmType::PTR);
+                    self.body.ptr_const(0);
                     self.body.local_set(loc);
-                    self.body.register_call_inval(loc);
-                    self.body.register_var_inval(var_loc, loc);
+                    self.body.register_call_inval_ptr(loc);
+                    self.body.register_var_inval_ptr(var_loc, loc);
                     Some(loc)
                 } else {
                     None
@@ -540,11 +540,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 // When a property is only read (or also read before set), give it a
                 // get_addr only if it is not already covered exclusively by set_addr.
                 let get_addr = if *has_get && !*has_set {
-                    let loc = self.body.add_local(self.param_count, WasmType::I32);
-                    self.body.i32_const(0);
+                    let loc = self.body.add_local(self.param_count, WasmType::PTR);
+                    self.body.ptr_const(0);
                     self.body.local_set(loc);
-                    self.body.register_call_inval(loc);
-                    self.body.register_var_inval(var_loc, loc);
+                    self.body.register_call_inval_ptr(loc);
+                    self.body.register_var_inval_ptr(var_loc, loc);
                     Some(loc)
                 } else {
                     None
@@ -621,7 +621,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             }
 
             let shape_local = self.body.add_local(self.param_count, WasmType::I32);
-            let slots_base_local = self.body.add_local(self.param_count, WasmType::I32);
+            let slots_base_local = self.body.add_local(self.param_count, WasmType::PTR);
             self.body.i32_const(0);
             self.body.local_set(shape_local);
             self.body.register_call_inval(shape_local);

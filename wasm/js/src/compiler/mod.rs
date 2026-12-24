@@ -204,7 +204,7 @@ impl<'a> ModuleCompiler<'a> {
         let mut wasm = WasmModuleBuilder::new();
         let js_fn_type = wasm.intern_type(FuncSig {
             params: vec![
-                WasmType::I32,
+                WasmType::PTR,
                 WasmType::I64,
                 WasmType::I32,
                 WasmType::I32,
@@ -213,7 +213,7 @@ impl<'a> ModuleCompiler<'a> {
             results: vec![WasmType::I32],
         });
         let fast_reg_types = [0usize, 1, 2, 3].map(|arity| {
-            let mut params = vec![WasmType::I32, WasmType::I32, WasmType::I64];
+            let mut params = vec![WasmType::PTR, WasmType::I32, WasmType::I64];
             params.resize(3 + arity, WasmType::I64);
             wasm.intern_type(FuncSig {
                 params,
@@ -1256,6 +1256,8 @@ struct FuncCompiler<'a, 'b> {
     l_abrupt: u32,
     l_tmp_i32_a: u32,
     l_tmp_i32_b: u32,
+    l_ptr_a: u32,
+    l_ptr_b: u32,
     l_tmp_i64_a: u32,
     l_tmp_i64_b: u32,
     l_tmp_f64_a: u32,
@@ -1263,8 +1265,8 @@ struct FuncCompiler<'a, 'b> {
     l_gen_num_slots: u32,
     l_ic_base: u32,
     used_prop_ic: bool,
-    /// Pool of reusable scratch WASM `i32` locals for address/shape CSE lowering.
     free_i32_locals: Vec<u32>,
+    free_ptr_locals: Vec<u32>,
     /// Pool of reusable scratch WASM `i64` locals for register-based value lowering.
     free_i64_locals: Vec<u32>,
     /// Pool of reusable scratch WASM `f64` locals for unboxed FP expression lowering.
@@ -1389,18 +1391,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         };
         let mut body = FuncBody::new();
         let l_frame_base = body.add_local(param_count, WasmType::I32);
-        let l_sbase = body.add_local(param_count, WasmType::I32);
-        let l_faddr = body.add_local(param_count, WasmType::I32);
+        let l_sbase = body.add_local(param_count, WasmType::PTR);
+        let l_faddr = body.add_local(param_count, WasmType::PTR);
         let l_cur_env = body.add_local(param_count, WasmType::I32);
         let l_abrupt = body.add_local(param_count, WasmType::I32);
         let l_tmp_i32_a = body.add_local(param_count, WasmType::I32);
         let l_tmp_i32_b = body.add_local(param_count, WasmType::I32);
+        let l_ptr_a = body.add_local(param_count, WasmType::PTR);
+        let l_ptr_b = body.add_local(param_count, WasmType::PTR);
         let l_tmp_i64_a = body.add_local(param_count, WasmType::I64);
         let l_tmp_i64_b = body.add_local(param_count, WasmType::I64);
         let l_tmp_f64_a = body.add_local(param_count, WasmType::F64);
         let l_gen_pc = body.add_local(param_count, WasmType::I32);
         let l_gen_num_slots = body.add_local(param_count, WasmType::I32);
-        let l_ic_base = body.add_local(param_count, WasmType::I32);
+        let l_ic_base = body.add_local(param_count, WasmType::PTR);
         let l_ret_val = body.add_local(param_count, WasmType::I64);
         let l_saved_depth = body.add_local(param_count, WasmType::I32);
         let is_suspendable = flags.is_generator || flags.is_async;
@@ -1442,6 +1446,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_abrupt,
             l_tmp_i32_a,
             l_tmp_i32_b,
+            l_ptr_a,
+            l_ptr_b,
             l_tmp_i64_a,
             l_tmp_i64_b,
             l_tmp_f64_a,
@@ -1450,6 +1456,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             l_ic_base,
             used_prop_ic: false,
             free_i32_locals: Vec::new(),
+            free_ptr_locals: Vec::new(),
             free_i64_locals: Vec::new(),
             free_f64_locals: Vec::new(),
             prop_cse: HashMap::default(),
@@ -1493,7 +1500,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.used_lazy_frame = true;
         let lazy_fn = self.mc.ensure_lazy_enter();
         self.body.local_get(self.l_faddr);
-        self.body.i32_eqz();
+        self.body.ptr_is_null();
         self.body.if_void();
         self.wasm_depth += 1;
         self.body.local_get(P_RT);
@@ -1503,7 +1510,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(LAZY_FRAME_SLOTS as i32);
         self.body.call_defined(lazy_fn);
         self.body.local_tee(self.l_faddr);
-        self.body.i32_eqz();
+        self.body.ptr_is_null();
         self.body.if_void();
         self.wasm_depth += 1;
         self.body.i32_const(ABRUPT_THROW);
@@ -1705,6 +1712,16 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.wasm_depth -= 1;
     }
 
+    pub(super) fn alloc_ptr_temp(&mut self) -> u32 {
+        self.free_ptr_locals
+            .pop()
+            .unwrap_or_else(|| self.body.add_local(self.param_count, WasmType::PTR))
+    }
+
+    pub(super) fn free_ptr_temp(&mut self, loc: u32) {
+        self.free_ptr_locals.push(loc);
+    }
+
     fn add_i32_local(&mut self) -> u32 {
         self.body.add_local(self.param_count, WasmType::I32)
     }
@@ -1893,9 +1910,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn emit_abs_slot_addr_from_local(&mut self, abs_slot_local: u32) {
         self.body.local_get(self.l_sbase);
         self.body.local_get(abs_slot_local);
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
     }
 
     // Inline 8-byte NaN-boxed slot operations (zero runtime calls!)
@@ -1996,9 +2012,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     pub(super) fn emit_copy_rel_to_ret(&mut self, src_rel: u32) {
         self.body.local_get(self.l_sbase);
         self.emit_p_ret();
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, src_rel * 8);
         self.body.i64_store(3, 0);
@@ -2007,9 +2022,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     pub(super) fn emit_copy_rel_to_this(&mut self, src_rel: u32) {
         self.body.local_get(self.l_sbase);
         self.emit_p_this();
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.local_get(self.l_faddr);
         self.body.i64_load(3, src_rel * 8);
         self.body.i64_store(3, 0);
@@ -2019,18 +2033,17 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_get(self.l_faddr);
         self.body.local_get(self.l_sbase);
         self.emit_p_this();
-        self.body.i32_const(3);
-        self.body.i32_shl();
-        self.body.i32_add();
+        self.body.ptr_shl_u32(3);
+        self.body.ptr_add();
         self.body.i64_load(3, 0);
         self.body.i64_store(3, dst_rel * 8);
     }
 
     fn emit_copy_abs_param_to_rel(&mut self, src_abs_param: u32, dst_rel: u32) {
         self.emit_abs_slot_addr_from_local(src_abs_param);
-        self.body.local_set(self.l_tmp_i32_a);
+        self.body.local_set(self.l_ptr_a);
         self.body.local_get(self.l_faddr);
-        self.body.local_get(self.l_tmp_i32_a);
+        self.body.local_get(self.l_ptr_a);
         self.body.i64_load(3, 0);
         self.body.i64_store(3, dst_rel * 8);
     }
@@ -3410,6 +3423,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             if self.lazy_frame {
                 if self.used_lazy_frame || self.max_slots > LAZY_FRAME_SLOTS {
                     self.body.local_get(self.l_faddr);
+                    self.body.ptr_is_non_null();
                     self.body.if_void();
                     self.body.local_get(P_RT);
                     self.body.local_get(self.l_frame_base);
@@ -3463,18 +3477,20 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         // Recreate exact same local declarations in identical order!
         let pc = self.param_count;
         let l_frame_base = full.add_local(pc, WasmType::I32);
-        let l_sbase = full.add_local(pc, WasmType::I32);
-        let l_faddr = full.add_local(pc, WasmType::I32);
+        let l_sbase = full.add_local(pc, WasmType::PTR);
+        let l_faddr = full.add_local(pc, WasmType::PTR);
         let _l_cur_env = full.add_local(pc, WasmType::I32);
         let _l_abrupt = full.add_local(pc, WasmType::I32);
         let l_tmp_i32_a = full.add_local(pc, WasmType::I32);
-        let l_tmp_i32_b = full.add_local(pc, WasmType::I32);
+        let _l_tmp_i32_b = full.add_local(pc, WasmType::I32);
+        let l_ptr_a = full.add_local(pc, WasmType::PTR);
+        let l_ptr_b = full.add_local(pc, WasmType::PTR);
         let _l_tmp_i64_a = full.add_local(pc, WasmType::I64);
         let _l_tmp_i64_b = full.add_local(pc, WasmType::I64);
         let _l_tmp_f64_a = full.add_local(pc, WasmType::F64);
         let _l_gen_pc = full.add_local(pc, WasmType::I32);
         let _l_gen_num_slots = full.add_local(pc, WasmType::I32);
-        let l_ic_base = full.add_local(pc, WasmType::I32);
+        let l_ic_base = full.add_local(pc, WasmType::PTR);
         let _l_ret_val = full.add_local(pc, WasmType::I64);
         let _l_saved_depth = full.add_local(pc, WasmType::I32);
 
@@ -3482,7 +3498,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if needs_eager_frame {
             let f_overflow = self.mc.import_rt(crate::rt_abi::RtFn::StackOverflow);
             let num_slots = self.max_slots.max(1);
-            emit_inline_frame_enter(
+            ic_emit::emit_inline_frame_enter(
                 &mut full,
                 f_overflow,
                 num_slots,
@@ -3490,7 +3506,8 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 l_sbase,
                 l_faddr,
                 l_tmp_i32_a,
-                l_tmp_i32_b,
+                l_ptr_a,
+                l_ptr_b,
                 self.is_fast_reg,
             );
             if self.lazy_frame {
@@ -3506,20 +3523,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         }
         if self.used_prop_ic {
             full.local_get(P_RT);
-            full.i32_load(2, crate::gc::RT_OFF_IC_TABLE_PTR);
-            full.i32_load(2, self.mc.script_id * 4);
+            full.ptr_load(crate::gc::RT_OFF_IC_TABLE_PTR);
+            full.ptr_load(self.mc.script_id * crate::wasm_emit::PTR_SIZE);
             full.local_set(l_ic_base);
         }
 
-        // Prepend prologue before `self.body` preserving all locals and shifting
-        // any module-internal `call_defined` patch offsets.
         Ok(FuncBody::prepend_prologue(full, self.body))
     }
 
-    /// Assembles a compiled ES6 Generator state machine as a `loop` + `br_table`
-    /// basic-block dispatcher with shadow-frame snapshot/restore prologue.
     fn finish_generator(mut self) -> CompileResult<FuncBody> {
-        // Flush active basic block back into `self.gen_blocks`.
         self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
         self.validate_gen_block_count()?;
 
@@ -3527,11 +3539,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         let f_gen_enter = self.mc.import_rt(crate::rt_abi::RtFn::GenEnter);
 
         let num_slots = self.max_slots.max(1);
-        // Assemble directly into `self.body` (which already carries all local declarations!).
         self.body.i32_const(num_slots as i32);
         self.body.local_set(self.l_gen_num_slots);
 
-        emit_inline_frame_enter(
+        ic_emit::emit_inline_frame_enter(
             &mut self.body,
             f_overflow,
             num_slots,
@@ -3539,13 +3550,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             self.l_sbase,
             self.l_faddr,
             self.l_tmp_i32_a,
-            self.l_tmp_i32_b,
+            self.l_ptr_a,
+            self.l_ptr_b,
             false,
         );
         if self.used_prop_ic {
             self.body.local_get(P_RT);
-            self.body.i32_load(2, crate::gc::RT_OFF_IC_TABLE_PTR);
-            self.body.i32_load(2, self.mc.script_id * 4);
+            self.body.ptr_load(crate::gc::RT_OFF_IC_TABLE_PTR);
+            self.body
+                .ptr_load(self.mc.script_id * crate::wasm_emit::PTR_SIZE);
             self.body.local_set(self.l_ic_base);
         }
 
@@ -3575,91 +3588,5 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_dispatch_loop();
         self.body.i32_const(0);
         Ok(self.body)
-    }
-}
-
-/// Splices the encoded prologue instructions before the encoded body instructions
-/// while keeping the full local declarations header from `body_encoded`.
-/// Emits an inline `ShadowStack` frame reservation directly off `P_RT`
-/// (`sp` at +0, `cap` at +4, `ptr` at +8), falling back to `js_rt_stack_overflow`
-/// only when `sp + num_slots > cap`.
-#[allow(clippy::too_many_arguments)]
-fn emit_inline_frame_enter(
-    body: &mut FuncBody,
-    f_overflow: u32,
-    num_slots: u32,
-    l_frame_base: u32,
-    l_sbase: u32,
-    l_faddr: u32,
-    l_tmp_a: u32,
-    l_tmp_b: u32,
-    is_fast_reg: bool,
-) {
-    body.local_get(P_RT);
-    body.i32_load(2, 0);
-    body.local_tee(l_frame_base);
-    body.i32_const(num_slots as i32);
-    body.i32_add();
-    body.local_set(l_tmp_a);
-    // Overflow if `rt.shadow.cap <u new_sp` OR `new_sp <u frame_base` (u32 wrap).
-    body.local_get(P_RT);
-    body.i32_load(2, 4);
-    body.local_get(l_tmp_a);
-    body.i32_lt_u();
-    body.local_get(l_tmp_a);
-    body.local_get(l_frame_base);
-    body.i32_lt_u();
-    body.i32_or();
-    body.if_void();
-    body.local_get(P_RT);
-    body.call(f_overflow);
-    if is_fast_reg {
-        body.i64_const(V_EMPTY as i64);
-    } else {
-        body.i32_const(1);
-    }
-    body.return_op();
-    body.end();
-
-    // rt.shadow.sp = frame_base + num_slots
-    body.local_get(P_RT);
-    body.local_get(l_tmp_a);
-    body.i32_store(2, 0);
-
-    // sbase = rt.shadow.ptr; faddr = sbase + (frame_base << 3)
-    body.local_get(P_RT);
-    body.i32_load(2, 8);
-    body.local_tee(l_sbase);
-    body.local_get(l_frame_base);
-    body.i32_const(3);
-    body.i32_shl();
-    body.i32_add();
-    body.local_set(l_faddr);
-
-    // Initialize reserved slots to `V_UNDEFINED` before any GC safepoint.
-    if num_slots <= 12 {
-        for i in 0..num_slots {
-            body.local_get(l_faddr);
-            body.i64_const(V_UNDEFINED as i64);
-            body.i64_store(3, i * 8);
-        }
-    } else {
-        body.local_get(l_faddr);
-        body.local_tee(l_tmp_a);
-        body.i32_const((num_slots * 8) as i32);
-        body.i32_add();
-        body.local_set(l_tmp_b);
-        body.loop_void();
-        body.local_get(l_tmp_a);
-        body.i64_const(V_UNDEFINED as i64);
-        body.i64_store(3, 0);
-        body.local_get(l_tmp_a);
-        body.i32_const(8);
-        body.i32_add();
-        body.local_tee(l_tmp_a);
-        body.local_get(l_tmp_b);
-        body.i32_lt_u();
-        body.br_if(0);
-        body.end();
     }
 }

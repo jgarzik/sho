@@ -5,7 +5,6 @@ use crate::compiler::eval_script_source;
 use crate::gc::{
     GenResumeKind, JsEnv, JsFunction, JsObject, ObjectKind, PrivateKind, PropertyAttrs, SuspendKind,
 };
-use crate::host::{host_ipc_recv, host_ipc_send};
 use crate::intern::{
     SYM_DONE, SYM_LENGTH, SYM_PROTOTYPE, SYM_RETURN, SYM_THROW, SYM_VALUE, SYM_WK_ITERATOR,
 };
@@ -25,12 +24,12 @@ pub use crate::rt_abi::{
 /// Reborrows `&mut Runtime` from the `rt_ptr` passed through `invoke_compiled`
 /// for the strictly bounded duration of a single ABI callback.
 #[inline]
-fn with_rt<R>(rt_ptr: u32, f: impl FnOnce(&mut Runtime) -> R) -> R {
+fn with_rt<R>(rt_ptr: usize, f: impl FnOnce(&mut Runtime) -> R) -> R {
     // SAFETY: `rt_ptr` is the linear-memory address of the active `Runtime`
     // passed by `Runtime::invoke_compiled` into compiled JS code. The outer
     // `Runtime` reference is dormant while compiled JS executes, so creating a
     // short-lived child `&mut Runtime` here forms a strict LIFO reborrow chain.
-    let rt = unsafe { &mut *(rt_ptr as usize as *mut Runtime) };
+    let rt = unsafe { &mut *(rt_ptr as *mut Runtime) };
     f(rt)
 }
 
@@ -46,7 +45,7 @@ fn to_status(res: JsResult<()>) -> i32 {
 /// Cold helper invoked by compiled JS prologues when the inline
 /// `ShadowStack` capacity check fails.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_stack_overflow(rt_ptr: u32) {
+pub extern "C" fn js_rt_stack_overflow(rt_ptr: usize) {
     with_rt(rt_ptr, |rt| {
         rt.throw_range_error("Maximum call stack size exceeded");
     });
@@ -58,7 +57,7 @@ pub extern "C" fn js_rt_stack_overflow(rt_ptr: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_set_meta(
-    rt_ptr: u32,
+    rt_ptr: usize,
     env_ref: u32,
     script_id: u32,
     meta_idx: u32,
@@ -80,7 +79,7 @@ pub extern "C" fn js_rt_env_set_meta(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_add_var(rt_ptr: u32, env_ref: u32, sym_id: u32) {
+pub extern "C" fn js_rt_env_add_var(rt_ptr: usize, env_ref: u32, sym_id: u32) {
     with_rt(rt_ptr, |rt| {
         let sym = SymId(sym_id);
         let mut cur = if env_ref == u32::MAX {
@@ -118,7 +117,7 @@ pub extern "C" fn js_rt_env_add_var(rt_ptr: u32, env_ref: u32, sym_id: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_or_global_typeof(
-    rt_ptr: u32,
+    rt_ptr: usize,
     env_ref: u32,
     sym_id: u32,
     dst: u32,
@@ -155,7 +154,12 @@ pub extern "C" fn js_rt_env_or_global_typeof(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_or_global_get(rt_ptr: u32, env_ref: u32, sym_id: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_env_or_global_get(
+    rt_ptr: usize,
+    env_ref: u32,
+    sym_id: u32,
+    dst: u32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
         let sym = SymId(sym_id);
         let mut cur = if env_ref == u32::MAX {
@@ -188,7 +192,7 @@ pub extern "C" fn js_rt_env_or_global_get(rt_ptr: u32, env_ref: u32, sym_id: u32
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_or_global_set(
-    rt_ptr: u32,
+    rt_ptr: usize,
     env_ref: u32,
     sym_id: u32,
     src: u32,
@@ -232,7 +236,7 @@ pub extern "C" fn js_rt_env_or_global_set(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_get_new_target(rt_ptr: u32, dst: u32) {
+pub extern "C" fn js_rt_get_new_target(rt_ptr: usize, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let nt = rt
             .new_target_stack
@@ -244,7 +248,7 @@ pub extern "C" fn js_rt_get_new_target(rt_ptr: u32, dst: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_get_template_obj(rt_ptr: u32, script_id: u32, site_idx: u32, dst: u32) {
+pub extern "C" fn js_rt_get_template_obj(rt_ptr: usize, script_id: u32, site_idx: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         if let Some(cached) = rt.scripts[script_id as usize]
             .as_ref()
@@ -294,7 +298,7 @@ pub extern "C" fn js_rt_get_template_obj(rt_ptr: u32, script_id: u32, site_idx: 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_direct_eval(
-    rt_ptr: u32,
+    rt_ptr: usize,
     callee_slot: u32,
     this_slot: u32,
     args_arr_slot: u32,
@@ -350,7 +354,7 @@ pub extern "C" fn js_rt_direct_eval(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_module_import_get(
-    rt_ptr: u32,
+    rt_ptr: usize,
     script_id: u32,
     import_idx: u32,
     dst: u32,
@@ -371,7 +375,7 @@ pub extern "C" fn js_rt_module_import_get(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_module_ns_get(rt_ptr: u32, script_id: u32, ns_idx: u32, dst: u32) {
+pub extern "C" fn js_rt_module_ns_get(rt_ptr: usize, script_id: u32, ns_idx: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let ns_ref = rt.scripts[script_id as usize]
             .as_ref()
@@ -382,7 +386,7 @@ pub extern "C" fn js_rt_module_ns_get(rt_ptr: u32, script_id: u32, ns_idx: u32, 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_module_meta(rt_ptr: u32, script_id: u32, dst: u32) {
+pub extern "C" fn js_rt_module_meta(rt_ptr: usize, script_id: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let meta = rt.scripts[script_id as usize]
             .as_ref()
@@ -395,7 +399,7 @@ pub extern "C" fn js_rt_module_meta(rt_ptr: u32, script_id: u32, dst: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_dynamic_import(
-    rt_ptr: u32,
+    rt_ptr: usize,
     script_id: u32,
     spec_slot: u32,
     dst: u32,
@@ -430,7 +434,12 @@ pub extern "C" fn js_rt_dynamic_import(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_new(rt_ptr: u32, parent_env: u32, n_slots: u32, root_slot: u32) -> u32 {
+pub extern "C" fn js_rt_env_new(
+    rt_ptr: usize,
+    parent_env: u32,
+    n_slots: u32,
+    root_slot: u32,
+) -> u32 {
     with_rt(rt_ptr, |rt| {
         let parent = if parent_env == u32::MAX {
             None
@@ -445,7 +454,7 @@ pub extern "C" fn js_rt_env_new(rt_ptr: u32, parent_env: u32, n_slots: u32, root
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_clone(rt_ptr: u32, env_ref: u32, root_slot: u32) -> u32 {
+pub extern "C" fn js_rt_env_clone(rt_ptr: usize, env_ref: u32, root_slot: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
         let cloned = rt.heap.get_env(GcRef(env_ref)).clone();
         rt.maybe_gc();
@@ -481,7 +490,7 @@ fn walk_env_ref(rt: &Runtime, mut env_ref: u32, hops: u32) -> GcRef {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_init(rt_ptr: u32, env_ref: u32, slot: u32, src: u32) {
+pub extern "C" fn js_rt_env_init(rt_ptr: usize, env_ref: u32, slot: u32, src: u32) {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         rt.heap.get_env_mut(GcRef(env_ref)).slots[slot as usize] = val;
@@ -489,7 +498,13 @@ pub extern "C" fn js_rt_env_init(rt_ptr: u32, env_ref: u32, slot: u32, src: u32)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_get(rt_ptr: u32, env_ref: u32, hops: u32, slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_env_get(
+    rt_ptr: usize,
+    env_ref: u32,
+    hops: u32,
+    slot: u32,
+    dst: u32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = walk_env(rt, env_ref, hops).slots[slot as usize];
         if val.is_empty() {
@@ -503,7 +518,7 @@ pub extern "C" fn js_rt_env_get(rt_ptr: u32, env_ref: u32, hops: u32, slot: u32,
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_env_set(
-    rt_ptr: u32,
+    rt_ptr: usize,
     env_ref: u32,
     hops_slot: u64,
     src: u32,
@@ -530,7 +545,7 @@ pub extern "C" fn js_rt_env_set(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_make_closure(
-    rt_ptr: u32,
+    rt_ptr: usize,
     script_id: u32,
     fn_idx: u32,
     env_ref: u32,
@@ -556,7 +571,7 @@ pub extern "C" fn js_rt_make_closure(
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_const_str(rt_ptr: u32, script_id: u32, str_idx: u32, dst: u32) {
+pub extern "C" fn js_rt_const_str(rt_ptr: usize, script_id: u32, str_idx: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let r = rt.scripts[script_id as usize]
             .as_ref()
@@ -567,7 +582,7 @@ pub extern "C" fn js_rt_const_str(rt_ptr: u32, script_id: u32, str_idx: u32, dst
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_script_sym(rt_ptr: u32, script_id: u32, sym_idx: u32) -> u32 {
+pub extern "C" fn js_rt_script_sym(rt_ptr: usize, script_id: u32, sym_idx: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
         rt.scripts[script_id as usize]
             .as_ref()
@@ -578,7 +593,7 @@ pub extern "C" fn js_rt_script_sym(rt_ptr: u32, script_id: u32, sym_idx: u32) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_script_shape(rt_ptr: u32, script_id: u32, shape_idx: u32) -> u32 {
+pub extern "C" fn js_rt_script_shape(rt_ptr: usize, script_id: u32, shape_idx: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
         rt.scripts[script_id as usize]
             .as_ref()
@@ -589,7 +604,7 @@ pub extern "C" fn js_rt_script_shape(rt_ptr: u32, script_id: u32, shape_idx: u32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_const_bigint(rt_ptr: u32, script_id: u32, bi_idx: u32, dst: u32) {
+pub extern "C" fn js_rt_const_bigint(rt_ptr: usize, script_id: u32, bi_idx: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let r = rt.scripts[script_id as usize]
             .as_ref()
@@ -601,7 +616,7 @@ pub extern "C" fn js_rt_const_bigint(rt_ptr: u32, script_id: u32, bi_idx: u32, d
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_new_regexp(
-    rt_ptr: u32,
+    rt_ptr: usize,
     script_id: u32,
     pat_idx: u32,
     flags_idx: u32,
@@ -624,7 +639,7 @@ pub extern "C" fn js_rt_new_regexp(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_global_lex_decl(rt_ptr: u32, sym: u32, is_const: u32) -> i32 {
+pub extern "C" fn js_rt_global_lex_decl(rt_ptr: usize, sym: u32, is_const: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let name = SymId(sym);
         rt.define_global_lex(name, JsValue::EMPTY, is_const != 0);
@@ -633,7 +648,7 @@ pub extern "C" fn js_rt_global_lex_decl(rt_ptr: u32, sym: u32, is_const: u32) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_global_lex_init(rt_ptr: u32, sym: u32, src: u32, is_const: u32) {
+pub extern "C" fn js_rt_global_lex_init(rt_ptr: usize, sym: u32, src: u32, is_const: u32) {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         rt.define_global_lex(SymId(sym), val, is_const != 0);
@@ -641,7 +656,7 @@ pub extern "C" fn js_rt_global_lex_init(rt_ptr: u32, sym: u32, src: u32, is_cons
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_global_var_decl(rt_ptr: u32, sym: u32) {
+pub extern "C" fn js_rt_global_var_decl(rt_ptr: usize, sym: u32) {
     with_rt(rt_ptr, |rt| {
         let key = SymId(sym);
         if !rt.has_own_property(rt.global_obj, key) {
@@ -656,7 +671,7 @@ pub extern "C" fn js_rt_global_var_decl(rt_ptr: u32, sym: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_global_var_set(rt_ptr: u32, sym: u32, src: u32) -> i32 {
+pub extern "C" fn js_rt_global_var_set(rt_ptr: usize, sym: u32, src: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         let global = JsValue::from_object(rt.global_obj);
@@ -668,7 +683,7 @@ pub extern "C" fn js_rt_global_var_set(rt_ptr: u32, sym: u32, src: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_global_get(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_global_get(rt_ptr: usize, sym: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| match rt.get_global_binding(SymId(sym)) {
         Ok(v) => {
             rt.shadow.set(dst as usize, v);
@@ -679,7 +694,7 @@ pub extern "C" fn js_rt_global_get(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_global_typeof(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_global_typeof(rt_ptr: usize, sym: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let name = SymId(sym);
         if let Some((val, _)) = rt.get_global_lex_entry(name) {
@@ -709,7 +724,7 @@ pub extern "C" fn js_rt_global_typeof(rt_ptr: u32, sym: u32, dst: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_global_set(rt_ptr: u32, sym: u32, src: u32, strict: u32) -> i32 {
+pub extern "C" fn js_rt_global_set(rt_ptr: usize, sym: u32, src: u32, strict: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         to_status(rt.set_global_binding(SymId(sym), val, strict != 0))
@@ -721,7 +736,7 @@ pub extern "C" fn js_rt_global_set(rt_ptr: u32, sym: u32, src: u32, strict: u32)
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_to_bool(rt_ptr: u32, src: u32) -> i32 {
+pub extern "C" fn js_rt_to_bool(rt_ptr: usize, src: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         i32::from(rt.to_boolean(val))
@@ -729,7 +744,12 @@ pub extern "C" fn js_rt_to_bool(rt_ptr: u32, src: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_inc_dec(rt_ptr: u32, old_slot: u32, new_slot: u32, delta_sign: i32) -> i32 {
+pub extern "C" fn js_rt_inc_dec(
+    rt_ptr: usize,
+    old_slot: u32,
+    new_slot: u32,
+    delta_sign: i32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(old_slot as usize);
         match rt.to_numeric(val) {
@@ -758,7 +778,7 @@ pub extern "C" fn js_rt_inc_dec(rt_ptr: u32, old_slot: u32, new_slot: u32, delta
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_concat_str(rt_ptr: u32, lhs: u32, rhs: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_concat_str(rt_ptr: usize, lhs: u32, rhs: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let a = rt.shadow.get(lhs as usize);
         let b = rt.shadow.get(rhs as usize);
@@ -775,7 +795,7 @@ pub extern "C" fn js_rt_concat_str(rt_ptr: u32, lhs: u32, rhs: u32, dst: u32) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_unary(rt_ptr: u32, op: u32, src: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_unary(rt_ptr: usize, op: u32, src: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(src as usize);
         let res: JsResult<JsValue> = match op {
@@ -801,7 +821,7 @@ pub extern "C" fn js_rt_unary(rt_ptr: u32, op: u32, src: u32, dst: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_binop(rt_ptr: u32, op: u32, lhs: u32, rhs: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_binop(rt_ptr: usize, op: u32, lhs: u32, rhs: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let a = rt.shadow.get(lhs as usize);
         let b = rt.shadow.get(rhs as usize);
@@ -845,7 +865,7 @@ pub extern "C" fn js_rt_binop(rt_ptr: u32, op: u32, lhs: u32, rhs: u32, dst: u32
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_new_object(rt_ptr: u32, dst: u32) {
+pub extern "C" fn js_rt_new_object(rt_ptr: usize, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let obj = rt.alloc_ordinary_object();
         rt.shadow.set(dst as usize, obj);
@@ -854,7 +874,7 @@ pub extern "C" fn js_rt_new_object(rt_ptr: u32, dst: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_new_object_shape(
-    rt_ptr: u32,
+    rt_ptr: usize,
     shape_id: u32,
     vals_base: u32,
     count: u32,
@@ -901,7 +921,7 @@ pub extern "C" fn js_rt_new_object_shape(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_define_prop_sym(rt_ptr: u32, obj_slot: u32, sym: u32, val_slot: u32) {
+pub extern "C" fn js_rt_define_prop_sym(rt_ptr: usize, obj_slot: u32, sym: u32, val_slot: u32) {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
         let val = rt.shadow.get(val_slot as usize);
@@ -912,7 +932,7 @@ pub extern "C" fn js_rt_define_prop_sym(rt_ptr: u32, obj_slot: u32, sym: u32, va
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_new_array(rt_ptr: u32, dst: u32) {
+pub extern "C" fn js_rt_new_array(rt_ptr: usize, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let arr = rt.alloc_array(Vec::new());
         rt.shadow.set(dst as usize, arr);
@@ -920,7 +940,7 @@ pub extern "C" fn js_rt_new_array(rt_ptr: u32, dst: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_array_push(rt_ptr: u32, arr_slot: u32, val_slot: u32) {
+pub extern "C" fn js_rt_array_push(rt_ptr: usize, arr_slot: u32, val_slot: u32) {
     with_rt(rt_ptr, |rt| {
         let arr = rt.shadow.get(arr_slot as usize);
         let val = rt.shadow.get(val_slot as usize);
@@ -933,7 +953,7 @@ pub extern "C" fn js_rt_array_push(rt_ptr: u32, arr_slot: u32, val_slot: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
+pub extern "C" fn js_rt_array_push_hole(rt_ptr: usize, arr_slot: u32) {
     with_rt(rt_ptr, |rt| {
         let arr = rt.shadow.get(arr_slot as usize);
         if let Some(r) = arr.as_object_ref()
@@ -950,7 +970,7 @@ pub extern "C" fn js_rt_array_push_hole(rt_ptr: u32, arr_slot: u32) {
 /// and `Set.prototype.{add,has,delete}` when the receiver is a plain `Map`/`Set`
 /// inheriting an unmutated intrinsic prototype (zero `ShadowStack` spills).
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_map_get_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> u64 {
+pub extern "C" fn js_rt_map_get_fast(rt_ptr: usize, obj_ref: u32, key_bits: u64) -> u64 {
     with_rt(rt_ptr, |rt| {
         crate::builtins::map_get(rt, GcRef(obj_ref), JsValue::from_bits(key_bits))
             .unwrap_or(JsValue::UNDEFINED)
@@ -959,7 +979,7 @@ pub extern "C" fn js_rt_map_get_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_map_set_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64, val_bits: u64) {
+pub extern "C" fn js_rt_map_set_fast(rt_ptr: usize, obj_ref: u32, key_bits: u64, val_bits: u64) {
     with_rt(rt_ptr, |rt| {
         crate::builtins::map_set(
             rt,
@@ -971,7 +991,7 @@ pub extern "C" fn js_rt_map_set_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64, v
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_map_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+pub extern "C" fn js_rt_map_has_fast(rt_ptr: usize, obj_ref: u32, key_bits: u64) -> i32 {
     with_rt(rt_ptr, |rt| {
         i32::from(crate::builtins::map_has(
             rt,
@@ -982,7 +1002,7 @@ pub extern "C" fn js_rt_map_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_map_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+pub extern "C" fn js_rt_map_delete_fast(rt_ptr: usize, obj_ref: u32, key_bits: u64) -> i32 {
     with_rt(rt_ptr, |rt| {
         i32::from(crate::builtins::map_delete(
             rt,
@@ -993,14 +1013,14 @@ pub extern "C" fn js_rt_map_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_set_add_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) {
+pub extern "C" fn js_rt_set_add_fast(rt_ptr: usize, obj_ref: u32, key_bits: u64) {
     with_rt(rt_ptr, |rt| {
         crate::builtins::set_add(rt, GcRef(obj_ref), JsValue::from_bits(key_bits));
     });
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_set_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+pub extern "C" fn js_rt_set_has_fast(rt_ptr: usize, obj_ref: u32, key_bits: u64) -> i32 {
     with_rt(rt_ptr, |rt| {
         i32::from(crate::builtins::set_has(
             rt,
@@ -1011,7 +1031,7 @@ pub extern "C" fn js_rt_set_has_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_set_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64) -> i32 {
+pub extern "C" fn js_rt_set_delete_fast(rt_ptr: usize, obj_ref: u32, key_bits: u64) -> i32 {
     with_rt(rt_ptr, |rt| {
         i32::from(crate::builtins::set_delete(
             rt,
@@ -1026,7 +1046,7 @@ pub extern "C" fn js_rt_set_delete_fast(rt_ptr: u32, obj_ref: u32, key_bits: u64
 /// Returns the child `Promise` `JsValue` bits, or `V_EMPTY` on pending exception.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_promise_then_fast(
-    rt_ptr: u32,
+    rt_ptr: usize,
     p_ref: u32,
     on_ful_bits: u64,
     on_rej_bits: u64,
@@ -1090,7 +1110,7 @@ pub extern "C" fn js_rt_promise_then_fast(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_array_push_intrinsic(
-    rt_ptr: u32,
+    rt_ptr: usize,
     arr_slot: u32,
     val_slot: u32,
     dst: u32,
@@ -1133,7 +1153,12 @@ pub extern "C" fn js_rt_array_push_intrinsic(
 /// Intrinsic `String.prototype.charCodeAt` fallback for out-of-bounds or
 /// non-integer indices on string primitives.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_str_char_code_at(rt_ptr: u32, s_slot: u32, idx_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_str_char_code_at(
+    rt_ptr: usize,
+    s_slot: u32,
+    idx_slot: u32,
+    dst: u32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
         let s = rt.shadow.get(s_slot as usize);
         let idx = rt.shadow.get(idx_slot as usize);
@@ -1157,7 +1182,7 @@ pub extern "C" fn js_rt_str_char_code_at(rt_ptr: u32, s_slot: u32, idx_slot: u32
 /// property lookup and `call_value` overhead when `String.prototype` is intact.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_str_slice(
-    rt_ptr: u32,
+    rt_ptr: usize,
     s_slot: u32,
     start_slot: u32,
     end_slot: u32,
@@ -1205,7 +1230,12 @@ pub extern "C" fn js_rt_str_slice(
 /// Direct intrinsic `String.prototype.indexOf(needle)` helper bypassing
 /// property lookup and `call_value` overhead when `String.prototype` is intact.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_str_index_of(rt_ptr: u32, s_slot: u32, needle_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_str_index_of(
+    rt_ptr: usize,
+    s_slot: u32,
+    needle_slot: u32,
+    dst: u32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
         let s = rt.shadow.get(s_slot as usize);
         let needle = rt.shadow.get(needle_slot as usize);
@@ -1277,7 +1307,7 @@ fn append_iterable_into_rooted_array(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_array_spread(rt_ptr: u32, arr_slot: u32, iter_slot: u32) -> i32 {
+pub extern "C" fn js_rt_array_spread(rt_ptr: usize, arr_slot: u32, iter_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let arr = rt.shadow.get(arr_slot as usize);
         let iter_val = rt.shadow.get(iter_slot as usize);
@@ -1289,7 +1319,7 @@ pub extern "C" fn js_rt_array_spread(rt_ptr: u32, arr_slot: u32, iter_slot: u32)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_object_spread(rt_ptr: u32, dst_slot: u32, src_slot: u32) -> i32 {
+pub extern "C" fn js_rt_object_spread(rt_ptr: usize, dst_slot: u32, src_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let dst = rt.shadow.get(dst_slot as usize);
         let src = rt.shadow.get(src_slot as usize);
@@ -1317,7 +1347,7 @@ pub extern "C" fn js_rt_object_spread(rt_ptr: u32, dst_slot: u32, src_slot: u32)
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_define_accessor(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     key_slot: u32,
     fn_slot: u32,
@@ -1390,7 +1420,7 @@ fn js_rt_get_prop_ic_slow(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_get_prop_ic(
-    rt_ptr: u32,
+    rt_ptr: usize,
     ic_packed: u64,
     obj_slot: u32,
     sym: u32,
@@ -1590,7 +1620,7 @@ fn js_rt_set_prop_ic_slow(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_set_prop_ic(
-    rt_ptr: u32,
+    rt_ptr: usize,
     ic_packed: u64,
     obj_slot: u32,
     sym_strict: u64,
@@ -1675,7 +1705,7 @@ pub extern "C" fn js_rt_set_prop_ic(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_get_prop(rt_ptr: u32, obj_slot: u32, sym: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_get_prop(rt_ptr: usize, obj_slot: u32, sym: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
         match rt.get_property_sym(obj, SymId(sym)) {
@@ -1690,7 +1720,7 @@ pub extern "C" fn js_rt_get_prop(rt_ptr: u32, obj_slot: u32, sym: u32, dst: u32)
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_set_prop(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     sym: u32,
     val_slot: u32,
@@ -1708,7 +1738,7 @@ pub extern "C" fn js_rt_set_prop(
 
 /// Cold fallback for inline intrinsic unary `Math.*(arg)`.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_math_unary(rt_ptr: u32, op: u32, arg_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_math_unary(rt_ptr: usize, op: u32, arg_slot: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         crate::builtins::number_math::rt_math_unary(rt, op, arg_slot, dst)
     })
@@ -1717,7 +1747,7 @@ pub extern "C" fn js_rt_math_unary(rt_ptr: u32, op: u32, arg_slot: u32, dst: u32
 /// Cold fallback for inline intrinsic binary `Math.{imul,min,max}(a, b)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_math_binary(
-    rt_ptr: u32,
+    rt_ptr: usize,
     op: u32,
     lhs_slot: u32,
     rhs_slot: u32,
@@ -1729,7 +1759,7 @@ pub extern "C" fn js_rt_math_binary(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_get_elem(rt_ptr: u32, obj_slot: u32, key_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_get_elem(rt_ptr: usize, obj_slot: u32, key_slot: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
         let key = rt.shadow.get(key_slot as usize);
@@ -1755,7 +1785,7 @@ pub extern "C" fn js_rt_get_elem(rt_ptr: u32, obj_slot: u32, key_slot: u32, dst:
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_set_elem(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     key_slot: u32,
     val_slot: u32,
@@ -1785,7 +1815,7 @@ pub extern "C" fn js_rt_set_elem(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_delete_elem(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     key_slot: u32,
     dst: u32,
@@ -1806,7 +1836,7 @@ pub extern "C" fn js_rt_delete_elem(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_setup_class(
-    rt_ptr: u32,
+    rt_ptr: usize,
     ctor_slot: u32,
     super_slot: u32,
     has_super: u32,
@@ -1863,7 +1893,7 @@ pub extern "C" fn js_rt_setup_class(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_get_super_prop(
-    rt_ptr: u32,
+    rt_ptr: usize,
     super_ctor_slot: u32,
     this_slot: u32,
     key_slot: u32,
@@ -1897,7 +1927,7 @@ pub extern "C" fn js_rt_get_super_prop(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_get_super_prop_static(
-    rt_ptr: u32,
+    rt_ptr: usize,
     super_ctor_slot: u32,
     this_slot: u32,
     key_slot: u32,
@@ -1921,7 +1951,7 @@ pub extern "C" fn js_rt_get_super_prop_static(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_alloc_private_brand(rt_ptr: u32, dst: u32) {
+pub extern "C" fn js_rt_alloc_private_brand(rt_ptr: usize, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let id = rt.alloc_private_brand();
         rt.shadow
@@ -1931,7 +1961,7 @@ pub extern "C" fn js_rt_alloc_private_brand(rt_ptr: u32, dst: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_new_private_name(
-    rt_ptr: u32,
+    rt_ptr: usize,
     brand_slot: u32,
     is_static: u32,
     kind_tag: u32,
@@ -1961,7 +1991,7 @@ pub extern "C" fn js_rt_new_private_name(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_set_private_elem_fn(
-    rt_ptr: u32,
+    rt_ptr: usize,
     priv_slot: u32,
     fn_slot: u32,
     role_tag: u32,
@@ -1998,7 +2028,7 @@ pub extern "C" fn js_rt_set_private_elem_fn(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_private_brand_add(rt_ptr: u32, obj_slot: u32, brand_slot: u32) -> i32 {
+pub extern "C" fn js_rt_private_brand_add(rt_ptr: usize, obj_slot: u32, brand_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
         let brand_id = rt
@@ -2015,7 +2045,7 @@ pub extern "C" fn js_rt_private_brand_add(rt_ptr: u32, obj_slot: u32, brand_slot
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_private_field_add(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     priv_slot: u32,
     val_slot: u32,
@@ -2032,7 +2062,7 @@ pub extern "C" fn js_rt_private_field_add(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_private_get(rt_ptr: u32, obj_slot: u32, priv_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_private_get(rt_ptr: usize, obj_slot: u32, priv_slot: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
         let priv_val = rt.shadow.get(priv_slot as usize);
@@ -2048,7 +2078,7 @@ pub extern "C" fn js_rt_private_get(rt_ptr: u32, obj_slot: u32, priv_slot: u32, 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_private_set(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     priv_slot: u32,
     val_slot: u32,
@@ -2065,7 +2095,7 @@ pub extern "C" fn js_rt_private_set(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_private_has(rt_ptr: u32, obj_slot: u32, priv_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_private_has(rt_ptr: usize, obj_slot: u32, priv_slot: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
         let priv_val = rt.shadow.get(priv_slot as usize);
@@ -2081,7 +2111,7 @@ pub extern "C" fn js_rt_private_has(rt_ptr: u32, obj_slot: u32, priv_slot: u32, 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_define_data_prop(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     key_slot: u32,
     val_slot: u32,
@@ -2099,7 +2129,7 @@ pub extern "C" fn js_rt_define_data_prop(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_init_fields_shape(
-    rt_ptr: u32,
+    rt_ptr: usize,
     this_slot: u32,
     shape_id: u32,
     vals_base: u32,
@@ -2112,7 +2142,7 @@ pub extern "C" fn js_rt_init_fields_shape(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_define_class_method(
-    rt_ptr: u32,
+    rt_ptr: usize,
     obj_slot: u32,
     key_slot: u32,
     fn_slot: u32,
@@ -2129,7 +2159,7 @@ pub extern "C" fn js_rt_define_class_method(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_to_prop_key_val(rt_ptr: u32, key_slot: u32, dst: u32) -> i32 {
+pub extern "C" fn js_rt_to_prop_key_val(rt_ptr: usize, key_slot: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let key = rt.shadow.get(key_slot as usize);
         let prim = match rt.to_primitive_hint(key, crate::runtime::ToPrimitiveHint::String) {
@@ -2152,7 +2182,7 @@ pub extern "C" fn js_rt_to_prop_key_val(rt_ptr: u32, key_slot: u32, dst: u32) ->
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_for_in_keys(rt_ptr: u32, obj_slot: u32, dst_arr: u32) -> i32 {
+pub extern "C" fn js_rt_for_in_keys(rt_ptr: usize, obj_slot: u32, dst_arr: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(obj_slot as usize);
         let Ok(keys) = rt.for_in_keys(val) else {
@@ -2174,7 +2204,7 @@ pub extern "C" fn js_rt_for_in_keys(rt_ptr: u32, obj_slot: u32, dst_arr: u32) ->
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_iter_open(
-    rt_ptr: u32,
+    rt_ptr: usize,
     iterable_slot: u32,
     iter_slot: u32,
     next_slot: u32,
@@ -2198,7 +2228,7 @@ pub extern "C" fn js_rt_iter_open(
 /// - `2`: threw an exception (stored in `pending_exception`)
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_iter_step(
-    rt_ptr: u32,
+    rt_ptr: usize,
     iter_slot: u32,
     next_slot: u32,
     val_slot: u32,
@@ -2220,7 +2250,7 @@ pub extern "C" fn js_rt_iter_step(
 /// Drains all remaining elements from an open iterator into a fresh array in `dst_slot`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_iter_drain(
-    rt_ptr: u32,
+    rt_ptr: usize,
     iter_slot: u32,
     next_slot: u32,
     dst_slot: u32,
@@ -2253,7 +2283,7 @@ pub extern "C" fn js_rt_iter_drain(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_iter_close(rt_ptr: u32, iter_slot: u32, is_throw: u32) -> i32 {
+pub extern "C" fn js_rt_iter_close(rt_ptr: usize, iter_slot: u32, is_throw: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let iter = rt.shadow.get(iter_slot as usize);
         to_status(rt.iterator_close(iter, is_throw != 0))
@@ -2271,7 +2301,12 @@ pub extern "C" fn js_rt_iter_close(rt_ptr: u32, iter_slot: u32, is_throw: u32) -
 /// When `pc > 0`, restores the generator's saved shadow-stack frame directly
 /// into `shadow[f_base .. f_base + num_slots]` without intermediate allocation.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_slots: u32) -> u64 {
+pub extern "C" fn js_rt_gen_enter(
+    rt_ptr: usize,
+    gen_slot: u32,
+    f_base: u32,
+    num_slots: u32,
+) -> u64 {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
         let Some(gen_ref) = gen_val.as_object_ref() else {
@@ -2299,7 +2334,7 @@ pub extern "C" fn js_rt_gen_enter(rt_ptr: u32, gen_slot: u32, f_base: u32, num_s
 
 /// Copies the original receiver `this` captured at call time into `dst_slot`.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_get_this(rt_ptr: u32, gen_slot: u32, dst_slot: u32) {
+pub extern "C" fn js_rt_gen_get_this(rt_ptr: usize, gen_slot: u32, dst_slot: u32) {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
         let this_v = gen_val
@@ -2316,7 +2351,7 @@ pub extern "C" fn js_rt_gen_get_this(rt_ptr: u32, gen_slot: u32, dst_slot: u32) 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn js_rt_gen_yield(
-    rt_ptr: u32,
+    rt_ptr: usize,
     gen_slot: u32,
     f_base: u32,
     num_slots: u32,
@@ -2359,7 +2394,7 @@ pub extern "C" fn js_rt_gen_yield(
 /// Reads the incoming resume kind (`0` = Next, `1` = Return, `2` = Throw) and
 /// writes the resume argument into `dst_slot` (and `pending_exception` on Throw).
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_resume_info(rt_ptr: u32, gen_slot: u32, dst_slot: u32) -> i32 {
+pub extern "C" fn js_rt_gen_resume_info(rt_ptr: usize, gen_slot: u32, dst_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
         let Some(gen_ref) = gen_val.as_object_ref() else {
@@ -2378,7 +2413,7 @@ pub extern "C" fn js_rt_gen_resume_info(rt_ptr: u32, gen_slot: u32, dst_slot: u3
 
 /// Marks a state machine as normally completed with `val_slot`.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_gen_complete(rt_ptr: u32, gen_slot: u32, val_slot: u32) {
+pub extern "C" fn js_rt_gen_complete(rt_ptr: usize, gen_slot: u32, val_slot: u32) {
     with_rt(rt_ptr, |rt| {
         let gen_val = rt.shadow.get(gen_slot as usize);
         let ret_val = rt.shadow.get(val_slot as usize);
@@ -2394,7 +2429,7 @@ pub extern "C" fn js_rt_gen_complete(rt_ptr: u32, gen_slot: u32, val_slot: u32) 
 
 /// Saves a `cur_env` handle (`u32::MAX` for `None`) into a GC-rooted shadow slot.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_save_slot(rt_ptr: u32, env_ref: u32, dst_slot: u32) {
+pub extern "C" fn js_rt_env_save_slot(rt_ptr: usize, env_ref: u32, dst_slot: u32) {
     with_rt(rt_ptr, |rt| {
         let v = if env_ref == u32::MAX {
             JsValue::UNDEFINED
@@ -2407,7 +2442,7 @@ pub extern "C" fn js_rt_env_save_slot(rt_ptr: u32, env_ref: u32, dst_slot: u32) 
 
 /// Loads a `cur_env` handle (`u32::MAX` for `None`) from a GC-rooted shadow slot.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_env_load_slot(rt_ptr: u32, src_slot: u32) -> u32 {
+pub extern "C" fn js_rt_env_load_slot(rt_ptr: usize, src_slot: u32) -> u32 {
     with_rt(rt_ptr, |rt| {
         rt.shadow
             .get(src_slot as usize)
@@ -2426,7 +2461,7 @@ pub extern "C" fn js_rt_env_load_slot(rt_ptr: u32, src_slot: u32) -> u32 {
 /// - `3`: delegate completed via `.return()` (final return value in `out_slot`) -> outer generator must return `out_slot`
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_gen_delegate_step(
-    rt_ptr: u32,
+    rt_ptr: usize,
     iter_slot: u32,
     next_slot: u32,
     kind: u32,
@@ -2508,7 +2543,7 @@ pub extern "C" fn js_rt_gen_delegate_step(
 /// Opens an ES2018 async iterator (`GetIterator(obj, async)`).
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_async_iter_open(
-    rt_ptr: u32,
+    rt_ptr: usize,
     iterable_slot: u32,
     iter_slot: u32,
     next_slot: u32,
@@ -2529,7 +2564,7 @@ pub extern "C" fn js_rt_async_iter_open(
 /// Calls `next_fn.call(iter)` without awaiting; stores raw return value in `res_slot`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_async_iter_call_next(
-    rt_ptr: u32,
+    rt_ptr: usize,
     iter_slot: u32,
     next_slot: u32,
     res_slot: u32,
@@ -2555,7 +2590,7 @@ pub extern "C" fn js_rt_async_iter_call_next(
 /// - `2`: threw (not an object or getter threw; `pending_exception` set)
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_iter_unpack(
-    rt_ptr: u32,
+    rt_ptr: usize,
     res_slot: u32,
     out_slot: u32,
     read_val_on_done: u32,
@@ -2597,7 +2632,11 @@ pub extern "C" fn js_rt_iter_unpack(
 /// - `1`: invoked `return()`; raw result stored in `res_slot` (caller must `await`)
 /// - `2`: `GetMethod` or `return()` threw synchronously (`pending_exception` set)
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_async_iter_close_start(rt_ptr: u32, iter_slot: u32, res_slot: u32) -> i32 {
+pub extern "C" fn js_rt_async_iter_close_start(
+    rt_ptr: usize,
+    iter_slot: u32,
+    res_slot: u32,
+) -> i32 {
     with_rt(rt_ptr, |rt| {
         let iter = rt.shadow.get(iter_slot as usize);
         match rt.get_method(iter, SYM_RETURN) {
@@ -2616,7 +2655,7 @@ pub extern "C" fn js_rt_async_iter_close_start(rt_ptr: u32, iter_slot: u32, res_
 
 /// Validates that `val_slot` holds an object; otherwise throws `TypeError` and returns `1`.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_check_is_object(rt_ptr: u32, val_slot: u32) -> i32 {
+pub extern "C" fn js_rt_check_is_object(rt_ptr: usize, val_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         if rt.shadow.get(val_slot as usize).is_object() {
             0
@@ -2629,7 +2668,7 @@ pub extern "C" fn js_rt_check_is_object(rt_ptr: u32, val_slot: u32) -> i32 {
 
 /// Throws `TypeError` when a delegated async iterator lacks a `throw` method.
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_throw_no_iter_throw(rt_ptr: u32) {
+pub extern "C" fn js_rt_throw_no_iter_throw(rt_ptr: usize) {
     with_rt(rt_ptr, |rt| {
         rt.throw_type_error("The iterator does not provide a 'throw' method");
     });
@@ -2645,7 +2684,7 @@ pub extern "C" fn js_rt_throw_no_iter_throw(rt_ptr: u32) {
 /// - `4`: `Throw` with no inner `throw`, started `AsyncIteratorClose` (`res_slot` to await, then throw TypeError)
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_async_delegate_call(
-    rt_ptr: u32,
+    rt_ptr: usize,
     iter_slot: u32,
     next_slot: u32,
     kind: u32,
@@ -2708,7 +2747,7 @@ pub extern "C" fn js_rt_async_delegate_call(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_array_len(rt_ptr: u32, arr_slot: u32) -> i32 {
+pub extern "C" fn js_rt_array_len(rt_ptr: usize, arr_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let arr = rt.shadow.get(arr_slot as usize);
         if let Some(r) = arr.as_object_ref()
@@ -2721,7 +2760,7 @@ pub extern "C" fn js_rt_array_len(rt_ptr: u32, arr_slot: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_array_get_unchecked(rt_ptr: u32, arr_slot: u32, idx: u32, dst: u32) {
+pub extern "C" fn js_rt_array_get_unchecked(rt_ptr: usize, arr_slot: u32, idx: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let arr = rt.shadow.get(arr_slot as usize);
         let val = if let Some(r) = arr.as_object_ref()
@@ -2737,7 +2776,7 @@ pub extern "C" fn js_rt_array_get_unchecked(rt_ptr: u32, arr_slot: u32, idx: u32
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_object_rest(
-    rt_ptr: u32,
+    rt_ptr: usize,
     src_slot: u32,
     excluded_arr_slot: u32,
     dst: u32,
@@ -2820,7 +2859,7 @@ fn js_rt_call_slow(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_call(
-    rt_ptr: u32,
+    rt_ptr: usize,
     callee_this: u64,
     args_base: u32,
     argc: u32,
@@ -2857,7 +2896,7 @@ pub extern "C" fn js_rt_call(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_call_spread(
-    rt_ptr: u32,
+    rt_ptr: usize,
     callee_slot: u32,
     this_slot: u32,
     args_arr_slot: u32,
@@ -2886,7 +2925,7 @@ pub extern "C" fn js_rt_call_spread(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_super_call(
-    rt_ptr: u32,
+    rt_ptr: usize,
     callee_nt: u64,
     args_base: u32,
     argc: u32,
@@ -2928,7 +2967,7 @@ pub extern "C" fn js_rt_super_call(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_super_call_spread(
-    rt_ptr: u32,
+    rt_ptr: usize,
     callee_slot: u32,
     new_target_slot: u32,
     args_arr_slot: u32,
@@ -2963,7 +3002,7 @@ pub extern "C" fn js_rt_super_call_spread(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_construct(
-    rt_ptr: u32,
+    rt_ptr: usize,
     callee_slot: u32,
     args_base: u32,
     argc: u32,
@@ -3030,7 +3069,7 @@ pub extern "C" fn js_rt_construct(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_construct_spread(
-    rt_ptr: u32,
+    rt_ptr: usize,
     callee_slot: u32,
     args_arr_slot: u32,
     dst: u32,
@@ -3056,7 +3095,7 @@ pub extern "C" fn js_rt_construct_spread(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_args_rest(rt_ptr: u32, args_base: u32, argc: u32, start: u32, dst: u32) {
+pub extern "C" fn js_rt_args_rest(rt_ptr: usize, args_base: u32, argc: u32, start: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let mut elems = Vec::new();
         for i in start..argc {
@@ -3068,7 +3107,7 @@ pub extern "C" fn js_rt_args_rest(rt_ptr: u32, args_base: u32, argc: u32, start:
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_make_arguments(rt_ptr: u32, args_base: u32, argc: u32, dst: u32) {
+pub extern "C" fn js_rt_make_arguments(rt_ptr: usize, args_base: u32, argc: u32, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let obj = rt.alloc_ordinary_object();
         let obj_ref = obj.as_object_ref().unwrap();
@@ -3095,7 +3134,7 @@ pub extern "C" fn js_rt_make_arguments(rt_ptr: u32, args_base: u32, argc: u32, d
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_require_object_coercible(rt_ptr: u32, val_slot: u32) -> i32 {
+pub extern "C" fn js_rt_require_object_coercible(rt_ptr: usize, val_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(val_slot as usize);
         if val.is_nullish() {
@@ -3108,7 +3147,7 @@ pub extern "C" fn js_rt_require_object_coercible(rt_ptr: u32, val_slot: u32) -> 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_set_fn_name(rt_ptr: u32, fn_slot: u32, sym_id: u32) {
+pub extern "C" fn js_rt_set_fn_name(rt_ptr: usize, fn_slot: u32, sym_id: u32) {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(fn_slot as usize);
         rt.set_fn_name_sym(val, SymId(sym_id));
@@ -3116,7 +3155,7 @@ pub extern "C" fn js_rt_set_fn_name(rt_ptr: u32, fn_slot: u32, sym_id: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_to_property_key(rt_ptr: u32, key_slot: u32) -> i32 {
+pub extern "C" fn js_rt_to_property_key(rt_ptr: usize, key_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let key_val = rt.shadow.get(key_slot as usize);
         if key_val.is_string() || key_val.is_symbol() {
@@ -3141,7 +3180,7 @@ pub extern "C" fn js_rt_to_property_key(rt_ptr: u32, key_slot: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_set_fn_name_val(rt_ptr: u32, fn_slot: u32, key_slot: u32) -> i32 {
+pub extern "C" fn js_rt_set_fn_name_val(rt_ptr: usize, fn_slot: u32, key_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let val = rt.shadow.get(fn_slot as usize);
         let Some(fn_ref) = val.as_object_ref() else {
@@ -3192,7 +3231,7 @@ pub extern "C" fn js_rt_set_fn_name_val(rt_ptr: u32, fn_slot: u32, key_slot: u32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_throw(rt_ptr: u32, val_slot: u32) -> i32 {
+pub extern "C" fn js_rt_throw(rt_ptr: usize, val_slot: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         rt.pending_exception = rt.shadow.get(val_slot as usize);
         1
@@ -3200,7 +3239,7 @@ pub extern "C" fn js_rt_throw(rt_ptr: u32, val_slot: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_throw_tdz(rt_ptr: u32, sym: u32) -> i32 {
+pub extern "C" fn js_rt_throw_tdz(rt_ptr: usize, sym: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
         let name = rt.interner.get(SymId(sym)).into_owned();
         rt.throw_reference_error(&format!("Cannot access '{name}' before initialization"));
@@ -3209,7 +3248,7 @@ pub extern "C" fn js_rt_throw_tdz(rt_ptr: u32, sym: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_throw_const(rt_ptr: u32) -> i32 {
+pub extern "C" fn js_rt_throw_const(rt_ptr: usize) -> i32 {
     with_rt(rt_ptr, |rt| {
         rt.throw_type_error("Assignment to constant variable");
         1
@@ -3217,7 +3256,7 @@ pub extern "C" fn js_rt_throw_const(rt_ptr: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_take_exception(rt_ptr: u32, dst: u32) {
+pub extern "C" fn js_rt_take_exception(rt_ptr: usize, dst: u32) {
     with_rt(rt_ptr, |rt| {
         let exc = rt.pending_exception;
         rt.pending_exception = JsValue::UNDEFINED;
@@ -3226,14 +3265,14 @@ pub extern "C" fn js_rt_take_exception(rt_ptr: u32, dst: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_restore_exception(rt_ptr: u32, src: u32) {
+pub extern "C" fn js_rt_restore_exception(rt_ptr: usize, src: u32) {
     with_rt(rt_ptr, |rt| {
         rt.pending_exception = rt.shadow.get(src as usize);
     });
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn js_rt_is_exiting(rt_ptr: u32) -> i32 {
+pub extern "C" fn js_rt_is_exiting(rt_ptr: usize) -> i32 {
     with_rt(rt_ptr, |rt| i32::from(rt.is_exiting()))
 }
 
@@ -3255,203 +3294,4 @@ pub fn runtime_direct_eval_hook(
     this_val: JsValue,
 ) -> JsResult<JsValue> {
     crate::compiler::eval_direct_source(rt, src, cur_env, caller_strict, this_val)
-}
-
-fn send_reply(out_handle: i32, tag: u8, body: &str) {
-    let mut frame = Vec::with_capacity(2 + body.len());
-    frame.extend_from_slice(&sho_abi::session::frame_header(tag));
-    frame.extend_from_slice(body.as_bytes());
-    let _ = host_ipc_send(out_handle, &frame);
-}
-
-fn send_reply_exit(out_handle: i32, code: i32, body: &str) {
-    let mut frame = Vec::with_capacity(6 + body.len());
-    frame.extend_from_slice(&sho_abi::session::exit_reply_header(code));
-    frame.extend_from_slice(body.as_bytes());
-    let _ = host_ipc_send(out_handle, &frame);
-}
-
-fn send_exception_or_exit(rt: &mut Runtime, out_handle: i32, drain_loop_on_error: bool) {
-    if rt.is_exiting() {
-        let code = rt.host_exit_code().unwrap_or(0);
-        rt.pending_exception = JsValue::UNDEFINED;
-        send_reply_exit(out_handle, code, "undefined");
-        return;
-    }
-    let exc = rt.pending_exception;
-    rt.pending_exception = JsValue::UNDEFINED;
-    let saved_sp = rt.shadow.sp();
-    let pushed = rt.try_root_push(exc).is_some();
-    if drain_loop_on_error {
-        let _ = rt.run_event_loop();
-        rt.pending_exception = JsValue::UNDEFINED;
-    }
-    let msg = format!("Error: {}", rt.format_display(exc));
-    if pushed {
-        rt.shadow.pop_to(saved_sp);
-    }
-    send_reply(out_handle, sho_abi::session::REPLY_ERROR, &msg);
-}
-
-/// Framed IPC evaluation loop speaking [`sho_abi::session`]: receives UTF-8
-/// scripts or framed control requests on `in_handle`, and sends structured
-/// `Value` / `Error` / `Exit` replies on `out_handle`.
-#[unsafe(no_mangle)]
-pub extern "C" fn eval_ipc(in_handle: i32, out_handle: i32) -> i32 {
-    use sho_abi::session::{REPLY_ERROR, REPLY_VALUE, SessionReq, decode_req};
-
-    let mut rt = Box::new(Runtime::new());
-    rt.eval_compiler = Some(runtime_eval_hook);
-    rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
-    let mut buf = vec![0u8; 4096];
-
-    loop {
-        let n = host_ipc_recv(in_handle, &mut buf);
-        if n < 0 {
-            // Peer closed input channel cleanly -> shutdown domain.
-            return 0;
-        }
-        let req = match decode_req(&buf[..n as usize]) {
-            Ok(req) => req,
-            Err(msg) => {
-                send_reply(out_handle, REPLY_ERROR, &format!("Error: {msg}"));
-                continue;
-            }
-        };
-
-        match req {
-            SessionReq::LazyForce | SessionReq::LazyDisable => {
-                rt.lazy_parse_config = if matches!(req, SessionReq::LazyForce) {
-                    crate::parser::LazyParseConfig::FORCE_ALL
-                } else {
-                    crate::parser::LazyParseConfig::DISABLED
-                };
-                send_reply(out_handle, REPLY_VALUE, "ok");
-            }
-            SessionReq::Reset { test262 } => {
-                *rt = Runtime::new();
-                rt.eval_compiler = Some(runtime_eval_hook);
-                rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
-                if test262 {
-                    crate::builtins::install_test262_host(&mut rt);
-                }
-                send_reply(out_handle, REPLY_VALUE, "ok");
-            }
-            SessionReq::Test262Host => {
-                crate::builtins::install_test262_host(&mut rt);
-                send_reply(out_handle, REPLY_VALUE, "ok");
-            }
-            SessionReq::NodeHost(payload) => match crate::node::boot_node_host(&mut rt, payload) {
-                Ok(()) => send_reply(out_handle, REPLY_VALUE, "ok"),
-                Err(JsThrow) if rt.is_exiting() => {
-                    send_reply_exit(out_handle, rt.host_exit_code().unwrap_or(0), "")
-                }
-                Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
-            },
-            SessionReq::BrowserHost(p) => {
-                #[cfg(feature = "browser")]
-                match crate::browser::boot_browser_host(&mut rt, p) {
-                    Ok(()) => send_reply(out_handle, REPLY_VALUE, "ok"),
-                    Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
-                }
-                #[cfg(not(feature = "browser"))]
-                {
-                    let _ = p;
-                    send_reply(out_handle, REPLY_ERROR, "Error: browser feature disabled");
-                }
-            }
-            SessionReq::SetBase(raw) => {
-                rt.script_base_spec = (!raw.trim().is_empty()).then(|| raw.trim().to_owned());
-                send_reply(out_handle, REPLY_VALUE, "ok");
-            }
-            SessionReq::CheckSyntax {
-                is_module,
-                path,
-                source,
-            } => match crate::node::check_syntax_request(&mut rt, is_module, path, source) {
-                Ok(()) => send_reply(out_handle, REPLY_VALUE, "ok"),
-                Err(msg) => send_reply(out_handle, REPLY_ERROR, &msg),
-            },
-            SessionReq::RegisterModule { spec, source } => {
-                let clean = rt.preprocess_source(source);
-                rt.module_sources.insert(spec.to_owned(), clean.to_owned());
-                send_reply(out_handle, REPLY_VALUE, "ok");
-            }
-            SessionReq::RunModule(entry_spec) => {
-                match crate::modules::evaluate_module_entry(&mut rt, entry_spec.trim())
-                    .and_then(|_| rt.run_event_loop())
-                {
-                    Ok(()) => match rt.host_exit_code() {
-                        Some(code) => send_reply_exit(out_handle, code, "undefined"),
-                        None => send_reply(out_handle, REPLY_VALUE, "undefined"),
-                    },
-                    Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, true),
-                }
-            }
-            SessionReq::EvalScript(script) => {
-                let exec_src = rt.preprocess_source(script);
-                let eval_res = if let Some(run_entry) = rt.host_hooks.on_run_script_entry {
-                    match run_entry(&mut rt, exec_src) {
-                        Ok(Some(v)) => Ok(v),
-                        Ok(None) => eval_script_source(&mut rt, exec_src, false),
-                        Err(JsThrow) => Err(JsThrow),
-                    }
-                } else {
-                    eval_script_source(&mut rt, exec_src, false)
-                };
-                match eval_res {
-                    Ok(val) => {
-                        let saved_sp = rt.shadow.sp();
-                        let pushed = rt.try_root_push(val).is_some();
-                        match rt.run_event_loop() {
-                            Ok(()) => {
-                                let formatted = rt.format_display(val);
-                                if let Some(code) = rt.host_exit_code() {
-                                    send_reply_exit(out_handle, code, &formatted);
-                                } else {
-                                    send_reply(out_handle, REPLY_VALUE, &formatted);
-                                }
-                            }
-                            Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, false),
-                        }
-                        if pushed {
-                            rt.shadow.pop_to(saved_sp);
-                        }
-                    }
-                    Err(JsThrow) => send_exception_or_exit(&mut rt, out_handle, true),
-                }
-            }
-        }
-    }
-}
-
-/// Allocates a temporary byte buffer inside `wasm/js` linear memory for
-/// re-entrant host -> JS `WebAssembly.Instance` import trampolines.
-#[unsafe(no_mangle)]
-pub extern "C" fn __sho_wasm_alloc(len: u32) -> u32 {
-    let cap = (len as usize).max(1);
-    let mut buf = Vec::<u8>::with_capacity(cap);
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr as usize as u32
-}
-
-/// Frees a buffer previously returned by [`__sho_wasm_alloc`].
-#[unsafe(no_mangle)]
-pub extern "C" fn __sho_wasm_free(ptr: u32, len: u32) {
-    if ptr == 0 {
-        return;
-    }
-    let cap = (len as usize).max(1);
-    // SAFETY: `ptr` and `cap` came directly from `__sho_wasm_alloc(len)`.
-    unsafe {
-        let _ = Vec::<u8>::from_raw_parts(ptr as usize as *mut u8, 0, cap);
-    }
-}
-
-/// Re-entrant trampoline invoked by `shoken` when user WebAssembly calls an
-/// imported JavaScript function from `WebAssembly.Instance(..., importObject)`.
-#[unsafe(no_mangle)]
-pub extern "C" fn __sho_wasm_js_import(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i32 {
-    crate::wasm_api::invoke_js_import_trampoline(cb_id, buf_ptr, buf_len)
 }

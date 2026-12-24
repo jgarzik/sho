@@ -9,6 +9,22 @@ pub enum WasmType {
     F64 = 0x7C,
 }
 
+/// Byte width of target pointers (`4` on `wasm32` or `precompile`, `8` on native x86-64).
+#[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+pub const PTR_SIZE: u32 = 4;
+/// Byte width of target pointers (`4` on `wasm32` or `precompile`, `8` on native x86-64).
+#[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+pub const PTR_SIZE: u32 = 8;
+
+impl WasmType {
+    /// Target pointer type (`I32` on `wasm32`/`precompile`, `I64` on native x86-64).
+    #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+    pub const PTR: Self = Self::I32;
+    /// Target pointer type (`I32` on `wasm32`/`precompile`, `I64` on native x86-64).
+    #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+    pub const PTR: Self = Self::I64;
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncSig {
     pub params: Vec<WasmType>,
@@ -22,11 +38,11 @@ pub struct FuncBody {
     /// Patch sites `(code_offset, defined_func_idx)` for module-internal calls
     /// resolved once the final import count (`base_func_idx`) is known in `finish()`.
     defined_call_patches: Vec<(usize, u32)>,
-    /// Active `i32` property-CSE cache locals automatically zeroed after every `call*`.
-    call_inval_locals: Vec<u32>,
-    /// Active `(var_local, cache_local)` pairs automatically zeroed on `local_set`/`local_tee`
-    /// of `var_local`.
-    var_inval_locals: Vec<(u32, u32)>,
+    /// Active property-CSE cache locals `(local_idx, is_ptr)` automatically zeroed after every `call*`.
+    call_inval_locals: Vec<(u32, bool)>,
+    /// Active `(var_local, cache_local, is_ptr)` tuples automatically zeroed on
+    /// `local_set`/`local_tee` of `var_local`.
+    var_inval_locals: Vec<(u32, u32, bool)>,
 }
 
 impl FuncBody {
@@ -50,22 +66,39 @@ impl FuncBody {
     }
 
     pub fn register_call_inval(&mut self, cache_loc: u32) {
-        self.call_inval_locals.push(cache_loc);
+        self.call_inval_locals.push((cache_loc, false));
+    }
+
+    pub fn register_call_inval_ptr(&mut self, cache_loc: u32) {
+        self.call_inval_locals.push((cache_loc, true));
     }
 
     pub fn register_var_inval(&mut self, var_loc: u32, cache_loc: u32) {
-        self.var_inval_locals.push((var_loc, cache_loc));
+        self.var_inval_locals.push((var_loc, cache_loc, false));
+    }
+
+    pub fn register_var_inval_ptr(&mut self, var_loc: u32, cache_loc: u32) {
+        self.var_inval_locals.push((var_loc, cache_loc, true));
+    }
+
+    #[inline]
+    fn emit_zero_local(&mut self, loc: u32, is_ptr: bool) {
+        if is_ptr {
+            self.ptr_const(0);
+        } else {
+            self.op(0x41);
+            push_sleb32(&mut self.code, 0);
+        }
+        self.op(0x21);
+        push_uleb32(&mut self.code, loc);
     }
 
     #[inline]
     fn emit_call_invalidations(&mut self) {
         let len = self.call_inval_locals.len();
         for i in 0..len {
-            let loc = self.call_inval_locals[i];
-            self.op(0x41);
-            push_sleb32(&mut self.code, 0);
-            self.op(0x21);
-            push_uleb32(&mut self.code, loc);
+            let (loc, is_ptr) = self.call_inval_locals[i];
+            self.emit_zero_local(loc, is_ptr);
         }
     }
 
@@ -73,12 +106,9 @@ impl FuncBody {
     fn emit_var_invalidations(&mut self, idx: u32) {
         let len = self.var_inval_locals.len();
         for i in 0..len {
-            let (var_loc, cache_loc) = self.var_inval_locals[i];
+            let (var_loc, cache_loc, is_ptr) = self.var_inval_locals[i];
             if var_loc == idx {
-                self.op(0x41);
-                push_sleb32(&mut self.code, 0);
-                self.op(0x21);
-                push_uleb32(&mut self.code, cache_loc);
+                self.emit_zero_local(cache_loc, is_ptr);
             }
         }
     }
@@ -605,6 +635,153 @@ impl FuncBody {
 
     pub fn f64_promote_f32(&mut self) {
         self.op(0xBB);
+    }
+
+    // -----------------------------------------------------------------------
+    // Pointer-width helpers (`i32` on `wasm32`, `i64` on native x86-64)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn ptr_const(&mut self, v: usize) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        self.i32_const(v as i32);
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i64_const(v as i64);
+    }
+
+    #[inline]
+    pub fn ptr_load(&mut self, offset: u32) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        self.i32_load(2, offset);
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i64_load(3, offset);
+    }
+
+    #[inline]
+    pub fn ptr_store(&mut self, offset: u32) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        self.i32_store(2, offset);
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i64_store(3, offset);
+    }
+
+    #[inline]
+    pub fn ptr_add(&mut self) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        self.i32_add();
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i64_add();
+    }
+
+    #[inline]
+    pub fn ptr_sub(&mut self) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        self.i32_sub();
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i64_sub();
+    }
+
+    /// Wraps a `WasmType::PTR` delta/offset on top of the stack to `u32`/`i32`.
+    #[inline]
+    pub fn ptr_wrap_u32(&mut self) {
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i32_wrap_i64();
+    }
+
+    /// Shifts a `WasmType::PTR` byte delta right by `shift` and narrows to `u32`/`i32`.
+    #[inline]
+    pub fn ptr_shr_u32(&mut self, shift: u32) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        {
+            if shift != 0 {
+                self.i32_const(shift as i32);
+                self.i32_shr_u();
+            }
+        }
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        {
+            if shift != 0 {
+                self.i64_const(shift as i64);
+                self.i64_shr_u();
+            }
+            self.i32_wrap_i64();
+        }
+    }
+
+    /// Zero-extends a `u32` on top of the stack to `WasmType::PTR`.
+    #[inline]
+    pub fn ptr_extend_u32(&mut self) {
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i64_extend_i32_u();
+    }
+
+    /// Zero-extends a `u32` on top of the stack to `WasmType::PTR` and shifts left by `shift`.
+    #[inline]
+    pub fn ptr_shl_u32(&mut self, shift: u32) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        {
+            if shift != 0 {
+                self.i32_const(shift as i32);
+                self.i32_shl();
+            }
+        }
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        {
+            self.i64_extend_i32_u();
+            if shift != 0 {
+                self.i64_const(shift as i64);
+                self.i64_shl();
+            }
+        }
+    }
+
+    /// Shifts a `WasmType::PTR` value left by `shift`.
+    #[inline]
+    pub fn ptr_shl(&mut self, shift: u32) {
+        if shift == 0 {
+            return;
+        }
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        {
+            self.i32_const(shift as i32);
+            self.i32_shl();
+        }
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        {
+            self.i64_const(shift as i64);
+            self.i64_shl();
+        }
+    }
+
+    /// Converts a `WasmType::PTR` value to an `i32` boolean (`1` if non-null, `0` if null).
+    #[inline]
+    pub fn ptr_is_non_null(&mut self) {
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        {
+            self.i64_const(0);
+            self.i64_ne();
+        }
+    }
+
+    /// Converts a `WasmType::PTR` value to an `i32` boolean (`1` if null, `0` if non-null).
+    #[inline]
+    pub fn ptr_is_null(&mut self) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        self.i32_eqz();
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        {
+            self.i64_const(0);
+            self.i64_eq();
+        }
+    }
+
+    /// Unsigned `<` comparison between two `WasmType::PTR` values, pushing `i32`.
+    #[inline]
+    pub fn ptr_lt_u(&mut self) {
+        #[cfg(any(target_arch = "wasm32", feature = "precompile"))]
+        self.i32_lt_u();
+        #[cfg(not(any(target_arch = "wasm32", feature = "precompile")))]
+        self.i64_lt_u();
     }
 
     pub fn encode_with_base(&self, base_func_idx: u32) -> Vec<u8> {

@@ -22,6 +22,7 @@ pub mod gc;
 pub mod host;
 pub mod intern;
 pub mod intl;
+pub mod ipc;
 pub mod js_string;
 pub mod json;
 pub mod lexer;

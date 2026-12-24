@@ -353,14 +353,14 @@ pub struct Runtime {
     /// GC-rooted `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID`
     /// before installation, offset 68 = `RT_OFF_FAST_MATH_IMUL_FN`).
     pub fast_math_imul_fn: u32,
-    /// Raw `wasm32` pointer to `self.script_fast_ok.as_ptr()` (`1` iff script
-    /// is Tier-2 promoted or AOT; offset 72 = `RT_OFF_SCRIPT_FAST_OK_PTR`).
+    /// Raw pointer to `self.script_fast_ok.as_ptr()` (`1` iff script
+    /// is Tier-2 promoted or AOT).
     pub script_fast_ok_ptr: usize,
-    /// Alignment pad keeping `heap` 8-byte aligned at offset 80 on `wasm32`.
-    _rt_pad_76: u32,
-    /// Kept at offset 80 (`RT_OFF_OBJECTS_PTR` = 80, `RT_OFF_ENVS_PTR` = 112,
-    /// `RT_OFF_STRINGS_PTR` = 144) so inline property ICs, array ops, `JsEnv`,
-    /// `String`, and `call_indirect` fast paths index GC arenas directly.
+    /// Raw pointer to `self.func_table.as_ptr()` for native x86-64 `call_indirect`
+    /// dispatch by `table_slot: u32`.
+    pub func_table_ptr: usize,
+    /// Kept right after fixed runtime headers so inline property ICs, array ops,
+    /// `JsEnv`, `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
     pub interner: Interner,
@@ -407,6 +407,11 @@ pub struct Runtime {
     /// Per-script fast-call eligibility flags (`1` = Tier-2 promoted or AOT,
     /// `0` = Tier-1 awaiting hotness/promotion), mirrored into `script_fast_ok_ptr`.
     pub script_fast_ok: Vec<u8>,
+    /// Native x86-64 compiled-function dispatch table indexed by `table_slot: u32`
+    /// (mirrored into `func_table_ptr`, atomically updated on Tier-2 promotion).
+    pub func_table: Vec<*const u8>,
+    /// Free-list of recycled `func_table` slot indices from unloaded scripts.
+    pub func_table_free: Vec<u32>,
     /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
     pub unoptimized_scripts: u32,
     /// Number of leading `scripts` slots reserved for precompiled AOT bundles
@@ -529,6 +534,7 @@ impl Drop for Runtime {
     }
 }
 
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "precompile")))]
 const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(Runtime, shadow) == 0);
@@ -933,7 +939,7 @@ impl Runtime {
             fast_ta_valid: 0,
             fast_math_imul_fn: crate::gc::FAST_BUILTIN_INVALID,
             script_fast_ok_ptr: 0,
-            _rt_pad_76: 0,
+            func_table_ptr: 0,
             heap,
             shapes,
             interner,
@@ -958,6 +964,8 @@ impl Runtime {
             scripts: Vec::new(),
             script_ic_ptrs: Vec::new(),
             script_fast_ok: Vec::new(),
+            func_table: Vec::new(),
+            func_table_free: Vec::new(),
             unoptimized_scripts: 0,
             reserved_aot_scripts: 0,
             tier_up_sample: 0,
