@@ -20,10 +20,7 @@ pub mod ir;
 pub mod lower;
 pub mod opt;
 
-pub(crate) use ast_scan::{
-    collect_direct_callees_in_stmt, collect_mutated_in_stmt as collect_mutated_names_in_stmt,
-    is_ssa_ast_retainable,
-};
+pub(crate) use ast_scan::{collect_direct_callees_in_stmt, is_ssa_ast_retainable};
 pub use build::{BuildContext, CalleeTarget, MonoPropHint, build_ssa_func};
 pub use deopt::{
     SsaStackMapEntry, SsaStackMapRegistry, SsaTier2Meta, next_ssa_compile_id, trace_ssa_stack_maps,
@@ -857,5 +854,151 @@ mod tests {
         )
         .expect("short matvec64 mid-function deopt");
         assert_eq!(rt.format_display(oob), "true|128");
+    }
+
+    #[test]
+    fn ssa_tier2_preserves_ecma262_semantics_across_edge_cases() {
+        let mut rt = Box::new(crate::runtime::Runtime::new());
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function sloppyThis() { return this; }
+            function toInt32Big(x) { return (x + 0.0) | 0; }
+            function nanBranch(x) {
+                const a = x + 0.0;
+                const r1 = a ? 1 : 0;
+                const r2 = !a ? 1 : 0;
+                return r1 * 10 + r2;
+            }
+            function mulNegZero(a, b) { return a * b; }
+            function condMutate(c) {
+                let x = 0;
+                const r = c ? (x = 7) : (x = 9);
+                return r * 10 + x;
+            }
+            function evalOrderAndCompound(a) {
+                let i = 0;
+                a[i++] = i;
+                a[i++] += 10;
+                return a[0] * 100 + a[1] * 10 + i;
+            }
+            function loopMutateTests(a, n) {
+                let i = 0;
+                let s = 0;
+                while (i++ < n) {
+                    s += i;
+                }
+                let j = 0;
+                for (let k = 0; k < 2; k++) {
+                    a[j++] = k + 5;
+                }
+                let d = 0;
+                do { d += 1; } while (d < 3);
+                return s * 1000 + a[0] * 100 + a[1] * 10 + d + i;
+            }
+            function blockShadow(c) {
+                let x = 1;
+                if (c) { let x = 2; }
+                return x;
+            }
+            function constAssign() {
+                const k = 1;
+                k = 2;
+                return k;
+            }
+            function helperWithThis(v) { return this === globalThis ? v + 1 : v + 100; }
+            function callHelperThis(v) { return helperWithThis(v); }
+            function shadowHelperParam(helper) { return helper(10); }
+            function readTaLen(ta) { return ta.length; }
+            function conditionalPropAfterEffect(ta, o, cond) {
+                ta[0] = 1;
+                let acc = 0;
+                for (let i = 0; i < 3; i++) {
+                    if (cond) { acc += o.x; }
+                }
+                return acc;
+            }
+            function boxedArrReadWrite(a, idx, val) {
+                const prev = a[idx];
+                a[idx] = val;
+                return prev;
+            }
+            const __ta = new Int32Array(4);
+            const __ba = [{ v: 1 }, { v: 2 }, { v: 3 }];
+            sloppyThis.call({ k: 1 });
+            toInt32Big(1.5);
+            nanBranch(1.0);
+            mulNegZero(2, 3);
+            condMutate(1);
+            evalOrderAndCompound(new Int32Array([0, 5, 0]));
+            loopMutateTests(new Int32Array(4), 3);
+            blockShadow(1);
+            callHelperThis(5);
+            shadowHelperParam(x => x + 1);
+            readTaLen(__ta);
+            conditionalPropAfterEffect(__ta, { x: 2 }, 1);
+            boxedArrReadWrite(__ba, 0, { v: 9 });
+            "#,
+            false,
+        )
+        .expect("warmup edge cases");
+
+        force_tier2_all(&mut rt);
+
+        let res = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            const out = [];
+            // 1. Sloppy `this` with zero other guards
+            out.push(sloppyThis() === globalThis);
+            out.push(typeof sloppyThis.call(42) === "object");
+            // 2. Full-range ToInt32 past 2^52 and 2^63
+            out.push(toInt32Big(4503599627370497) === 1);
+            out.push(toInt32Big(9223372036854777856) === 2048);
+            out.push(toInt32Big(-9223372036854777856) === -2048);
+            out.push(toInt32Big(19342813113834066795298816) === 0);
+            out.push(toInt32Big(NaN) === 0 && toInt32Big(Infinity) === 0);
+            // 3. Boolean(NaN) === false
+            out.push(nanBranch(NaN) === 1);
+            out.push(nanBranch(0.0) === 1);
+            out.push(nanBranch(2.5) === 10);
+            // 4. Negative zero in i32 mul
+            out.push(Object.is(mulNegZero(-1, 0), -0));
+            out.push(Object.is(mulNegZero(0, -1), -0));
+            // 5. Conditional expression variable mutation
+            out.push(condMutate(1) === 77 && condMutate(0) === 99);
+            // 6. Left-to-right assignment eval order & single eval on compound assign
+            out.push(evalOrderAndCompound(new Int32Array([0, 5, 0])) === 252);
+            // 7. Loop test/member/do-while mutation discovery
+            out.push(loopMutateTests(new Int32Array(4), 3) === 6567);
+            // 8. Block-scoped let shadowing & const assignment TypeError
+            out.push(blockShadow(1) === 1);
+            let constThrew = false;
+            try { constAssign(); } catch (e) { constThrew = e instanceof TypeError; }
+            out.push(constThrew);
+            // 9. Callee using `this` & param shadowing function name
+            out.push(callHelperThis.call({ custom: 1 }, 5) === 6);
+            out.push(shadowHelperParam(x => x * 3) === 30);
+            // 10. TypedArray own 'length' override
+            const customTa = new Int32Array(4);
+            Object.defineProperty(customTa, "length", { value: 99, configurable: true });
+            out.push(readTaLen(customTa) === 99);
+            // 11. Conditional property access inside post-effect loop must not throw on null
+            out.push(conditionalPropAfterEffect(new Int32Array(4), null, 0) === 0);
+            // 12. Boxed array hole read/write
+            const holey = [{ v: 1 }, , { v: 3 }];
+            out.push(boxedArrReadWrite(holey, 1, { v: 8 }) === undefined);
+            out.push(holey[1].v === 8);
+            out.join(",");
+            "#,
+            false,
+        )
+        .expect("edge cases eval");
+        let got = rt.format_display(res);
+        assert!(
+            got.split(',').all(|s| s == "true"),
+            "all ECMA-262 Tier-2 SSA edge cases must be true, got: {got}"
+        );
     }
 }

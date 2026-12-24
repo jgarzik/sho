@@ -675,26 +675,9 @@ impl Runtime {
                 .filter_map(|(k, v)| v.map(|h| (k, h)))
                 .collect();
 
-        // Collect any identifier mutated inside any script function and count
-        // function name occurrences so nested non-mutated unique `FuncDecl`s
-        // (such as recursive `fib`) can safely self-call without shadowing risk.
-        let mut script_mutated = crate::fxhash::FxHashSet::default();
-        for ast in script.feedback.func_asts.iter().flatten() {
-            for stmt in &ast.body {
-                crate::jit_ssa::collect_mutated_names_in_stmt(stmt, &mut script_mutated);
-            }
-        }
-        let mut name_counts: crate::fxhash::FxHashMap<String, u32> =
-            crate::fxhash::FxHashMap::default();
-        for meta in &script.funcs {
-            let n = self.interner.get(meta.name_sym);
-            if !n.is_empty() {
-                *name_counts.entry(n.into_owned()).or_insert(0) += 1;
-            }
-        }
-
         // Snapshot global `FuncDecl` slots so `GuardGlobalCallee` can safely
-        // guard speculative inlining & direct self-recursion against global mutation.
+        // guard speculative inlining & direct self-recursion against global mutation
+        // and global lexical (`let`/`const`) shadowing.
         let global_obj = self.heap.get_object(self.global_obj);
         let global_shape = global_obj.shape;
         let mut callees_by_name = crate::fxhash::FxHashMap::default();
@@ -724,7 +707,10 @@ impl Runtime {
                     continue;
                 };
                 let ofname = self.interner.get(ometa.name_sym).into_owned();
-                if ofname.is_empty() || callees_by_name.contains_key(&ofname) {
+                if ofname.is_empty()
+                    || callees_by_name.contains_key(&ofname)
+                    || self.get_global_lex_entry(ometa.name_sym).is_some()
+                {
                     continue;
                 }
                 let ogp = if let Some(dict) = global_obj.dict.as_deref() {
@@ -771,7 +757,8 @@ impl Runtime {
                 continue;
             };
             let fname = self.interner.get(meta.name_sym).into_owned();
-            let gp_opt = if !fname.is_empty() {
+            let gp_opt = if !fname.is_empty() && self.get_global_lex_entry(meta.name_sym).is_none()
+            {
                 if let Some(dict) = global_obj.dict.as_deref() {
                     dict.lookup(meta.name_sym)
                 } else {
@@ -793,19 +780,20 @@ impl Runtime {
             } else {
                 None
             };
-            let local_immutable = !fname.is_empty()
-                && global_slot.is_none()
-                && !script_mutated.contains(&fname)
-                && name_counts.get(&fname).copied().unwrap_or(0) == 1;
+            // A non-global nested `FuncDecl` compiled with `needs_outer_env == false`
+            // was proven immutable in its enclosing scope by Tier-1's `outer_direct_fns`
+            // analysis; allow unguarded direct self-recursion ONLY (never cross-fn inlining).
+            let self_immutable =
+                !fname.is_empty() && global_slot.is_none() && !meta.needs_outer_env;
             let target = crate::jit_ssa::CalleeTarget {
                 script_id,
                 func_idx: fidx as u32,
                 table_slot: meta.table_slot,
                 ast: ast.clone(),
-                immutable_binding: local_immutable,
+                immutable_binding: self_immutable,
                 global_slot,
             };
-            if !fname.is_empty() && (global_slot.is_some() || local_immutable) {
+            if !fname.is_empty() && global_slot.is_some() {
                 callees_by_name.insert(fname, target.clone());
             }
             callees_by_id.insert((script_id, fidx as u32), target);

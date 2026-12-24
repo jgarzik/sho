@@ -742,6 +742,33 @@ pub fn opt_licm(func: &mut SsaFunc) {
     // Process innermost loops first so invariants hoist cleanly across nested loops.
     loops.sort_by_key(|lp| (lp.blocks.len(), lp.header.0));
 
+    // Compute forward reachability of heap effects so we never hoist a trapping
+    // guard out of a post-effect 0-trip loop into a post-effect preheader.
+    let n = func.blocks.len();
+    let mut block_has_effect = vec![false; n];
+    for (idx, b) in func.blocks.iter().enumerate() {
+        block_has_effect[idx] = b
+            .insts
+            .iter()
+            .any(|i| i.op.write_alias() != AliasClass::None);
+    }
+    let mut effect_in = vec![false; n];
+    let mut echanged = true;
+    while echanged {
+        echanged = false;
+        for (idx, b) in func.blocks.iter().enumerate() {
+            if effect_in[idx] || block_has_effect[idx] {
+                for succ in b.term.successors() {
+                    let s = succ.0 as usize;
+                    if !effect_in[s] {
+                        effect_in[s] = true;
+                        echanged = true;
+                    }
+                }
+            }
+        }
+    }
+
     for lp in loops {
         let mut loop_writes: Vec<AliasClass> = Vec::new();
         let mut defined_in_loop: HashSet<ValId> = HashSet::default();
@@ -762,6 +789,9 @@ pub fn opt_licm(func: &mut SsaFunc) {
             }
         }
 
+        let preheader_is_pure =
+            !effect_in[lp.preheader.0 as usize] && !block_has_effect[lp.preheader.0 as usize];
+
         // Fixed-point hoist in block order so dependent chains (e.g.
         // `GuardShape -> LoadObjProp`, `LoadTaLen -> U32ToI32 -> GuardGeZeroI32`)
         // hoist together in exact program order.
@@ -769,10 +799,25 @@ pub fn opt_licm(func: &mut SsaFunc) {
         while changed {
             changed = false;
             for &bb in &sorted_blocks {
+                // Only hoist guards/loads from blocks guaranteed to execute on every
+                // loop iteration (dominating all back-edge tails, never inside `if (c)`).
+                let always_execs_in_loop =
+                    bb == lp.header || lp.tails.iter().all(|&t| dom.dominates(bb, t));
                 let mut kept = Vec::with_capacity(func.blocks[bb.0 as usize].insts.len());
                 let insts = std::mem::take(&mut func.blocks[bb.0 as usize].insts);
                 for inst in insts {
                     let mut all_invariant = inst.op.is_hoistable();
+                    if all_invariant {
+                        let is_guard = inst_deopt_id(&inst.op).is_some();
+                        let reads_mem = inst.op.read_alias() != AliasClass::None;
+                        if (is_guard || reads_mem) && !always_execs_in_loop {
+                            all_invariant = false;
+                        } else if is_guard && bb != lp.header && !preheader_is_pure {
+                            // Do not speculatively hoist trapping guards out of a possibly
+                            // 0-trip loop body into a post-effect preheader.
+                            all_invariant = false;
+                        }
+                    }
                     if all_invariant {
                         let ra = inst.op.read_alias();
                         if loop_writes.iter().any(|&w| ra.may_alias(w)) {
@@ -860,7 +905,10 @@ pub fn opt_bce(func: &mut SsaFunc) {
         let Some(init_val) = init_val else {
             continue;
         };
-        if !matches!(defs.get(&init_val), Some(SsaOp::ConstI32(c)) if *c >= 0) {
+        let Some(&SsaOp::ConstI32(init_const)) = defs.get(&init_val) else {
+            continue;
+        };
+        if init_const < 0 {
             continue;
         }
 
@@ -993,29 +1041,29 @@ pub fn opt_bce(func: &mut SsaFunc) {
             }
         }
 
-        // Check if `limit_val` is directly `U32ToI32(limit_len_u32)`, or a positive constant.
+        // Check if `limit_val` is directly `U32ToI32(limit_len_u32)`, or a constant > init_const.
         let limit_exact_len_u32 = match defs.get(&limit_val) {
             Some(SsaOp::U32ToI32(u)) => Some(*u),
             _ => None,
         };
-        let limit_is_pos_const = matches!(defs.get(&limit_val), Some(SsaOp::ConstI32(c)) if *c > 0);
+        let guaranteed_non_empty =
+            matches!(defs.get(&limit_val), Some(SsaOp::ConstI32(c)) if *c > init_const);
 
         // 2. Eliminate `GuardGeZeroI32(iv_val)` and `BoundsCheck(I32ToU32(iv_val | base+iv_val), len)`
-        //    in all blocks of `lp` dominated by `body_bb`.
+        //    in blocks of `lp` dominated by `body_bb` (only hoisting preheader guards from
+        //    unconditional loop blocks dominating all loop tails, never inside `if (c)`).
         let mut hoisted_bounds: HashSet<ValId> = HashSet::default();
         let mut hoisted_offset_bounds: HashSet<(ValId, ValId)> = HashSet::default();
         let mut proven_nonneg_sums: HashSet<ValId> = HashSet::default();
         let mut sorted_blocks: Vec<BlockId> = lp.blocks.iter().copied().collect();
         sorted_blocks.sort();
 
-        // Pre-scan for `BoundsCheck(I32ToU32(base + iv), len)` where `base` is
-        // loop-invariant and `limit_val` is a positive constant so we can hoist
-        // `(GuardGeZeroI32(base), end = base + limit, GuardLoopBound(end, len))`
-        // into `lp.preheader` and also drop `GuardGeZeroI32(base + iv)` inside `lp`.
-        if limit_is_pos_const {
+        // Pre-scan for unconditional `BoundsCheck(I32ToU32(base + iv), len)` where
+        // `base` is loop-invariant and `init_const < limit_const` (non-empty loop).
+        if guaranteed_non_empty {
             let mut to_hoist: Vec<(ValId, ValId)> = Vec::new();
             for &bb in &sorted_blocks {
-                if !dom.dominates(body_bb, bb) {
+                if !dom.dominates(body_bb, bb) || !lp.tails.iter().all(|&t| dom.dominates(bb, t)) {
                     continue;
                 }
                 for inst in &func.blocks[bb.0 as usize].insts {
@@ -1110,20 +1158,24 @@ pub fn opt_bce(func: &mut SsaFunc) {
                             // `0 <= iv < limit == len`: completely free elimination!
                             continue;
                         }
-                        // Hoist a single `GuardLoopBound { limit_i32, len_u32 }` into preheader.
-                        if hoisted_bounds.insert(len) {
-                            let d = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
-                            func.emit(
-                                lp.preheader,
-                                SsaType::Bool,
-                                SsaOp::GuardLoopBound {
-                                    limit_i32: limit_val,
-                                    len_u32: len,
-                                    deopt: d,
-                                },
-                            );
+                        // Only hoist `GuardLoopBound` for unconditional accesses (dominating
+                        // all tails) so conditional `if (i < len) a[i]` never spuriously deopts.
+                        if lp.tails.iter().all(|&t| dom.dominates(bb, t)) {
+                            if hoisted_bounds.insert(len) {
+                                let d = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
+                                func.emit(
+                                    lp.preheader,
+                                    SsaType::Bool,
+                                    SsaOp::GuardLoopBound {
+                                        limit_i32: limit_val,
+                                        len_u32: len,
+                                        deopt: d,
+                                    },
+                                );
+                            }
+                            continue;
                         }
-                        continue;
+                        kept.push(inst);
                     }
                     _ => kept.push(inst),
                 }

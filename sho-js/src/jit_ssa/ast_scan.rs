@@ -95,7 +95,7 @@ pub(crate) fn is_ssa_ast_retainable(func: &FuncNode, has_synthetic_class_ctx: bo
             match expr {
                 Expr::Number(_) | Expr::Bool(_) | Expr::Null | Expr::This | Expr::Ident(_) => {}
                 Expr::Unary(_, a) => expr_stack.push((a, edepth + 1)),
-                Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                Expr::Binary(_, l, r) => {
                     expr_stack.push((l, edepth + 1));
                     expr_stack.push((r, edepth + 1));
                 }
@@ -108,14 +108,10 @@ pub(crate) fn is_ssa_ast_retainable(func: &FuncNode, has_synthetic_class_ctx: bo
                     }
                     expr_stack.push((right, edepth + 1));
                 }
-                Expr::Update { target, .. } => {
-                    if let AssignTarget::Member { obj, prop } = target {
-                        expr_stack.push((obj, edepth + 1));
-                        if let MemberProp::Computed(p) = prop {
-                            expr_stack.push((p, edepth + 1));
-                        }
-                    }
-                }
+                Expr::Update {
+                    target: AssignTarget::Ident(_),
+                    ..
+                } => {}
                 Expr::Conditional { test, cons, alt } => {
                     expr_stack.push((test, edepth + 1));
                     expr_stack.push((cons, edepth + 1));
@@ -136,9 +132,8 @@ pub(crate) fn is_ssa_ast_retainable(func: &FuncNode, has_synthetic_class_ctx: bo
                     expr_stack.push((callee, edepth + 1));
                     for a in args {
                         match a {
-                            CallArg::Expr(e) | CallArg::Spread(e) => {
-                                expr_stack.push((e, edepth + 1));
-                            }
+                            CallArg::Expr(e) => expr_stack.push((e, edepth + 1)),
+                            CallArg::Spread(_) => return false,
                         }
                     }
                 }
@@ -312,17 +307,32 @@ pub(crate) fn collect_mutated_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
 pub(super) fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
         Expr::Assign { left, right, .. } => {
-            if let AssignTarget::Ident(n) = left {
-                out.insert(n.clone());
+            match left {
+                AssignTarget::Ident(n) => {
+                    out.insert(n.clone());
+                }
+                AssignTarget::Member { obj, prop } => {
+                    collect_mutated_in_expr(obj, out);
+                    if let MemberProp::Computed(p) = prop {
+                        collect_mutated_in_expr(p, out);
+                    }
+                }
+                _ => {}
             }
             collect_mutated_in_expr(right, out);
         }
-        Expr::Update {
-            target: AssignTarget::Ident(n),
-            ..
-        } => {
-            out.insert(n.clone());
-        }
+        Expr::Update { target, .. } => match target {
+            AssignTarget::Ident(n) => {
+                out.insert(n.clone());
+            }
+            AssignTarget::Member { obj, prop } => {
+                collect_mutated_in_expr(obj, out);
+                if let MemberProp::Computed(p) = prop {
+                    collect_mutated_in_expr(p, out);
+                }
+            }
+            _ => {}
+        },
         Expr::Binary(_, left, right) => {
             collect_mutated_in_expr(left, out);
             collect_mutated_in_expr(right, out);
@@ -433,6 +443,104 @@ pub(super) fn count_ast_nodes(stmts: &[Stmt]) -> usize {
         }
     }
     n
+}
+
+/// Returns `true` if `stmts` contains `Expr::This` (used to reject speculative
+/// inlining of callees that reference `this`, preventing caller `this` leakage).
+pub(super) fn ast_contains_this(stmts: &[Stmt]) -> bool {
+    let mut stmt_stack: Vec<&Stmt> = stmts.iter().collect();
+    let mut expr_stack: Vec<&Expr> = Vec::new();
+    while let Some(s) = stmt_stack.pop() {
+        match s {
+            Stmt::Block(b) => stmt_stack.extend(b.iter()),
+            Stmt::VarDecl { decls, .. } => {
+                for d in decls {
+                    if let Some(e) = &d.init {
+                        expr_stack.push(e);
+                    }
+                }
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => expr_stack.push(e),
+            Stmt::If { test, cons, alt } => {
+                expr_stack.push(test);
+                stmt_stack.push(cons);
+                if let Some(a) = alt {
+                    stmt_stack.push(a);
+                }
+            }
+            Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+                expr_stack.push(test);
+                stmt_stack.push(body);
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                if let Some(fi) = init.as_deref() {
+                    match fi {
+                        ForInit::Expr(e) => expr_stack.push(e),
+                        ForInit::Var(_, decls) => {
+                            for d in decls {
+                                if let Some(e) = &d.init {
+                                    expr_stack.push(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = test {
+                    expr_stack.push(t);
+                }
+                if let Some(u) = update {
+                    expr_stack.push(u);
+                }
+                stmt_stack.push(body);
+            }
+            _ => {}
+        }
+        while let Some(e) = expr_stack.pop() {
+            match e {
+                Expr::This => return true,
+                Expr::Unary(_, a) => expr_stack.push(a),
+                Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                    expr_stack.push(l);
+                    expr_stack.push(r);
+                }
+                Expr::Assign { left, right, .. } => {
+                    if let AssignTarget::Member { obj, prop } = left {
+                        expr_stack.push(obj);
+                        if let MemberProp::Computed(p) = prop {
+                            expr_stack.push(p);
+                        }
+                    }
+                    expr_stack.push(right);
+                }
+                Expr::Conditional { test, cons, alt } => {
+                    expr_stack.push(test);
+                    expr_stack.push(cons);
+                    expr_stack.push(alt);
+                }
+                Expr::Sequence(es) => expr_stack.extend(es.iter()),
+                Expr::Member { obj, prop, .. } => {
+                    expr_stack.push(obj);
+                    if let MemberProp::Computed(p) = prop {
+                        expr_stack.push(p);
+                    }
+                }
+                Expr::Call { callee, args, .. } => {
+                    expr_stack.push(callee);
+                    for a in args {
+                        let (CallArg::Expr(ae) | CallArg::Spread(ae)) = a;
+                        expr_stack.push(ae);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Collects direct identifier callee names (`foo(...)`) inside `stmt` so Tier-2

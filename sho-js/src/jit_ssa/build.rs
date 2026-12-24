@@ -12,15 +12,15 @@ use std::sync::Arc;
 
 use crate::ast::{
     AssignOp, AssignTarget, BinOp, Expr, ForInit, FuncNode, MemberProp, Pattern, Stmt, UnaryOp,
-    UpdateOp,
+    UpdateOp, VarKind,
 };
 use crate::feedback::{CallSiteFeedback, FunctionFeedback, TypeFeedback, deopt_reason};
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{ARRAY_ELEM_BOXED, TypedArrayKind};
 use crate::jit_ssa::ast_scan::{
-    arr_elem_ssa_type, assign_to_binop, collect_mutated_in_expr, collect_mutated_in_stmt,
-    collect_var_decls, count_ast_nodes, is_ssa_eligible, stmt_may_assign_f64, ta_elem_ssa_type,
-    unify_ssa_types,
+    arr_elem_ssa_type, assign_to_binop, ast_contains_this, collect_mutated_in_expr,
+    collect_mutated_in_stmt, collect_var_decls, count_ast_nodes, is_ssa_eligible,
+    stmt_may_assign_f64, ta_elem_ssa_type, unify_ssa_types,
 };
 use crate::jit_ssa::ir::{BlockId, CmpOp, DeoptId, SsaFunc, SsaOp, SsaTerm, SsaType, ValId};
 use crate::value::{JsValue, ShapeId};
@@ -111,6 +111,12 @@ struct InlineFrame {
     return_bb: BlockId,
     return_incomings: Vec<(BlockId, ValId, SsaType)>,
     saved_vars: HashMap<String, VarBinding>,
+    saved_consts: HashSet<String>,
+}
+
+enum EvalMemberProp<'a> {
+    Named(&'a str),
+    Computed(VarBinding),
 }
 
 /// Attempts to build a JS-semantic [`SsaFunc`] from `func` + live feedback.
@@ -132,6 +138,7 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
         cur_bb: BlockId(0),
         terminated: false,
         vars: HashMap::default(),
+        const_vars: HashSet::default(),
         self_name: func.name.clone(),
         is_strict: func.is_strict,
         loops: Vec::new(),
@@ -257,6 +264,7 @@ struct Builder<'a> {
     cur_bb: BlockId,
     terminated: bool,
     vars: HashMap<String, VarBinding>,
+    const_vars: HashSet<String>,
     self_name: Option<String>,
     is_strict: bool,
     loops: Vec<LoopTargets>,
@@ -371,12 +379,23 @@ impl<'a> Builder<'a> {
     fn lower_stmt(&mut self, stmt: &Stmt) -> Option<()> {
         match stmt {
             Stmt::Empty => Some(()),
-            Stmt::Block(body) => self.lower_stmts(body),
-            Stmt::VarDecl { kind: _, decls } => {
+            Stmt::Block(body) => {
+                let outer_keys: HashSet<String> = self.vars.keys().cloned().collect();
+                let outer_consts = self.const_vars.clone();
+                self.lower_stmts(body)?;
+                self.vars.retain(|k, _| outer_keys.contains(k));
+                self.const_vars = outer_consts;
+                Some(())
+            }
+            Stmt::VarDecl { kind, decls } => {
                 for d in decls {
                     let Pattern::Ident(name) = &d.pat else {
                         return None;
                     };
+                    // Bail cleanly if a block-scoped `let`/`const` shadows an outer binding.
+                    if *kind != VarKind::Var && self.vars.contains_key(name) {
+                        return None;
+                    }
                     let binding = if let Some(init) = &d.init {
                         self.lower_expr_binding(init)?
                     } else {
@@ -385,6 +404,9 @@ impl<'a> Builder<'a> {
                         VarBinding::plain(u, SsaType::Any)
                     };
                     self.vars.insert(name.clone(), binding);
+                    if *kind == VarKind::Const {
+                        self.const_vars.insert(name.clone());
+                    }
                 }
                 Some(())
             }
@@ -607,6 +629,9 @@ impl<'a> Builder<'a> {
         body: &Stmt,
         is_do_while: bool,
     ) -> Option<()> {
+        let outer_keys: HashSet<String> = self.vars.keys().cloned().collect();
+        let outer_consts = self.const_vars.clone();
+        let is_lex_for = matches!(init, Some(ForInit::Var(k, _)) if *k != VarKind::Var);
         if let Some(fi) = init {
             match fi {
                 ForInit::Var(kind, decls) => {
@@ -621,8 +646,11 @@ impl<'a> Builder<'a> {
             }
         }
 
-        // Collect all outer variables mutated inside loop body or update.
+        // Collect all outer variables mutated inside loop test, body, or update.
         let mut mutated = HashSet::default();
+        if let Some(t) = test {
+            collect_mutated_in_expr(t, &mut mutated);
+        }
         collect_mutated_in_stmt(body, &mut mutated);
         if let Some(u) = update {
             collect_mutated_in_expr(u, &mut mutated);
@@ -651,6 +679,7 @@ impl<'a> Builder<'a> {
         let snap_cur_bb = self.cur_bb;
         let snap_terminated = self.terminated;
         let snap_vars = self.vars.clone();
+        let snap_consts = self.const_vars.clone();
         let snap_stmt_counter = self.stmt_counter;
 
         for attempt in 0..3 {
@@ -659,6 +688,7 @@ impl<'a> Builder<'a> {
                 self.cur_bb = snap_cur_bb;
                 self.terminated = snap_terminated;
                 self.vars = snap_vars.clone();
+                self.const_vars = snap_consts.clone();
                 self.stmt_counter = snap_stmt_counter;
             }
 
@@ -679,34 +709,39 @@ impl<'a> Builder<'a> {
                 args: pre_args,
             });
 
-            // Header block parameters.
+            // Header block parameters (always plain bindings — never carry stale
+            // pre-loop `ta_kind`/`obj_shape`/`guarded_ref` across a reassigned var!).
             self.switch_block(header_bb);
-            let mut header_vals = Vec::with_capacity(loop_vars.len());
             for (vn, &pty) in loop_vars.iter().zip(&phi_types) {
                 let pid = self.ssa.add_block_param(header_bb, pty);
-                header_vals.push(pid);
-                let mut updated = self.vars[vn].clone();
-                updated.val = pid;
-                updated.ty = pty;
-                if pty != SsaType::Any {
-                    updated.ta_kind = None;
-                    updated.arr_elem_kind = None;
-                    updated.obj_shape = None;
-                    updated.guarded_ref = None;
-                }
-                self.vars.insert(vn.clone(), updated);
+                self.vars.insert(vn.clone(), VarBinding::plain(pid, pty));
             }
 
+            let mut need_widen = false;
             if !is_do_while {
                 if let Some(t) = test {
                     let tb = self.lower_expr_binding(t)?;
                     let cond = self.coerce_bool(tb.val, tb.ty)?;
+                    let mut exit_args = Vec::with_capacity(loop_vars.len());
+                    for (idx, (vn, &pty)) in loop_vars.iter().zip(&phi_types).enumerate() {
+                        let vb = self.vars[vn].clone();
+                        if let Some(coerced) = self.coerce_to(vb.val, vb.ty, pty) {
+                            exit_args.push(coerced);
+                        } else {
+                            phi_types[idx] = unify_ssa_types(Some(pty), Some(vb.ty));
+                            need_widen = true;
+                            break;
+                        }
+                    }
+                    if need_widen {
+                        continue;
+                    }
                     self.terminate(SsaTerm::Branch {
                         cond,
                         then_bb: body_bb,
                         then_args: Vec::new(),
                         else_bb: exit_bb,
-                        else_args: header_vals.clone(),
+                        else_args: exit_args,
                     });
                 } else {
                     self.terminate(SsaTerm::Jump {
@@ -735,7 +770,6 @@ impl<'a> Builder<'a> {
             // Lower loop body.
             self.switch_block(body_bb);
             self.lower_stmt(body)?;
-            let mut need_widen = false;
             if !self.terminated {
                 let mut cont_args = Vec::with_capacity(loop_vars.len());
                 for (idx, (vn, &pty)) in loop_vars.iter().zip(&phi_types).enumerate() {
@@ -780,32 +814,29 @@ impl<'a> Builder<'a> {
             if !lp.continue_incomings.is_empty() {
                 for (vn, &pty) in loop_vars.iter().zip(&phi_types) {
                     let pid = self.ssa.add_block_param(cont_bb, pty);
-                    let mut updated = self.vars[vn].clone();
-                    updated.val = pid;
-                    updated.ty = pty;
-                    self.vars.insert(vn.clone(), updated);
+                    self.vars.insert(vn.clone(), VarBinding::plain(pid, pty));
                 }
                 if let Some(u) = update {
                     let _ = self.lower_expr_binding(u)?;
                 }
                 self.emit(SsaType::Bool, SsaOp::LoopTickCheck);
-                let mut back_args = Vec::with_capacity(loop_vars.len());
-                for (idx, (vn, &pty)) in loop_vars.iter().zip(&phi_types).enumerate() {
-                    let vb = self.vars[vn].clone();
-                    if let Some(coerced) = self.coerce_to(vb.val, vb.ty, pty) {
-                        back_args.push(coerced);
-                    } else {
-                        phi_types[idx] = unify_ssa_types(Some(pty), Some(vb.ty));
-                        need_widen = true;
-                        break;
-                    }
-                }
-                if need_widen {
-                    continue;
-                }
                 if is_do_while && let Some(t) = test {
                     let tb = self.lower_expr_binding(t)?;
                     let cond = self.coerce_bool(tb.val, tb.ty)?;
+                    let mut back_args = Vec::with_capacity(loop_vars.len());
+                    for (idx, (vn, &pty)) in loop_vars.iter().zip(&phi_types).enumerate() {
+                        let vb = self.vars[vn].clone();
+                        if let Some(coerced) = self.coerce_to(vb.val, vb.ty, pty) {
+                            back_args.push(coerced);
+                        } else {
+                            phi_types[idx] = unify_ssa_types(Some(pty), Some(vb.ty));
+                            need_widen = true;
+                            break;
+                        }
+                    }
+                    if need_widen {
+                        continue;
+                    }
                     self.terminate(SsaTerm::Branch {
                         cond,
                         then_bb: header_bb,
@@ -814,6 +845,20 @@ impl<'a> Builder<'a> {
                         else_args: back_args,
                     });
                 } else {
+                    let mut back_args = Vec::with_capacity(loop_vars.len());
+                    for (idx, (vn, &pty)) in loop_vars.iter().zip(&phi_types).enumerate() {
+                        let vb = self.vars[vn].clone();
+                        if let Some(coerced) = self.coerce_to(vb.val, vb.ty, pty) {
+                            back_args.push(coerced);
+                        } else {
+                            phi_types[idx] = unify_ssa_types(Some(pty), Some(vb.ty));
+                            need_widen = true;
+                            break;
+                        }
+                    }
+                    if need_widen {
+                        continue;
+                    }
                     self.terminate(SsaTerm::Jump {
                         target: header_bb,
                         args: back_args,
@@ -829,10 +874,11 @@ impl<'a> Builder<'a> {
             self.switch_block(exit_bb);
             for (vn, &pty) in loop_vars.iter().zip(&phi_types) {
                 let pid = self.ssa.add_block_param(exit_bb, pty);
-                let mut updated = self.vars[vn].clone();
-                updated.val = pid;
-                updated.ty = pty;
-                self.vars.insert(vn.clone(), updated);
+                self.vars.insert(vn.clone(), VarBinding::plain(pid, pty));
+            }
+            if is_lex_for {
+                self.vars.retain(|k, _| outer_keys.contains(k));
+                self.const_vars = outer_consts;
             }
             return Some(());
         }
@@ -970,6 +1016,16 @@ impl<'a> Builder<'a> {
         }
         let l = self.lower_expr_binding(left)?;
         let r = self.lower_expr_binding(right)?;
+        self.lower_binop_values(op, l, r, Some(right))
+    }
+
+    fn lower_binop_values(
+        &mut self,
+        op: BinOp,
+        l: VarBinding,
+        r: VarBinding,
+        right_expr: Option<&Expr>,
+    ) -> Option<VarBinding> {
         match op {
             BinOp::BitAnd
             | BinOp::BitOr
@@ -989,7 +1045,7 @@ impl<'a> Builder<'a> {
                         let u = self.emit(SsaType::Int32, SsaOp::I32Ushr(li, ri));
                         // `>>> 0` can produce values in 2^31..2^32-1 (f64 if high bit set);
                         // only keep as Int32 if shift >= 1.
-                        if matches!(right, Expr::Number(n) if *n >= 1.0 && *n <= 31.0) {
+                        if matches!(right_expr, Some(Expr::Number(n)) if *n >= 1.0 && *n <= 31.0) {
                             u
                         } else {
                             let d = self.make_deopt(deopt_reason::INT32_OVERFLOW);
@@ -1098,7 +1154,7 @@ impl<'a> Builder<'a> {
     ) -> Option<VarBinding> {
         match target {
             AssignTarget::Ident(name) => {
-                if !self.vars.contains_key(name) {
+                if !self.vars.contains_key(name) || self.const_vars.contains(name) {
                     return None;
                 }
                 let new_binding = if op == AssignOp::Assign {
@@ -1112,18 +1168,25 @@ impl<'a> Builder<'a> {
                 Some(new_binding)
             }
             AssignTarget::Member { obj, prop } => {
+                // Evaluate LHS `obj` and computed index ONCE in strict ECMA-262
+                // left-to-right order before evaluating `value`.
+                let ob = self.lower_expr_binding(obj)?;
+                let eval_prop = match prop {
+                    MemberProp::Named(n) => EvalMemberProp::Named(n.as_str()),
+                    MemberProp::Computed(idx_expr) => {
+                        EvalMemberProp::Computed(self.lower_expr_binding(idx_expr)?)
+                    }
+                    MemberProp::Private(_) => return None,
+                };
                 let rhs = if op == AssignOp::Assign {
                     self.lower_expr_binding(value)?
                 } else {
                     let bin = assign_to_binop(op)?;
-                    let cur = Expr::Member {
-                        obj: obj.clone(),
-                        prop: prop.clone(),
-                        optional: false,
-                    };
-                    self.lower_binary(bin, &cur, value)?
+                    let cur = self.lower_member_get_eval(&ob, &eval_prop)?;
+                    let rv = self.lower_expr_binding(value)?;
+                    self.lower_binop_values(bin, cur, rv, None)?
                 };
-                self.lower_member_set(obj, prop, &rhs)?;
+                self.lower_member_set_eval(&ob, &eval_prop, &rhs)?;
                 Some(rhs)
             }
             _ => None,
@@ -1139,6 +1202,9 @@ impl<'a> Builder<'a> {
         let AssignTarget::Ident(name) = arg else {
             return None;
         };
+        if self.const_vars.contains(name) {
+            return None;
+        }
         let cur = self.vars.get(name)?.clone();
         let delta = if op == UpdateOp::Inc { 1 } else { -1 };
         let (next_val, next_ty) = if cur.ty == SsaType::Int32 && self.ctx.feedback.deopt_count < 2 {
@@ -1191,40 +1257,92 @@ impl<'a> Builder<'a> {
         self.vars = pre_vars.clone();
         let tv = self.lower_expr_binding(cons)?;
         let then_end = self.cur_bb;
+        let then_vars = self.vars.clone();
 
         self.switch_block(else_bb);
         self.vars = pre_vars.clone();
         let ev = self.lower_expr_binding(alt)?;
         let else_end = self.cur_bb;
+        let else_vars = self.vars.clone();
 
         let unified = unify_ssa_types(Some(tv.ty), Some(ev.ty));
 
+        // Merge any outer variables mutated inside `cons` or `alt` via block params.
+        let mut modified: Vec<String> = pre_vars
+            .keys()
+            .filter(|k| {
+                let p = pre_vars[*k].val;
+                then_vars.get(*k).map(|v| v.val) != Some(p)
+                    || else_vars.get(*k).map(|v| v.val) != Some(p)
+            })
+            .cloned()
+            .collect();
+        modified.sort();
+
+        let mut merged_tys = Vec::with_capacity(modified.len());
+        for k in &modified {
+            let ty = unify_ssa_types(
+                then_vars.get(k).map(|v| v.ty),
+                else_vars.get(k).map(|v| v.ty),
+            );
+            merged_tys.push(ty);
+        }
+
         self.switch_block(then_end);
-        let t_coerced = self.coerce_to(tv.val, tv.ty, unified)?;
+        let mut t_args = Vec::with_capacity(1 + modified.len());
+        t_args.push(self.coerce_to(tv.val, tv.ty, unified)?);
+        for (k, &mty) in modified.iter().zip(&merged_tys) {
+            let vb = &then_vars[k];
+            t_args.push(self.coerce_to(vb.val, vb.ty, mty)?);
+        }
         self.terminate(SsaTerm::Jump {
             target: merge_bb,
-            args: vec![t_coerced],
+            args: t_args,
         });
 
         self.switch_block(else_end);
-        let e_coerced = self.coerce_to(ev.val, ev.ty, unified)?;
+        let mut e_args = Vec::with_capacity(1 + modified.len());
+        e_args.push(self.coerce_to(ev.val, ev.ty, unified)?);
+        for (k, &mty) in modified.iter().zip(&merged_tys) {
+            let vb = &else_vars[k];
+            e_args.push(self.coerce_to(vb.val, vb.ty, mty)?);
+        }
         self.terminate(SsaTerm::Jump {
             target: merge_bb,
-            args: vec![e_coerced],
+            args: e_args,
         });
 
         self.switch_block(merge_bb);
         self.vars = pre_vars;
         let res = self.ssa.add_block_param(merge_bb, unified);
+        for (k, &mty) in modified.iter().zip(&merged_tys) {
+            let pid = self.ssa.add_block_param(merge_bb, mty);
+            self.vars.insert(k.clone(), VarBinding::plain(pid, mty));
+        }
         Some(VarBinding::plain(res, unified))
     }
 
     fn lower_member_get(&mut self, obj_expr: &Expr, prop: &MemberProp) -> Option<VarBinding> {
         let ob = self.lower_expr_binding(obj_expr)?;
+        let eval_prop = match prop {
+            MemberProp::Named(n) => EvalMemberProp::Named(n.as_str()),
+            MemberProp::Computed(idx_expr) => {
+                EvalMemberProp::Computed(self.lower_expr_binding(idx_expr)?)
+            }
+            MemberProp::Private(_) => return None,
+        };
+        self.lower_member_get_eval(&ob, &eval_prop)
+    }
+
+    fn lower_member_get_eval(
+        &mut self,
+        ob: &VarBinding,
+        prop: &EvalMemberProp<'_>,
+    ) -> Option<VarBinding> {
         match prop {
-            MemberProp::Named(pname) => {
+            EvalMemberProp::Named(pname) => {
                 // Fast `.length` on guarded TypedArray or dense Array.
-                if pname == "length"
+                if *pname == "length"
                     && let Some(obj_ref) = ob.guarded_ref
                 {
                     if ob.ta_kind.is_some() {
@@ -1256,7 +1374,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 // Monomorphic own property load guided by `PropSiteFeedback`.
-                let hint = self.ctx.mono_props.get(pname)?;
+                let hint = self.ctx.mono_props.get(*pname)?;
                 if (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0 {
                     return None;
                 }
@@ -1282,16 +1400,15 @@ impl<'a> Builder<'a> {
                         shape: hint.shape,
                         slot: hint.slot,
                         is_inline: hint.is_inline,
-                        prop_name: pname.clone(),
+                        prop_name: (*pname).to_owned(),
                     },
                 );
                 Some(VarBinding::plain(v, SsaType::Any))
             }
-            MemberProp::Computed(idx_expr) => {
+            EvalMemberProp::Computed(ib) => {
                 if let Some(kind) = ob.ta_kind
                     && let Some(ta_ref) = ob.guarded_ref
                 {
-                    let ib = self.lower_expr_binding(idx_expr)?;
                     let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
                     let ptr = self.emit(SsaType::Ptr, SsaOp::LoadTaPtr { ta_ref });
                     let len = self.emit(SsaType::U32, SsaOp::LoadTaLen { ta_ref });
@@ -1319,7 +1436,6 @@ impl<'a> Builder<'a> {
                 if let Some(elem_kind) = ob.arr_elem_kind
                     && let Some(arr_ref) = ob.guarded_ref
                 {
-                    let ib = self.lower_expr_binding(idx_expr)?;
                     let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
                     let ptr = self.emit(SsaType::Ptr, SsaOp::LoadArrPtr { arr_ref });
                     let len = self.emit(SsaType::U32, SsaOp::LoadArrLen { arr_ref });
@@ -1360,20 +1476,18 @@ impl<'a> Builder<'a> {
                 }
                 None
             }
-            MemberProp::Private(_) => None,
         }
     }
 
-    fn lower_member_set(
+    fn lower_member_set_eval(
         &mut self,
-        obj_expr: &Expr,
-        prop: &MemberProp,
+        ob: &VarBinding,
+        prop: &EvalMemberProp<'_>,
         rhs: &VarBinding,
     ) -> Option<()> {
-        let ob = self.lower_expr_binding(obj_expr)?;
         match prop {
-            MemberProp::Named(pname) => {
-                let hint = self.ctx.mono_props.get(pname)?;
+            EvalMemberProp::Named(pname) => {
+                let hint = self.ctx.mono_props.get(*pname)?;
                 if !hint.writable || (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0 {
                     return None;
                 }
@@ -1400,17 +1514,16 @@ impl<'a> Builder<'a> {
                         shape: hint.shape,
                         slot: hint.slot,
                         is_inline: hint.is_inline,
-                        prop_name: pname.clone(),
+                        prop_name: (*pname).to_owned(),
                         val: boxed,
                     },
                 );
                 Some(())
             }
-            MemberProp::Computed(idx_expr) => {
+            EvalMemberProp::Computed(ib) => {
                 if let Some(kind) = ob.ta_kind
                     && let Some(ta_ref) = ob.guarded_ref
                 {
-                    let ib = self.lower_expr_binding(idx_expr)?;
                     let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
                     let ptr = self.emit(SsaType::Ptr, SsaOp::LoadTaPtr { ta_ref });
                     let len = self.emit(SsaType::U32, SsaOp::LoadTaLen { ta_ref });
@@ -1444,7 +1557,6 @@ impl<'a> Builder<'a> {
                 if let Some(elem_kind) = ob.arr_elem_kind
                     && let Some(arr_ref) = ob.guarded_ref
                 {
-                    let ib = self.lower_expr_binding(idx_expr)?;
                     let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
                     let ptr = self.emit(SsaType::Ptr, SsaOp::LoadArrPtr { arr_ref });
                     let len = self.emit(SsaType::U32, SsaOp::LoadArrLen { arr_ref });
@@ -1495,7 +1607,6 @@ impl<'a> Builder<'a> {
                 }
                 None
             }
-            MemberProp::Private(_) => None,
         }
     }
 
@@ -1526,9 +1637,14 @@ impl<'a> Builder<'a> {
             // Self-recursive direct fast call (preserves O(depth) code size, avoids infinite inline).
             if self.self_name.as_deref() == Some(cname.as_str())
                 && self.inline_stack.is_empty()
+                && !self.vars.contains_key(cname)
                 && arg_exprs.len() == self.ssa.param_count as usize
             {
-                let target = self.ctx.callees_by_name.get(cname)?;
+                let target = self
+                    .ctx
+                    .callees_by_id
+                    .get(&(self.ctx.script_id, self.ctx.func_idx))
+                    .or_else(|| self.ctx.callees_by_name.get(cname))?;
                 if !target.immutable_binding {
                     let (global_obj_ref, proto_epoch, slot) = target.global_slot?;
                     let d = self.make_deopt(deopt_reason::CALLEE);
@@ -1556,17 +1672,22 @@ impl<'a> Builder<'a> {
             if self.inline_stack.len() < MAX_INLINE_DEPTH
                 && let Some(target) = self.resolve_inline_callee(cname)
                 && is_ssa_eligible(&target.ast)
+                && !ast_contains_this(&target.ast.body)
                 && count_ast_nodes(&target.ast.body) <= MAX_INLINE_NODES
                 && target.ast.name.as_deref() != self.self_name.as_deref()
             {
-                return self.inline_callee(&target, &arg_exprs);
+                return self.inline_callee(cname, &target, &arg_exprs);
             }
         }
         None
     }
 
     fn resolve_inline_callee(&self, cname: &str) -> Option<CalleeTarget> {
-        if let Some(t) = self.ctx.callees_by_name.get(cname) {
+        // When `cname` is a local variable/parameter, only resolve via monomorphic
+        // `CallSiteFeedback` (and always guard via `GuardCallee` in `inline_callee`).
+        if !self.vars.contains_key(cname)
+            && let Some(t) = self.ctx.callees_by_name.get(cname)
+        {
             return Some(t.clone());
         }
         // Fallback: check monomorphic `CallSiteFeedback` entries for a matching target.
@@ -1585,52 +1706,55 @@ impl<'a> Builder<'a> {
         None
     }
 
-    fn inline_callee(&mut self, target: &CalleeTarget, arg_exprs: &[&Expr]) -> Option<VarBinding> {
+    fn inline_callee(
+        &mut self,
+        cname: &str,
+        target: &CalleeTarget,
+        arg_exprs: &[&Expr],
+    ) -> Option<VarBinding> {
         let mut evaluated_args = Vec::with_capacity(arg_exprs.len());
         for ae in arg_exprs {
             evaluated_args.push(self.lower_expr_binding(ae)?);
         }
 
-        // If the binding is not proven immutable, emit a speculative guard
-        // (`GuardCallee` for local binding, or `GuardGlobalCallee` for global binding).
-        if !target.immutable_binding {
-            if let Some(callee_val) = self
-                .vars
-                .get(target.ast.name.as_deref().unwrap_or(""))
-                .map(|cb| cb.val)
-            {
-                let d = self.make_deopt(deopt_reason::CALLEE);
-                self.emit(
-                    SsaType::Bool,
-                    SsaOp::GuardCallee {
-                        callee: callee_val,
-                        expected_table_slot: target.table_slot,
-                        deopt: d,
-                    },
-                );
-            } else if let Some((global_obj_ref, proto_epoch, slot)) = target.global_slot {
-                let d = self.make_deopt(deopt_reason::CALLEE);
-                self.emit(
-                    SsaType::Bool,
-                    SsaOp::GuardGlobalCallee {
-                        global_obj_ref,
-                        proto_epoch,
-                        slot,
-                        expected_table_slot: target.table_slot,
-                        deopt: d,
-                    },
-                );
-            } else {
-                return None;
-            }
+        // Cross-function speculative inlining is ALWAYS guarded:
+        // - If `cname` is a local binding, guard its boxed `Any` value with `GuardCallee`.
+        // - Otherwise, guard the global slot with `GuardGlobalCallee` (or allow
+        //   `target.immutable_binding` only for pure unit tests with synthetic immutable callees).
+        if let Some(cb) = self.vars.get(cname).cloned() {
+            let boxed = self.coerce_to(cb.val, cb.ty, SsaType::Any)?;
+            let d = self.make_deopt(deopt_reason::CALLEE);
+            self.emit(
+                SsaType::Bool,
+                SsaOp::GuardCallee {
+                    callee: boxed,
+                    expected_table_slot: target.table_slot,
+                    deopt: d,
+                },
+            );
+        } else if !target.immutable_binding {
+            let (global_obj_ref, proto_epoch, slot) = target.global_slot?;
+            let d = self.make_deopt(deopt_reason::CALLEE);
+            self.emit(
+                SsaType::Bool,
+                SsaOp::GuardGlobalCallee {
+                    global_obj_ref,
+                    proto_epoch,
+                    slot,
+                    expected_table_slot: target.table_slot,
+                    deopt: d,
+                },
+            );
         }
 
         let return_bb = self.ssa.new_block(false);
         let saved_vars = std::mem::take(&mut self.vars);
+        let saved_consts = std::mem::take(&mut self.const_vars);
         self.inline_stack.push(InlineFrame {
             return_bb,
             return_incomings: Vec::new(),
             saved_vars,
+            saved_consts,
         });
 
         // Bind callee parameters directly to caller's unboxed `VarBinding`s!
@@ -1639,6 +1763,7 @@ impl<'a> Builder<'a> {
             let Pattern::Ident(pname) = pat else {
                 let frame = self.inline_stack.pop().unwrap();
                 self.vars = frame.saved_vars;
+                self.const_vars = frame.saved_consts;
                 return None;
             };
             let binding = evaluated_args
@@ -1660,6 +1785,7 @@ impl<'a> Builder<'a> {
         if res.is_none() {
             let frame = self.inline_stack.pop().unwrap();
             self.vars = frame.saved_vars;
+            self.const_vars = frame.saved_consts;
             return None;
         }
         if !self.terminated {
@@ -1677,6 +1803,7 @@ impl<'a> Builder<'a> {
 
         let frame = self.inline_stack.pop().unwrap();
         self.vars = frame.saved_vars;
+        self.const_vars = frame.saved_consts;
         self.ssa.inlined_calls += 1;
 
         let mut unified_ty: Option<SsaType> = None;

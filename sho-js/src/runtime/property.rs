@@ -2662,6 +2662,7 @@ impl Runtime {
 
     #[inline]
     pub fn sync_global_lex_header(&mut self) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
         if self.vm_active_lex.is_some() {
             self.global_lex_ptr = 0;
             self.global_lex_len = 0;
@@ -2671,10 +2672,7 @@ impl Runtime {
         }
     }
 
-    /// Allocates or returns the stable direct cell index for a top-level
-    /// global lexical binding in the main realm. Newly reserved cells start
-    /// undeclared (`flags == GLOBAL_LEX_UNDECLARED`, `val == V_EMPTY`) until
-    /// `define_global_lex` runs.
+    /// Allocates or returns the stable direct cell index for a global lexical binding.
     pub fn ensure_global_lex_cell(&mut self, name: SymId) -> u32 {
         if let Some(&idx) = self.global_lex_idx.get(&name) {
             return idx;
@@ -2708,6 +2706,7 @@ impl Runtime {
     }
 
     pub fn define_global_lex(&mut self, name: SymId, val: JsValue, is_const: bool) {
+        self.proto_epoch = self.proto_epoch.wrapping_add(1);
         if name == crate::intern::SYM_MATH {
             self.fast_math_valid = 0;
             if self.vm_active_lex.is_none() {

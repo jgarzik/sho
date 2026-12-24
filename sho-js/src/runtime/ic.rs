@@ -51,6 +51,7 @@ pub struct CompiledFuncMeta {
     pub is_async: bool,
     pub has_direct_eval: bool,
     pub uses_new_target: bool,
+    pub needs_outer_env: bool,
     /// Index into `CompiledScript::lazy_funcs`, or `u32::MAX` if eagerly compiled.
     pub lazy_idx: u32,
     pub name_sym: SymId,
