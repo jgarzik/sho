@@ -18,13 +18,13 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use sho_abi::ring::{GuestCqe, RING_ECLOSED, RING_EPERM};
+use sho_js::abi::{runtime_direct_eval_hook, runtime_eval_hook};
+use sho_js::browser::boot_browser_host;
+use sho_js::compiler::eval_script_source;
+use sho_js::host::{HostIo, HostSqe, enter_host_io};
+use sho_js::runtime::Runtime;
+use sho_js::value::{JsThrow, JsValue};
 use shoken::ServiceHandler;
-use shomado_js::abi::{runtime_direct_eval_hook, runtime_eval_hook};
-use shomado_js::browser::boot_browser_host;
-use shomado_js::compiler::eval_script_source;
-use shomado_js::host::{HostIo, HostSqe, enter_host_io};
-use shomado_js::runtime::Runtime;
-use shomado_js::value::{JsThrow, JsValue};
 
 const INTERNAL_FD_FLAG: &str = "--internal-renderer-fd";
 const INTERNAL_FUEL_SECS_FLAG: &str = "--internal-renderer-fuel-secs";

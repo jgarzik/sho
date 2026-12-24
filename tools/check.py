@@ -23,7 +23,8 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WASM_CRATES = ("gfx", "dom", "html", "css", "layout", "font", "image", "raster", "unicode", "regexp", "wasi", "js")
+WASM_CRATES = ("gfx", "dom", "html", "css", "layout", "font", "image", "raster", "unicode", "regexp", "wasi")
+STANDALONE_WASM_CRATES = ("image", "raster", "wasi")
 CLIPPY_FLAGS = ("--", "-D", "warnings", "-D", "clippy::undocumented_unsafe_blocks")
 
 
@@ -94,7 +95,7 @@ def check_pure_rust_and_deps() -> None:
 def fmt_all(*, check: bool, nice: bool) -> None:
     flag = ["--check"] if check else []
     run(["cargo", "fmt", "--all", *flag], nice=nice)
-    for m in WASM_CRATES:
+    for m in STANDALONE_WASM_CRATES:
         run(["cargo", "fmt", "--manifest-path", f"wasm/{m}/Cargo.toml", *flag], nice=nice)
 
 
@@ -149,19 +150,17 @@ def lint_and_wasm(*, nice: bool) -> None:
         )
         run(["cargo", "test", "--manifest-path", manifest, "--locked"], nice=nice)
 
-    # Run wasm/js browser-feature clippy + unit tests under GC stress mode.
+    # Run native sho-js browser-feature clippy + unit tests under GC stress mode.
     run(
         [
             "cargo",
             "clippy",
-            "--manifest-path",
-            "wasm/js/Cargo.toml",
+            "-p",
+            "sho-js",
             "--locked",
             "--features",
             "browser",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
+            "--all-targets",
             *CLIPPY_FLAGS,
         ],
         nice=nice,
@@ -170,8 +169,8 @@ def lint_and_wasm(*, nice: bool) -> None:
         [
             "cargo",
             "test",
-            "--manifest-path",
-            "wasm/js/Cargo.toml",
+            "-p",
+            "sho-js",
             "--locked",
             "--features",
             "browser,gc-stress",
@@ -204,8 +203,8 @@ def quick_check(*, nice: bool) -> None:
         [
             "cargo",
             "test",
-            "--manifest-path",
-            "wasm/js/Cargo.toml",
+            "-p",
+            "sho-js",
             "--locked",
             "--features",
             "gc-stress",
@@ -224,6 +223,10 @@ def test_release(*, nice: bool, include_test262: bool) -> None:
     if not include_test262:
         cmd.extend(["--", "--skip", "test262_curated_ecmascript_compliance"])
     run(cmd, nice=nice)
+    run(
+        ["cargo", "test", "-p", "sho-js", "--release", "--locked", "--features", "browser", "--test", "browser"],
+        nice=nice,
+    )
 
 
 def test_overflow(*, nice: bool, include_test262: bool) -> None:
@@ -239,6 +242,11 @@ def test_overflow(*, nice: bool, include_test262: bool) -> None:
         "CARGO_PROFILE_TEST_OVERFLOW_CHECKS": "true",
     }
     run(cmd, nice=nice, env=overflow_env)
+    run(
+        ["cargo", "test", "-p", "sho-js", "--locked", "--features", "browser", "--test", "browser"],
+        nice=nice,
+        env=overflow_env,
+    )
 
 
 def build_release(*, nice: bool) -> None:

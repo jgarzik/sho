@@ -154,7 +154,10 @@ impl BrowserPage {
             ("viewport_h", &vh_str),
             ("user_agent", &self.config.user_agent),
         ]);
-        proc.boot(&boot_kv, &mut self.broker, self.timeout)?;
+        // Trusted builtin platform boot gets at least 10s so aggressive per-request
+        // `--timeout-ms` values (e.g. 350ms) never flake during cold renderer startup.
+        let boot_timeout = self.timeout.max(Duration::from_secs(10));
+        proc.boot(&boot_kv, &mut self.broker, boot_timeout)?;
 
         self.renderer = Some(proc);
         self.current_url = initial_url.to_owned();

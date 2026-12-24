@@ -1,6 +1,7 @@
 [workspace]
 members = [
     ".",
+    "sho-js",
     "shojs",
     "websho",
     "wasm/abi",
@@ -11,7 +12,6 @@ members = [
     "wasm/guest",
     "wasm/html",
     "wasm/http",
-    "wasm/js",
     "wasm/layout",
     "wasm/regexp",
     "wasm/unicode",

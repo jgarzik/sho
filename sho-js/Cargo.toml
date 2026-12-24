@@ -1,0 +1,42 @@
+[package]
+name = "sho-js"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Pure-Rust native x86-64-v3 Cranelift JavaScript engine for shojs and websho"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+sho-abi = { path = "../wasm/abi" }
+sho-gfx = { path = "../wasm/gfx", optional = true }
+sho-http = { path = "../wasm/http" }
+shoken = { path = ".." }
+shomado-css = { path = "../wasm/css", optional = true }
+shomado-dom = { path = "../wasm/dom", optional = true }
+shomado-font = { path = "../wasm/font", optional = true }
+shomado-html = { path = "../wasm/html", optional = true }
+shomado-layout = { path = "../wasm/layout", optional = true }
+shomado-regexp = { path = "../wasm/regexp" }
+shomado-unicode = { path = "../wasm/unicode" }
+
+[dev-dependencies]
+wast = "264"
+
+[features]
+gc-stress = []
+browser = [
+    "dep:sho-gfx",
+    "dep:shomado-css",
+    "dep:shomado-dom",
+    "dep:shomado-font",
+    "dep:shomado-html",
+    "dep:shomado-layout",
+]
+
+[[test]]
+name = "browser"
+required-features = ["browser"]

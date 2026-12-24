@@ -2,11 +2,11 @@
 """Repository architecture guardrails checked in CI.
 
 Hard failures (exit non-zero):
-1. Zero `use super::*;` in non-test source code across `src/`, `shojs/src/`,
-   and `wasm/*/src/`.
-2. Zero raw `.shadow.push(` calls outside `wasm/js/src/gc/` and
-   `wasm/js/src/runtime/mod.rs` (in non-test code).
-3. Zero raw `"js_rt_` import strings in `wasm/js/src/compiler/` (must use
+1. Zero `use super::*;` in non-test source code across `src/`, `sho-js/src/`,
+   `shojs/src/`, `websho/src/`, and `wasm/*/src/`.
+2. Zero raw `.shadow.push(` calls outside `sho-js/src/gc/` and
+   `sho-js/src/runtime/mod.rs` (in non-test code).
+3. Zero raw `"js_rt_` import strings in `sho-js/src/compiler/` (must use
    compile-time `crate::rt_abi::RtFn`).
 4. Zero duplicated wire-contract constants (`OP_*`, `RING_E*`,
    `MAX_HTTP_HEADER_BYTES`, `SHCP_*`, `BROKER_*`) defined outside `wasm/abi/`
@@ -14,7 +14,7 @@ Hard failures (exit non-zero):
 5. File-size ratchet (`tools/file_size_ratchet.json`): no non-generated,
    non-test `.rs` file may newly exceed 2,000 lines, and no grandfathered
    oversized file may grow past its ratcheted ceiling.
-6. Node JS bundle hygiene (`wasm/js/src/node/js/*.js`): valid UTF-8,
+6. Node JS bundle hygiene (`sho-js/src/node/js/*.js`): valid UTF-8,
    non-empty, no merge conflict markers or stray `debugger;` statements.
 
 Use `--update-ratchet` to ratchet down (or initialize) `file_size_ratchet.json`
@@ -36,8 +36,8 @@ GENERATED_FILES = {
     "wasm/html/src/entities.rs",
 }
 SHADOW_PUSH_ALLOWED_PREFIXES = (
-    "wasm/js/src/gc/",
-    "wasm/js/src/runtime/mod.rs",
+    "sho-js/src/gc/",
+    "sho-js/src/runtime/mod.rs",
 )
 WIRE_CONTRACT_OWNERS = (
     "wasm/abi/",
@@ -60,7 +60,12 @@ def is_test_file(rel: str) -> bool:
 
 
 def iter_source_files() -> list[tuple[str, Path]]:
-    roots = [REPO_ROOT / "src", REPO_ROOT / "shojs" / "src", REPO_ROOT / "websho" / "src"]
+    roots = [
+        REPO_ROOT / "src",
+        REPO_ROOT / "sho-js" / "src",
+        REPO_ROOT / "shojs" / "src",
+        REPO_ROOT / "websho" / "src",
+    ]
     wasm_dir = REPO_ROOT / "wasm"
     if wasm_dir.is_dir():
         for child in sorted(wasm_dir.iterdir()):
@@ -207,8 +212,8 @@ def save_ratchet(oversized: dict[str, int]) -> None:
 
 def check_js_bundles(errors: list[str]) -> int:
     js_dirs = [
-        REPO_ROOT / "wasm" / "js" / "src" / "node" / "js",
-        REPO_ROOT / "wasm" / "js" / "src" / "browser",
+        REPO_ROOT / "sho-js" / "src" / "node" / "js",
+        REPO_ROOT / "sho-js" / "src" / "browser",
     ]
     count = 0
     for js_dir in js_dirs:
@@ -265,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             if (
-                rel.startswith("wasm/js/src/")
+                rel.startswith("sho-js/src/")
                 and not rel.startswith(SHADOW_PUSH_ALLOWED_PREFIXES)
                 and ".shadow.push(" in line
             ):
@@ -274,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
                     "(use `Runtime::root_push` / `ShadowScope`)"
                 )
 
-            if rel.startswith("wasm/js/src/compiler/") and '"js_rt_' in line:
+            if rel.startswith("sho-js/src/compiler/") and '"js_rt_' in line:
                 errors.append(
                     f"{rel}:{lineno}: forbidden raw `\"js_rt_...\"` string in compiler "
                     "(use `crate::rt_abi::RtFn`)"

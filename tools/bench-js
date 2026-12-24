@@ -34,7 +34,6 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 SHOJS_BIN = ROOT / "target" / "release" / "shojs"
 JS_BENCH_BIN = ROOT / "target" / "release" / "examples" / "js_bench"
-SHOMADO_JS_WASM = ROOT / "wasm" / "js" / "target" / "wasm32-unknown-unknown" / "release" / "shomado_js.wasm"
 
 DEFAULT_PERF_CASES = [
     "numeric_loop_1m",
@@ -100,26 +99,10 @@ def host_metadata(cpu: int) -> dict[str, Any]:
         "kernel": platform.release(),
         "node_version": node_ver,
         "sho_commit": git_rev,
-        "shomado_js_wasm_bytes": SHOMADO_JS_WASM.stat().st_size if SHOMADO_JS_WASM.exists() else 0,
     }
 
 
 def build_artifacts() -> None:
-    print("Building wasm/js (wasm32-unknown-unknown --release)...", file=sys.stderr)
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--manifest-path",
-            str(ROOT / "wasm" / "js" / "Cargo.toml"),
-            "--target",
-            "wasm32-unknown-unknown",
-            "--release",
-            "--locked",
-        ],
-        cwd=ROOT / "wasm" / "js",
-        check=True,
-    )
     print("Building shojs and examples/js_bench (--release)...", file=sys.stderr)
     subprocess.run(
         [
@@ -142,7 +125,7 @@ def build_artifacts() -> None:
             "--release",
             "--locked",
             "-p",
-            "shoken",
+            "sho-js",
             "--example",
             "js_bench",
         ],

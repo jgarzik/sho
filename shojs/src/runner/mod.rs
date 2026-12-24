@@ -13,15 +13,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use shoken::{CapTable, ChannelEndpoint, NativeRing, NativeRingCancelHandle, Rights};
-use shomado_js::abi::{runtime_direct_eval_hook, runtime_eval_hook};
-use shomado_js::host::{HostIoGuard, enter_host_io};
-use shomado_js::modules::evaluate_module_entry;
-use shomado_js::node::{
+use sho_js::abi::{runtime_direct_eval_hook, runtime_eval_hook};
+use sho_js::host::{HostIoGuard, enter_host_io};
+use sho_js::modules::evaluate_module_entry;
+use sho_js::node::{
     NodeBootConfig, check_syntax_request, eval_node_script_entry, install_node_host,
 };
-use shomado_js::runtime::Runtime;
-use shomado_js::value::{JsThrow, JsValue};
+use sho_js::runtime::Runtime;
+use sho_js::value::{JsThrow, JsValue};
+use shoken::{CapTable, ChannelEndpoint, NativeRing, NativeRingCancelHandle, Rights};
 
 use crate::cli::{BuiltinRegistry, CliError, InputType, WasiDirMap, detect_input_type};
 use crate::sandbox::SandboxPolicy;
