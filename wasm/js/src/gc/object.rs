@@ -846,28 +846,37 @@ const _: () = {
     assert!(std::mem::size_of::<ObjectKind>() <= 48);
 };
 
-/// Compile-time `wasm32` layout constants shared with compiled JS-to-WASM
-/// inline polymorphic property IC, dense array, `Math`, `JsEnv`, `String`, and
-/// `call_indirect` fast paths (verified below by `const assert!`).
-pub const RT_OFF_IC_TABLE_PTR: u32 = 12;
-pub const RT_OFF_FAST_MATH_VALID: u32 = 16;
-pub const RT_OFF_CALL_DEPTH: u32 = 20;
-pub const RT_OFF_FAST_CALL_DISABLED: u32 = 24;
-pub const RT_OFF_GLOBAL_OBJ: u32 = 28;
-pub const RT_OFF_PROTO_EPOCH: u32 = 32;
+/// Compile-time layout constants shared with compiled inline polymorphic
+/// property IC, dense array, `Math`, `JsEnv`, `String`, and fast-call paths
+/// (derived directly via `offset_of!` / `align_of!` and verified below by
+/// `const assert!` on both `wasm32` and native x86-64).
+pub const RT_OFF_IC_TABLE_PTR: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_ic_ptrs) as u32;
+pub const RT_OFF_FAST_MATH_VALID: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_math_valid) as u32;
+pub const RT_OFF_CALL_DEPTH: u32 = std::mem::offset_of!(crate::runtime::Runtime, call_depth) as u32;
+pub const RT_OFF_FAST_CALL_DISABLED: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_call_disabled) as u32;
+pub const RT_OFF_GLOBAL_OBJ: u32 = std::mem::offset_of!(crate::runtime::Runtime, global_obj) as u32;
+pub const RT_OFF_PROTO_EPOCH: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, proto_epoch) as u32;
 /// Holds `intrinsics.array_proto.0` while `Array.prototype` & `Object.prototype`
 /// remain unmutated, else `FAST_BUILTIN_INVALID` (`u32::MAX - 1`, never matches
 /// any `GcRef` or `null` `u32::MAX`).
-pub const RT_OFF_FAST_ARRAY_PROTO: u32 = 36;
+pub const RT_OFF_FAST_ARRAY_PROTO: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_array_proto) as u32;
 pub const FAST_BUILTIN_INVALID: u32 = u32::MAX - 1;
 /// Non-zero while `String.prototype` & `Object.prototype` remain unmutated.
-pub const RT_OFF_FAST_STRING_VALID: u32 = 40;
+pub const RT_OFF_FAST_STRING_VALID: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_string_valid) as u32;
 /// Holds `intrinsics.map_proto.0` while `Map.prototype` & `Object.prototype`
 /// remain unmutated, else `FAST_BUILTIN_INVALID`.
-pub const RT_OFF_FAST_MAP_PROTO: u32 = 44;
+pub const RT_OFF_FAST_MAP_PROTO: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_map_proto) as u32;
 /// Holds `intrinsics.set_proto.0` while `Set.prototype` & `Object.prototype`
 /// remain unmutated, else `FAST_BUILTIN_INVALID`.
-pub const RT_OFF_FAST_SET_PROTO: u32 = 48;
+pub const RT_OFF_FAST_SET_PROTO: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_set_proto) as u32;
 /// Direct-indexed cell for top-level script lexical bindings (`let`/`const`/`class`).
 ///
 /// `#[repr(C)]` 16-byte layout (`val` at +0, `flags` at +8) allows compiled JS
@@ -890,36 +899,51 @@ pub const GLOBAL_LEX_OFF_FLAGS: u32 = 8;
 
 /// Holds `intrinsics.promise_proto.0` while `Promise`, `Promise.prototype`,
 /// and `Object.prototype` remain unmutated, else `FAST_BUILTIN_INVALID`.
-pub const RT_OFF_FAST_PROMISE_PROTO: u32 = 52;
-/// Raw `wasm32` pointer to `Runtime::global_lex_cells.as_ptr()` (`0` while
+pub const RT_OFF_FAST_PROMISE_PROTO: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_promise_proto) as u32;
+/// Raw pointer to `Runtime::global_lex_cells.as_ptr()` (`0` while
 /// inside `vm.runInContext` so compiled fast paths fall back cleanly).
-pub const RT_OFF_GLOBAL_LEX_PTR: u32 = 56;
+pub const RT_OFF_GLOBAL_LEX_PTR: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, global_lex_ptr) as u32;
 /// Number of active cells in `Runtime::global_lex_cells` (`0` while inside
 /// `vm.runInContext`).
-pub const RT_OFF_GLOBAL_LEX_LEN: u32 = 60;
+pub const RT_OFF_GLOBAL_LEX_LEN: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, global_lex_len) as u32;
 /// Non-zero while `%TypedArray%.prototype`, all typed-array prototypes, and
 /// `Object.prototype` remain unmutated (`TypedArray.prototype.length` intact).
-pub const RT_OFF_FAST_TA_VALID: u32 = 64;
+pub const RT_OFF_FAST_TA_VALID: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_ta_valid) as u32;
 /// Cached `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID` if mutated).
-pub const RT_OFF_FAST_MATH_IMUL_FN: u32 = 68;
-/// Raw `wasm32` pointer to `Runtime::script_fast_ok.as_ptr()` (`1` per Tier-2/AOT script).
-pub const RT_OFF_SCRIPT_FAST_OK_PTR: u32 = 72;
-pub const RT_OFF_OBJECTS_PTR: u32 = 80;
-pub const RT_OFF_ENVS_PTR: u32 = 112;
-pub const RT_OFF_STRINGS_PTR: u32 = 144;
+pub const RT_OFF_FAST_MATH_IMUL_FN: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, fast_math_imul_fn) as u32;
+/// Raw pointer to `Runtime::script_fast_ok.as_ptr()` (`1` per Tier-2/AOT script).
+pub const RT_OFF_SCRIPT_FAST_OK_PTR: u32 =
+    std::mem::offset_of!(crate::runtime::Runtime, script_fast_ok_ptr) as u32;
+pub const RT_OFF_OBJECTS_PTR: u32 = (std::mem::offset_of!(crate::runtime::Runtime, heap)
+    + std::mem::offset_of!(crate::gc::Heap, objects)) as u32;
+pub const RT_OFF_ENVS_PTR: u32 = (std::mem::offset_of!(crate::runtime::Runtime, heap)
+    + std::mem::offset_of!(crate::gc::Heap, envs)) as u32;
+pub const RT_OFF_STRINGS_PTR: u32 = (std::mem::offset_of!(crate::runtime::Runtime, heap)
+    + std::mem::offset_of!(crate::gc::Heap, strings)) as u32;
+#[cfg(target_arch = "wasm32")]
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
-pub const OBJ_OFF_SHAPE: u32 = 0;
-pub const OBJ_OFF_IS_PROTO: u32 = 4;
+#[cfg(not(target_arch = "wasm32"))]
+pub const OBJ_SLOT_SHIFT: u32 = 8; // 256-byte ObjectArenaSlot stride
+pub const OBJ_OFF_SHAPE: u32 = std::mem::offset_of!(JsObject, shape) as u32;
+pub const OBJ_OFF_IS_PROTO: u32 = std::mem::offset_of!(JsObject, is_proto) as u32;
 /// Packed 4-byte flags `(is_proto, extensible, sealed_elements, frozen_elements)`
 /// at offset 4: equals `0x0000_0100` on little-endian iff writable non-proto extensible.
-pub const OBJ_OFF_FLAGS_U32: u32 = 4;
+pub const OBJ_OFF_FLAGS_U32: u32 = std::mem::offset_of!(JsObject, is_proto) as u32;
 pub const OBJ_FLAGS_WRITABLE_ARRAY: u32 = 0x0000_0100;
-pub const OBJ_OFF_EXTENSIBLE: u32 = 5;
-pub const OBJ_OFF_FROZEN_ELEMENTS: u32 = 7;
-pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 = 8;
-pub const OBJ_OFF_SLOTS_LEN: u32 = 12;
-pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
-pub const OBJ_OFF_KIND_TAG: u32 = 64;
+pub const OBJ_OFF_EXTENSIBLE: u32 = std::mem::offset_of!(JsObject, extensible) as u32;
+pub const OBJ_OFF_FROZEN_ELEMENTS: u32 = std::mem::offset_of!(JsObject, frozen_elements) as u32;
+pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 =
+    (std::mem::offset_of!(JsObject, slots) + std::mem::offset_of!(PropSlots, heap_ptr)) as u32;
+pub const OBJ_OFF_SLOTS_LEN: u32 =
+    (std::mem::offset_of!(JsObject, slots) + std::mem::offset_of!(PropSlots, len)) as u32;
+pub const OBJ_OFF_SLOTS_INLINE: u32 =
+    (std::mem::offset_of!(JsObject, slots) + std::mem::offset_of!(PropSlots, inline)) as u32;
+pub const OBJ_OFF_KIND_TAG: u32 = std::mem::offset_of!(JsObject, kind) as u32;
 pub const OBJ_KIND_ARRAY: u32 = 1;
 pub const OBJ_KIND_FUNCTION: u32 = 2;
 pub const OBJ_KIND_MAP: u32 = 3;
@@ -929,32 +953,55 @@ pub const OBJ_KIND_TYPED_ARRAY: u32 = 6;
 /// Maximum `ObjectKind` discriminant eligible for prototype-chain property IC
 /// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5, TypedArray=6`).
 pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 6;
-pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
-pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
-pub const OBJ_OFF_ARRAY_CAP: u32 = 80;
-pub const OBJ_OFF_ARRAY_ELEM_KIND: u32 = 84;
-pub const OBJ_OFF_TA_DATA_PTR: u32 = 72;
-pub const OBJ_OFF_TA_LIVE_LEN: u32 = 76;
-pub const OBJ_OFF_TA_KIND: u32 = 92;
-pub const OBJ_OFF_FUNC_TAG: u32 = 72;
+const OBJ_KIND_PAYLOAD_OFF: usize =
+    std::mem::offset_of!(JsObject, kind) + std::mem::align_of::<ObjectKind>();
+pub const OBJ_OFF_ARRAY_PTR: u32 =
+    (OBJ_KIND_PAYLOAD_OFF + std::mem::offset_of!(JsArray, ptr)) as u32;
+pub const OBJ_OFF_ARRAY_LEN: u32 =
+    (OBJ_KIND_PAYLOAD_OFF + std::mem::offset_of!(JsArray, len)) as u32;
+pub const OBJ_OFF_ARRAY_CAP: u32 =
+    (OBJ_KIND_PAYLOAD_OFF + std::mem::offset_of!(JsArray, cap)) as u32;
+pub const OBJ_OFF_ARRAY_ELEM_KIND: u32 =
+    (OBJ_KIND_PAYLOAD_OFF + std::mem::offset_of!(JsArray, elem_kind)) as u32;
+pub const OBJ_OFF_TA_DATA_PTR: u32 =
+    (OBJ_KIND_PAYLOAD_OFF + std::mem::offset_of!(TypedArrayData, data_ptr)) as u32;
+pub const OBJ_OFF_TA_LIVE_LEN: u32 =
+    (OBJ_KIND_PAYLOAD_OFF + std::mem::offset_of!(TypedArrayData, live_len)) as u32;
+pub const OBJ_OFF_TA_KIND: u32 =
+    (OBJ_KIND_PAYLOAD_OFF + std::mem::offset_of!(TypedArrayData, kind)) as u32;
+pub const OBJ_OFF_FUNC_TAG: u32 = OBJ_KIND_PAYLOAD_OFF as u32;
 pub const FUNC_TAG_COMPILED: u32 = 0;
-pub const OBJ_OFF_FN_SCRIPT_ID: u32 = 80;
-pub const OBJ_OFF_FN_TABLE_SLOT: u32 = 84;
-pub const OBJ_OFF_FN_ENV_RAW: u32 = 88;
-pub const OBJ_OFF_FN_FAST_TABLE_SLOT: u32 = 92;
-pub const OBJ_OFF_FN_FAST_ARITY: u32 = 98;
-pub const OBJ_OFF_FN_FLAGS: u32 = 99;
-pub const OBJ_OFF_PROTO_RAW: u32 = 104;
-/// Byte offset of `JsObject::gc_barrier` on `wasm32` (`1` = old & unremembered).
-pub const OBJ_OFF_GC_BARRIER: u32 = 120;
+const OBJ_FN_PAYLOAD_OFF: usize = OBJ_KIND_PAYLOAD_OFF + std::mem::align_of::<JsFunction>();
+pub const OBJ_OFF_FN_SCRIPT_ID: u32 =
+    (OBJ_FN_PAYLOAD_OFF + std::mem::offset_of!(CompiledFnData, script_id)) as u32;
+pub const OBJ_OFF_FN_TABLE_SLOT: u32 =
+    (OBJ_FN_PAYLOAD_OFF + std::mem::offset_of!(CompiledFnData, table_slot)) as u32;
+pub const OBJ_OFF_FN_ENV_RAW: u32 =
+    (OBJ_FN_PAYLOAD_OFF + std::mem::offset_of!(CompiledFnData, env_raw)) as u32;
+pub const OBJ_OFF_FN_FAST_TABLE_SLOT: u32 =
+    (OBJ_FN_PAYLOAD_OFF + std::mem::offset_of!(CompiledFnData, fast_table_slot)) as u32;
+pub const OBJ_OFF_FN_FAST_ARITY: u32 =
+    (OBJ_FN_PAYLOAD_OFF + std::mem::offset_of!(CompiledFnData, fast_arity)) as u32;
+pub const OBJ_OFF_FN_FLAGS: u32 =
+    (OBJ_FN_PAYLOAD_OFF + std::mem::offset_of!(CompiledFnData, flags)) as u32;
+pub const OBJ_OFF_PROTO_RAW: u32 = std::mem::offset_of!(JsObject, proto_raw) as u32;
+/// Byte offset of `JsObject::gc_barrier` (`1` = old & unremembered).
+pub const OBJ_OFF_GC_BARRIER: u32 = std::mem::offset_of!(JsObject, gc_barrier) as u32;
+#[cfg(target_arch = "wasm32")]
 pub const ENV_SLOT_SHIFT: u32 = 6; // 64-byte EnvArenaSlot stride
-pub const ENV_OFF_SLOTS_PTR: u32 = 0;
-/// Byte offset of `JsEnv::gc_barrier` on `wasm32` (`1` = old & unremembered).
-pub const ENV_OFF_GC_BARRIER: u32 = 36;
+#[cfg(not(target_arch = "wasm32"))]
+pub const ENV_SLOT_SHIFT: u32 = 7; // 128-byte EnvArenaSlot stride
+pub const ENV_OFF_SLOTS_PTR: u32 =
+    (std::mem::offset_of!(JsEnv, slots) + std::mem::offset_of!(JsSlotVec, ptr)) as u32;
+/// Byte offset of `JsEnv::gc_barrier` (`1` = old & unremembered).
+pub const ENV_OFF_GC_BARRIER: u32 = std::mem::offset_of!(JsEnv, gc_barrier) as u32;
+#[cfg(target_arch = "wasm32")]
 pub const STR_SLOT_SHIFT: u32 = 5; // 32-byte StringArenaSlot stride
+#[cfg(not(target_arch = "wasm32"))]
+pub const STR_SLOT_SHIFT: u32 = 6; // 64-byte StringArenaSlot stride
 pub const STR_OFF_PTR: u32 = 0;
-pub const STR_OFF_LEN: u32 = 4;
-pub const STR_OFF_IS_UTF16: u32 = 8;
+pub const STR_OFF_LEN: u32 = std::mem::size_of::<usize>() as u32;
+pub const STR_OFF_IS_UTF16: u32 = (std::mem::size_of::<usize>() + 4) as u32;
 pub const FAST_IC_STRIDE: u32 = 72;
 pub const FAST_IC_ENTRY_STRIDE: u32 = 16;
 pub const FAST_IC_ENTRIES_BYTES: u32 = 64;
@@ -990,7 +1037,7 @@ pub const INLINE_PROP_SLOTS: usize = 4;
 #[repr(C)]
 #[derive(Debug)]
 pub struct PropSlots {
-    pub heap_ptr: u32,
+    pub heap_ptr: usize,
     pub len: u32,
     pub inline: [JsValue; INLINE_PROP_SLOTS],
     heap: Vec<JsValue>,
@@ -1010,7 +1057,7 @@ impl Clone for PropSlots {
             let heap_ptr = if heap.is_empty() {
                 0
             } else {
-                heap.as_ptr() as usize as u32
+                heap.as_ptr() as usize
             };
             Self {
                 heap_ptr,
@@ -1085,7 +1132,7 @@ impl PropSlots {
                 heap: Vec::new(),
             }
         } else {
-            let heap_ptr = heap.as_ptr() as usize as u32;
+            let heap_ptr = heap.as_ptr() as usize;
             let len = heap.len() as u32;
             Self {
                 heap_ptr,
@@ -1113,12 +1160,12 @@ impl PropSlots {
             let mut v = Vec::with_capacity(INLINE_PROP_SLOTS * 2);
             v.extend_from_slice(&self.inline[..INLINE_PROP_SLOTS]);
             v.push(val);
-            self.heap_ptr = v.as_ptr() as usize as u32;
+            self.heap_ptr = v.as_ptr() as usize;
             self.len = v.len() as u32;
             self.heap = v;
         } else {
             self.heap.push(val);
-            self.heap_ptr = self.heap.as_ptr() as usize as u32;
+            self.heap_ptr = self.heap.as_ptr() as usize;
             self.len = self.heap.len() as u32;
         }
     }
@@ -1137,7 +1184,7 @@ impl PropSlots {
             let mut v = Vec::with_capacity(new_len);
             v.extend_from_slice(&self.inline[..cur]);
             v.resize(new_len, fill);
-            self.heap_ptr = v.as_ptr() as usize as u32;
+            self.heap_ptr = v.as_ptr() as usize;
             self.len = v.len() as u32;
             self.heap = v;
         } else if new_len == 0 {
@@ -1146,7 +1193,7 @@ impl PropSlots {
             self.len = 0;
         } else {
             self.heap.resize(new_len, fill);
-            self.heap_ptr = self.heap.as_ptr() as usize as u32;
+            self.heap_ptr = self.heap.as_ptr() as usize;
             self.len = self.heap.len() as u32;
         }
     }
@@ -1435,65 +1482,15 @@ impl JsEnv {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 const _: () = {
     use std::mem::{align_of, offset_of, size_of};
-    assert!(offset_of!(JsObject, shape) == OBJ_OFF_SHAPE as usize);
-    assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_IS_PROTO as usize);
-    assert!(offset_of!(JsObject, extensible) == OBJ_OFF_EXTENSIBLE as usize);
-    assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FROZEN_ELEMENTS as usize);
-    assert!(
-        offset_of!(JsObject, slots) + offset_of!(PropSlots, heap_ptr)
-            == OBJ_OFF_SLOTS_HEAP_PTR as usize
-    );
-    assert!(offset_of!(JsObject, slots) + offset_of!(PropSlots, len) == OBJ_OFF_SLOTS_LEN as usize);
-    assert!(
-        offset_of!(JsObject, slots) + offset_of!(PropSlots, inline)
-            == OBJ_OFF_SLOTS_INLINE as usize
-    );
-    assert!(offset_of!(JsObject, kind) == OBJ_OFF_KIND_TAG as usize);
     assert!(align_of::<ObjectKind>() == 8);
-    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_ARRAY_PTR as usize);
+    assert!(align_of::<JsFunction>() == 8);
     assert!(offset_of!(JsArray, ptr) == 0);
-    assert!(offset_of!(JsArray, len) == 4);
-    assert!(offset_of!(JsArray, cap) == 8);
-    assert!(offset_of!(JsArray, elem_kind) == 12);
-    assert!(
-        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, len)
-            == OBJ_OFF_ARRAY_LEN as usize
-    );
-    assert!(
-        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, cap)
-            == OBJ_OFF_ARRAY_CAP as usize
-    );
-    assert!(
-        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, elem_kind)
-            == OBJ_OFF_ARRAY_ELEM_KIND as usize
-    );
-    let ta_base = offset_of!(JsObject, kind) + align_of::<ObjectKind>();
-    assert!(ta_base + offset_of!(TypedArrayData, data_ptr) == OBJ_OFF_TA_DATA_PTR as usize);
-    assert!(ta_base + offset_of!(TypedArrayData, live_len) == OBJ_OFF_TA_LIVE_LEN as usize);
-    assert!(ta_base + offset_of!(TypedArrayData, kind) == OBJ_OFF_TA_KIND as usize);
     assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_FLAGS_U32 as usize);
     assert!(offset_of!(JsObject, extensible) == OBJ_OFF_FLAGS_U32 as usize + 1);
     assert!(offset_of!(JsObject, sealed_elements) == OBJ_OFF_FLAGS_U32 as usize + 2);
     assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FLAGS_U32 as usize + 3);
-    assert!(align_of::<JsFunction>() == 8);
-    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_FUNC_TAG as usize);
-    let fn_base = offset_of!(JsObject, kind) + align_of::<ObjectKind>() + align_of::<JsFunction>();
-    assert!(fn_base + offset_of!(CompiledFnData, script_id) == OBJ_OFF_FN_SCRIPT_ID as usize);
-    assert!(fn_base + offset_of!(CompiledFnData, table_slot) == OBJ_OFF_FN_TABLE_SLOT as usize);
-    assert!(fn_base + offset_of!(CompiledFnData, env_raw) == OBJ_OFF_FN_ENV_RAW as usize);
-    assert!(
-        fn_base + offset_of!(CompiledFnData, fast_table_slot)
-            == OBJ_OFF_FN_FAST_TABLE_SLOT as usize
-    );
-    assert!(fn_base + offset_of!(CompiledFnData, fast_arity) == OBJ_OFF_FN_FAST_ARITY as usize);
-    assert!(fn_base + offset_of!(CompiledFnData, flags) == OBJ_OFF_FN_FLAGS as usize);
-    assert!(offset_of!(JsObject, proto_raw) == OBJ_OFF_PROTO_RAW as usize);
-    assert!(offset_of!(JsObject, gc_barrier) == OBJ_OFF_GC_BARRIER as usize);
     assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
     assert!(size_of::<JsEnv>() <= (1usize << ENV_SLOT_SHIFT));
-    assert!(offset_of!(JsEnv, slots) + offset_of!(JsSlotVec, ptr) == ENV_OFF_SLOTS_PTR as usize);
-    assert!(offset_of!(JsEnv, gc_barrier) == ENV_OFF_GC_BARRIER as usize);
 };

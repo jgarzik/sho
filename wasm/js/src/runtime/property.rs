@@ -2666,7 +2666,7 @@ impl Runtime {
             self.global_lex_ptr = 0;
             self.global_lex_len = 0;
         } else {
-            self.global_lex_ptr = self.global_lex_cells.as_ptr() as usize as u32;
+            self.global_lex_ptr = self.global_lex_cells.as_ptr() as usize;
             self.global_lex_len = self.global_lex_cells.len() as u32;
         }
     }

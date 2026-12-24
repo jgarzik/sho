@@ -154,10 +154,10 @@ impl JsString {
     /// Returns `(data_ptr, utf16_len, is_utf16)` for `#[repr(C)] StringArenaSlot`
     /// inline `String.length` and `String.prototype.charCodeAt` fast paths.
     #[inline]
-    pub fn raw_header(&self) -> (u32, u32, u8) {
+    pub fn raw_header(&self) -> (usize, u32, u8) {
         match self {
-            Self::Ascii(s) => (s.as_ptr() as usize as u32, s.len() as u32, 0),
-            Self::Utf16(u) => (u.as_ptr() as usize as u32, u.len() as u32, 1),
+            Self::Ascii(s) => (s.as_ptr() as usize, s.len() as u32, 0),
+            Self::Utf16(u) => (u.as_ptr() as usize, u.len() as u32, 1),
         }
     }
 

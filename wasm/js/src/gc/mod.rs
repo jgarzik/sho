@@ -58,9 +58,9 @@ use crate::bigint::JsBigInt;
 use crate::js_string::JsString;
 use crate::value::{GcRef, GcRoot, JsValue};
 
-use arena::{EnvArena, ObjectArena, StringArena, TypedArena};
-#[cfg(target_arch = "wasm32")]
-use arena::{EnvArenaSlot, ObjectArenaSlot, StringArenaSlot};
+use arena::{
+    EnvArena, EnvArenaSlot, ObjectArena, ObjectArenaSlot, StringArena, StringArenaSlot, TypedArena,
+};
 
 /// Fixed capacity of the 8-byte-aligned linear-memory shadow root stack
 /// (`16_384 * 8 = 128 KiB`). Because the backing buffer never reallocates,
@@ -1989,7 +1989,6 @@ impl Drop for Heap {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
 const _: () = {
     use std::mem::{offset_of, size_of};
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));

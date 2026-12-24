@@ -33,6 +33,7 @@ required-features = ["precompile"]
 # to the corresponding `shomado-*` crates directly.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sho-gfx = { path = "../gfx" }
+shoken = { path = "../.." }
 shomado-css = { path = "../css" }
 shomado-dom = { path = "../dom" }
 shomado-font = { path = "../font" }

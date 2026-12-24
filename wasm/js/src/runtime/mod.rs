@@ -310,7 +310,7 @@ pub struct Runtime {
     /// Raw `wasm32` pointer to `self.script_ic_ptrs.as_ptr()` at offset 12
     /// (`RT_OFF_IC_TABLE_PTR`), allowing compiled JS prologues to load their
     /// script's `mono_ics` base address in two instructions.
-    pub fast_ic_ptrs: u32,
+    pub fast_ic_ptrs: usize,
     /// Non-zero while `globalThis.Math` and all intrinsic `Math.*` methods
     /// remain unmutated (offset 16 = `RT_OFF_FAST_MATH_VALID` on `wasm32`).
     pub fast_math_valid: u32,
@@ -343,7 +343,7 @@ pub struct Runtime {
     pub fast_promise_proto: u32,
     /// Raw `wasm32` pointer to `global_lex_cells.as_ptr()` (`0` during
     /// `vm.runInContext`, offset 56 = `RT_OFF_GLOBAL_LEX_PTR`).
-    pub global_lex_ptr: u32,
+    pub global_lex_ptr: usize,
     /// Number of entries in `global_lex_cells` (`0` during `vm.runInContext`,
     /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`).
     pub global_lex_len: u32,
@@ -355,7 +355,7 @@ pub struct Runtime {
     pub fast_math_imul_fn: u32,
     /// Raw `wasm32` pointer to `self.script_fast_ok.as_ptr()` (`1` iff script
     /// is Tier-2 promoted or AOT; offset 72 = `RT_OFF_SCRIPT_FAST_OK_PTR`).
-    pub script_fast_ok_ptr: u32,
+    pub script_fast_ok_ptr: usize,
     /// Alignment pad keeping `heap` 8-byte aligned at offset 80 on `wasm32`.
     _rt_pad_76: u32,
     /// Kept at offset 80 (`RT_OFF_OBJECTS_PTR` = 80, `RT_OFF_ENVS_PTR` = 112,
@@ -403,7 +403,7 @@ pub struct Runtime {
     pub scripts: Vec<Option<CompiledScript>>,
     /// Parallel `wasm32` pointer table (`script_id -> script.mono_ics.as_ptr() as u32`)
     /// mirrored into `Runtime::fast_ic_ptrs` for inline compiled JS IC prologues.
-    pub script_ic_ptrs: Vec<u32>,
+    pub script_ic_ptrs: Vec<usize>,
     /// Per-script fast-call eligibility flags (`1` = Tier-2 promoted or AOT,
     /// `0` = Tier-1 awaiting hotness/promotion), mirrored into `script_fast_ok_ptr`.
     pub script_fast_ok: Vec<u8>,
@@ -530,12 +530,8 @@ impl Drop for Runtime {
 }
 
 const _: () = {
-    assert!(std::mem::offset_of!(Runtime, shadow) == 0);
-};
-
-#[cfg(target_arch = "wasm32")]
-const _: () = {
     use std::mem::offset_of;
+    assert!(offset_of!(Runtime, shadow) == 0);
     assert!(offset_of!(Runtime, fast_ic_ptrs) == crate::gc::RT_OFF_IC_TABLE_PTR as usize);
     assert!(offset_of!(Runtime, fast_math_valid) == crate::gc::RT_OFF_FAST_MATH_VALID as usize);
     assert!(offset_of!(Runtime, call_depth) == crate::gc::RT_OFF_CALL_DEPTH as usize);
@@ -1427,14 +1423,14 @@ impl Runtime {
         let ic_ptr = if script.fast_ics.is_empty() {
             0
         } else {
-            script.fast_ics.as_ptr() as usize as u32
+            script.fast_ics.as_ptr() as usize
         };
         let fast_ok = u8::from(script.hotness >= script.tier_up_threshold);
         self.scripts[idx] = Some(script);
         self.script_ic_ptrs[idx] = ic_ptr;
         self.script_fast_ok[idx] = fast_ok;
-        self.fast_ic_ptrs = self.script_ic_ptrs.as_ptr() as usize as u32;
-        self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize as u32;
+        self.fast_ic_ptrs = self.script_ic_ptrs.as_ptr() as usize;
+        self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize;
     }
 
     /// Updates the per-script fast-call eligibility flag (`1` once Tier-2/AOT).
@@ -1443,7 +1439,7 @@ impl Runtime {
         let idx = script_id as usize;
         if idx >= self.script_fast_ok.len() {
             self.script_fast_ok.resize(idx + 1, 0);
-            self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize as u32;
+            self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize;
         }
         self.script_fast_ok[idx] = flag;
     }

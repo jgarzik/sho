@@ -7,28 +7,156 @@ use crate::value::{GcRef, JsValue};
 use crate::gc::SHADOW_STACK_CAPACITY;
 use crate::gc::object::{JsEnv, JsObject};
 
-/// 64-byte-aligned environment slot on `wasm32` so compiled JS-to-WASM inlines
-/// `envs_ptr + (id << 6)` directly in linear memory with zero helper calls.
+/// Fixed-base virtual-slab-backed dense slot storage for native x86-64 GC
+/// arenas: `as_ptr()` never moves across growth, and uncommitted tail pages
+/// remain `PROT_NONE` guard pages.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct FixedSlabVec<T> {
+    slab: shoken::jit::VirtualSlab,
+    len: usize,
+    _marker: std::marker::PhantomData<T>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> FixedSlabVec<T> {
+    fn reserve(reserve_bytes: usize, initial_cap: usize) -> Self {
+        debug_assert!(std::mem::align_of::<T>() <= 4096);
+        let mut slab =
+            shoken::jit::VirtualSlab::reserve(reserve_bytes).expect("reserve GC arena VirtualSlab");
+        if initial_cap > 0 {
+            let init_bytes = initial_cap.saturating_mul(std::mem::size_of::<T>());
+            let _ = slab.ensure_committed(init_bytes.min(slab.reserved_bytes()));
+        }
+        Self {
+            slab,
+            len: 0,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn base_typed(&self) -> *mut T {
+        self.slab.base_ptr().cast::<T>()
+    }
+
+    #[inline]
+    pub(super) fn as_ptr(&self) -> *const T {
+        self.base_typed()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, val: T) {
+        let next_len = self.len + 1;
+        let need_bytes = next_len
+            .checked_mul(std::mem::size_of::<T>())
+            .expect("GC arena byte size overflow");
+        self.slab
+            .ensure_committed(need_bytes)
+            .expect("GC arena VirtualSlab exhausted");
+        // SAFETY: `self.len * size_of::<T>() + size_of::<T>() <= committed`,
+        // `base_typed()` is page-aligned (>= align_of::<T>()), and slot `self.len`
+        // is uninitialized.
+        unsafe {
+            self.base_typed().add(self.len).write(val);
+        }
+        self.len = next_len;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> std::ops::Deref for FixedSlabVec<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `[0..self.len)` are initialized and committed inside `self.slab`.
+            unsafe { std::slice::from_raw_parts(self.base_typed(), self.len) }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> std::ops::DerefMut for FixedSlabVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `[0..self.len)` are exclusively owned, initialized, and committed.
+            unsafe { std::slice::from_raw_parts_mut(self.base_typed(), self.len) }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a, T> IntoIterator for &'a FixedSlabVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a, T> IntoIterator for &'a mut FixedSlabVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> Drop for FixedSlabVec<T> {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            let ptr = self.base_typed();
+            let len = self.len;
+            self.len = 0;
+            // SAFETY: Every slot in `[0..len)` was initialized by `push` and
+            // has not been dropped yet; `self.slab` remains mapped until after this drop.
+            unsafe {
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(ptr, len));
+            }
+        }
+    }
+}
+
+/// Power-of-two-aligned environment slot so compiled code indexes
+/// `envs_ptr + (id << ENV_SLOT_SHIFT)` directly with zero helper calls.
 #[cfg_attr(target_arch = "wasm32", repr(C, align(64)))]
-#[cfg_attr(not(target_arch = "wasm32"), repr(C))]
+#[cfg_attr(not(target_arch = "wasm32"), repr(C, align(128)))]
 pub(super) struct EnvArenaSlot {
     pub(super) val: JsEnv,
 }
 
-/// Dense `JsEnv` arena keeping `fast_ptr` at offset 0 for direct linear-memory
-/// closure reads/writes from compiled JS-to-WASM code.
+/// Dense `JsEnv` arena keeping `fast_ptr` at offset 0 for direct memory
+/// closure reads/writes from compiled JS code.
 #[repr(C)]
 pub(super) struct EnvArena {
-    pub(super) fast_ptr: u32,
+    pub(super) fast_ptr: usize,
+    #[cfg(target_arch = "wasm32")]
     pub(super) slots: Vec<EnvArenaSlot>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) slots: FixedSlabVec<EnvArenaSlot>,
     pub(super) free: Vec<u32>,
     pub(super) live_count: usize,
 }
 
 impl EnvArena {
     pub(super) fn with_capacity(cap: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
         let slots = Vec::with_capacity(cap);
-        let fast_ptr = slots.as_ptr() as usize as u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let slots = FixedSlabVec::reserve(64 * 1024 * 1024, cap);
+        let fast_ptr = slots.as_ptr() as usize;
         Self {
             fast_ptr,
             slots,
@@ -50,7 +178,7 @@ impl EnvArena {
         } else {
             let id = self.slots.len() as u32;
             self.slots.push(EnvArenaSlot { val });
-            self.fast_ptr = self.slots.as_ptr() as usize as u32;
+            self.fast_ptr = self.slots.as_ptr() as usize;
             GcRef(id)
         }
     }
@@ -175,28 +303,34 @@ impl EnvArena {
     }
 }
 
-/// 128-byte-aligned object slot on `wasm32` so compiled JS-to-WASM inline ICs
-/// index `objects_ptr + (id << 7)` directly in linear memory with zero helper call.
+/// Power-of-two-aligned object slot so compiled inline ICs index
+/// `objects_ptr + (id << OBJ_SLOT_SHIFT)` directly with zero helper call.
 #[cfg_attr(target_arch = "wasm32", repr(C, align(128)))]
-#[cfg_attr(not(target_arch = "wasm32"), repr(C))]
+#[cfg_attr(not(target_arch = "wasm32"), repr(C, align(256)))]
 pub(super) struct ObjectArenaSlot {
     pub(super) val: JsObject,
 }
 
 /// Specialized dense object arena keeping `fast_ptr` at offset 0 for direct
-/// linear-memory reads from compiled JS-to-WASM inline property caches.
+/// memory reads from compiled inline property caches.
 #[repr(C)]
 pub(super) struct ObjectArena {
-    pub(super) fast_ptr: u32,
+    pub(super) fast_ptr: usize,
+    #[cfg(target_arch = "wasm32")]
     pub(super) slots: Vec<ObjectArenaSlot>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) slots: FixedSlabVec<ObjectArenaSlot>,
     pub(super) free: Vec<u32>,
     pub(super) live_count: usize,
 }
 
 impl ObjectArena {
     pub(super) fn with_capacity(cap: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
         let slots = Vec::with_capacity(cap);
-        let fast_ptr = slots.as_ptr() as usize as u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let slots = FixedSlabVec::reserve(512 * 1024 * 1024, cap);
+        let fast_ptr = slots.as_ptr() as usize;
         Self {
             fast_ptr,
             slots,
@@ -218,7 +352,7 @@ impl ObjectArena {
         } else {
             let id = self.slots.len() as u32;
             self.slots.push(ObjectArenaSlot { val });
-            self.fast_ptr = self.slots.as_ptr() as usize as u32;
+            self.fast_ptr = self.slots.as_ptr() as usize;
             GcRef(id)
         }
     }
@@ -301,12 +435,12 @@ impl ObjectArena {
     }
 }
 
-/// 32-byte-aligned string slot on `wasm32` exposing `(data_ptr, len, is_utf16)`
-/// directly to inline WASM `String.length` and `String.prototype.charCodeAt`.
+/// Power-of-two-aligned string slot exposing `(data_ptr, len, is_utf16)`
+/// directly to inline `String.length` and `String.prototype.charCodeAt`.
 #[cfg_attr(target_arch = "wasm32", repr(C, align(32)))]
-#[cfg_attr(not(target_arch = "wasm32"), repr(C))]
+#[cfg_attr(not(target_arch = "wasm32"), repr(C, align(64)))]
 pub(super) struct StringArenaSlot {
-    pub(super) data_ptr: u32,
+    pub(super) data_ptr: usize,
     pub(super) len: u32,
     pub(super) is_utf16: u8,
     live: bool,
@@ -345,19 +479,25 @@ impl StringArenaSlot {
 }
 
 /// Specialized dense string arena keeping `fast_ptr` at offset 0 for direct
-/// linear-memory reads from compiled JS-to-WASM string fast paths.
+/// memory reads from compiled string fast paths.
 #[repr(C)]
 pub(super) struct StringArena {
-    pub(super) fast_ptr: u32,
+    pub(super) fast_ptr: usize,
+    #[cfg(target_arch = "wasm32")]
     pub(super) slots: Vec<StringArenaSlot>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) slots: FixedSlabVec<StringArenaSlot>,
     pub(super) free: Vec<u32>,
     pub(super) live_count: usize,
 }
 
 impl StringArena {
     pub(super) fn with_capacity(cap: usize) -> Self {
+        #[cfg(target_arch = "wasm32")]
         let slots = Vec::with_capacity(cap);
-        let fast_ptr = slots.as_ptr() as usize as u32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let slots = FixedSlabVec::reserve(256 * 1024 * 1024, cap);
+        let fast_ptr = slots.as_ptr() as usize;
         Self {
             fast_ptr,
             slots,
@@ -376,7 +516,7 @@ impl StringArena {
         } else {
             let id = self.slots.len() as u32;
             self.slots.push(slot);
-            self.fast_ptr = self.slots.as_ptr() as usize as u32;
+            self.fast_ptr = self.slots.as_ptr() as usize;
             GcRef(id)
         }
     }
