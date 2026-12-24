@@ -27,7 +27,7 @@ use sho_js::value::{JsThrow, JsValue};
 use shoken::ServiceHandler;
 
 const INTERNAL_FD_FLAG: &str = "--internal-renderer-fd";
-const INTERNAL_FUEL_SECS_FLAG: &str = "--internal-renderer-fuel-secs";
+const INTERNAL_FUEL_FLAG: &str = "--internal-renderer-fuel";
 
 /// Maximum single IPC frame payload (64 MiB).
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -64,11 +64,11 @@ const SECCOMP_DATA_ARCH_OFF: u32 = 4;
 const SECCOMP_DATA_ARG0_LO_OFF: u32 = 16;
 
 /// Parses hidden internal renderer CLI flags (`--internal-renderer-fd <fd>`)
-/// before `clap` runs. Returns `Some((fd, fuel_secs))` inside renderer children.
+/// before `clap` runs. Returns `Some((fd, fuel_budget))` inside renderer children.
 pub fn parse_internal_renderer_args() -> Option<(RawFd, u64)> {
     let args: Vec<String> = env::args().collect();
     let mut fd: Option<RawFd> = None;
-    let mut fuel_secs: u64 = 0;
+    let mut fuel_budget: u64 = 0;
     let mut i = 1;
     while i < args.len() {
         if args[i] == INTERNAL_FD_FLAG {
@@ -78,18 +78,18 @@ pub fn parse_internal_renderer_args() -> Option<(RawFd, u64)> {
                 fd = Some(parsed);
             }
             i += 2;
-        } else if args[i] == INTERNAL_FUEL_SECS_FLAG {
+        } else if args[i] == INTERNAL_FUEL_FLAG {
             if let Some(val) = args.get(i + 1)
                 && let Ok(parsed) = val.parse::<u64>()
             {
-                fuel_secs = parsed;
+                fuel_budget = parsed;
             }
             i += 2;
         } else {
             i += 1;
         }
     }
-    fd.map(|f| (f, fuel_secs))
+    fd.map(|f| (f, fuel_budget))
 }
 
 fn resolve_renderer_exe() -> Result<PathBuf, String> {
@@ -262,6 +262,7 @@ fn read_frame(fd: RawFd, deadline: Option<Instant>) -> io::Result<(u8, Vec<u8>)>
 pub struct RendererProcess {
     child: Child,
     sock: OwnedFd,
+    fuel: Option<u64>,
 }
 
 impl RendererProcess {
@@ -311,8 +312,7 @@ impl RendererProcess {
             .arg(INTERNAL_FD_FLAG)
             .arg("3");
         if let Some(budget) = fuel {
-            let secs = (budget / 100_000_000).clamp(1, 3600);
-            cmd.arg(INTERNAL_FUEL_SECS_FLAG).arg(secs.to_string());
+            cmd.arg(INTERNAL_FUEL_FLAG).arg(budget.max(1).to_string());
         }
 
         // SAFETY: `pre_exec` runs only async-signal-safe syscalls (`dup2`,
@@ -350,6 +350,7 @@ impl RendererProcess {
         Ok(Self {
             child,
             sock: parent_sock,
+            fuel,
         })
     }
 
@@ -360,9 +361,40 @@ impl RendererProcess {
         broker: &mut dyn ServiceHandler,
         timeout: Duration,
     ) -> Result<(), String> {
+        let boot_started = Instant::now();
         let reply = self.exchange(TAG_BOOT, boot_kv_payload, broker, timeout)?;
         if reply != "ok" {
             return Err(format!("browser boot failed: {reply}"));
+        }
+        // Apply the hard kernel `RLIMIT_CPU` backstop from the trusted parent
+        // AFTER trusted platform boot completes so slow debug/overflow Cranelift
+        // boot never trips `SIGXCPU` before page JS executes.
+        if let Some(budget) = self.fuel {
+            let fuel_secs = (budget / 100_000_000).clamp(1, 3600);
+            let used_secs = read_proc_cpu_secs(self.child.id())
+                .unwrap_or_else(|| boot_started.elapsed().as_secs().saturating_add(1));
+            let cur = used_secs.saturating_add(fuel_secs).saturating_add(1);
+            let lim = libc::rlimit {
+                rlim_cur: cur,
+                rlim_max: cur.saturating_add(1),
+            };
+            // SAFETY: `self.child` is a live child process owned by this parent and
+            // `lim` is a valid `libc::rlimit` struct for `RLIMIT_CPU`.
+            let rc = unsafe {
+                libc::prlimit(
+                    self.child.id() as libc::pid_t,
+                    libc::RLIMIT_CPU,
+                    &raw const lim,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                self.kill_and_reap();
+                return Err(format!(
+                    "prlimit(RLIMIT_CPU) on renderer failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
         }
         Ok(())
     }
@@ -567,27 +599,24 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter { code, jt, jf, k }
 }
 
+/// Reads cumulative CPU seconds (`utime + stime`, rounded up) for `pid` from
+/// Linux `/proc/<pid>/stat` so post-boot `RLIMIT_CPU` accounts for trusted boot.
+fn read_proc_cpu_secs(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_ascii_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe query with no pointers.
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let ticks_per_sec = u64::try_from(clk_tck).ok().filter(|&v| v > 0)?;
+    Some(utime.saturating_add(stime).div_ceil(ticks_per_sec))
+}
+
 /// Installs `PR_SET_NO_NEW_PRIVS` + strict Linux x86-64 `seccomp-bpf` syscall
 /// allowlist blocking filesystem open/stat, sockets, `execve`, `fork`, `prctl`,
 /// `io_uring`, and `ptrace` with `EPERM`.
-fn install_renderer_seccomp(fuel_secs: u64) -> Result<(), String> {
-    if fuel_secs > 0 {
-        // Soft limit triggers catchable/observable `SIGXCPU` cleanly at `fuel_secs`,
-        // while hard limit enforces uncatchable `SIGKILL` 1s later even if compromised
-        // code installs a `SIGXCPU` handler via `rt_sigaction`.
-        let lim = libc::rlimit {
-            rlim_cur: fuel_secs,
-            rlim_max: fuel_secs.saturating_add(1),
-        };
-        // SAFETY: Valid `rlimit` struct for `RLIMIT_CPU`.
-        if unsafe { libc::setrlimit(libc::RLIMIT_CPU, &raw const lim) } != 0 {
-            return Err(format!(
-                "setrlimit(RLIMIT_CPU) failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-    }
-
+fn install_renderer_seccomp() -> Result<(), String> {
     // SAFETY: `PR_SET_NO_NEW_PRIVS` takes only scalar arguments.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(format!(
@@ -807,8 +836,8 @@ fn format_js_exception(rt: &mut Runtime) -> String {
 ///
 /// Installs `PR_SET_NO_NEW_PRIVS` + `seccomp-bpf` BEFORE reading any IPC frames
 /// or initializing page state, then runs the native `shomado-js` browser loop.
-pub fn run_renderer_child(ipc_fd: RawFd, fuel_secs: u64) -> ExitCode {
-    if install_renderer_seccomp(fuel_secs).is_err() {
+pub fn run_renderer_child(ipc_fd: RawFd, fuel_budget: u64) -> ExitCode {
+    if install_renderer_seccomp().is_err() {
         return ExitCode::FAILURE;
     }
 
@@ -824,6 +853,9 @@ pub fn run_renderer_child(ipc_fd: RawFd, fuel_secs: u64) -> ExitCode {
         match tag {
             TAG_BOOT => match boot_browser_host(&mut rt, &payload) {
                 Ok(()) => {
+                    if fuel_budget > 0 && rt.fuel_remaining == u64::MAX {
+                        rt.fuel_remaining = fuel_budget;
+                    }
                     if write_frame(ipc_fd, TAG_REPLY_VALUE, b"ok").is_err() {
                         return ExitCode::SUCCESS;
                     }
