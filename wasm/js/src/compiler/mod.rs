@@ -29,6 +29,8 @@ mod prop_cse;
 mod stmt;
 
 pub use aot_meta::{DecodedProgramMeta, decode_program_meta, encode_program_meta};
+#[cfg(test)]
+pub(crate) use driver::compile_module_to_wasm;
 pub use driver::{
     compile_and_instantiate_module, delazify_function, eval_cjs_wrapper_source, eval_direct_source,
     eval_precompiled_script, eval_script_source,
@@ -1205,6 +1207,7 @@ struct FuncCompileFlags {
     is_arrow: bool,
     is_generator: bool,
     is_async: bool,
+    is_async_module: bool,
     in_static_class_member: bool,
     base_ctor_init_fields: bool,
 }
@@ -1220,6 +1223,7 @@ struct FuncCompiler<'a, 'b> {
     is_arrow: bool,
     is_generator: bool,
     is_async: bool,
+    is_async_module: bool,
     captured_names: HashSet<String>,
     /// Outer function `JsEnv` layers (index 0 = outermost, last = immediate parent `P_ENV`).
     outer_envs: Vec<Vec<EnvVarInfo>>,
@@ -1412,6 +1416,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             is_arrow: flags.is_arrow,
             is_generator: flags.is_generator,
             is_async: flags.is_async,
+            is_async_module: flags.is_async_module,
             captured_names,
             outer_envs,
             outer_direct_fns,
@@ -3516,10 +3521,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn finish_generator(mut self) -> CompileResult<FuncBody> {
         // Flush active basic block back into `self.gen_blocks`.
         self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
-        let n = self.gen_blocks.len();
-        if n > 900 {
-            return Err(syntax_err("generator or async function too complex"));
-        }
+        self.validate_gen_block_count()?;
 
         let f_overflow = self.mc.import_rt(crate::rt_abi::RtFn::StackOverflow);
         let f_gen_enter = self.mc.import_rt(crate::rt_abi::RtFn::GenEnter);
@@ -3570,27 +3572,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(self.l_cur_env);
         self.body.end();
 
-        // Emit `loop $dispatch { block $step { block $b_{n-1} ... block $b_0 { br_table } end ... } end br 0 } end`.
-        self.body.loop_void();
-        self.body.block_void(); // $step
-        for _ in 0..n {
-            self.body.block_void();
-        }
-        let targets: Vec<u32> = (0..n as u32).collect();
-        let default_target = (n - 1) as u32;
-        self.body.local_get(self.l_gen_pc);
-        self.body.br_table(&targets, default_target);
-        for (k, block_code) in self.gen_blocks.iter().enumerate() {
-            self.body.end(); // ends $b_k
-            self.body.block_void(); // $bb_k (depth 0 inside block_code)
-            self.body.append_raw(block_code);
-            self.body.end(); // ends $bb_k
-            // Jump to end of $step -> loops to $dispatch.
-            self.body.br((n - 1 - k) as u32);
-        }
-        self.body.end(); // ends $step
-        self.body.br(0); // back to $dispatch
-        self.body.end(); // ends $dispatch
+        self.emit_gen_dispatch_loop();
         self.body.i32_const(0);
         Ok(self.body)
     }

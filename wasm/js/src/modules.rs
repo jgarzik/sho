@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ast::{
-    ArrayElem, AssignTarget, CallArg, ClassElem, ClassNode, ExportDefaultKind, Expr, ForEachLeft,
-    ForInit, ImportSpecifier, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt, VarDeclarator,
-    VarKind,
+    ArrayElem, AssignTarget, BinOp, CallArg, ClassElem, ClassNode, ExportDefaultKind, Expr,
+    ForEachLeft, ForInit, ImportSpecifier, MemberProp, ObjProp, Pattern, Program, PropKey, Stmt,
+    VarDeclarator, VarKind,
 };
 use crate::gc::{
     BoundFnData, JsFunction, JsObject, ObjectKind, PromiseState, PromiseTarget, PropertyAttrs,
@@ -24,73 +24,100 @@ pub fn program_has_top_level_await(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_has_tla)
 }
 
-fn stmt_has_tla(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Empty
-        | Stmt::Break(_)
-        | Stmt::Continue(_)
-        | Stmt::FuncDecl(_)
-        | Stmt::ImportDecl { .. }
-        | Stmt::ExportAll { .. } => false,
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_tla(e),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_tla),
-        Stmt::Block(ss) => ss.iter().any(stmt_has_tla),
-        Stmt::VarDecl { decls, .. } => decls.iter().any(decl_has_tla),
-        Stmt::If { test, cons, alt } => {
-            expr_has_tla(test) || stmt_has_tla(cons) || alt.as_deref().is_some_and(stmt_has_tla)
+fn stmt_has_tla(mut stmt: &Stmt) -> bool {
+    loop {
+        match stmt {
+            Stmt::Empty
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::FuncDecl(_)
+            | Stmt::ImportDecl { .. }
+            | Stmt::ExportAll { .. } => return false,
+            Stmt::Expr(e) | Stmt::Throw(e) => return expr_has_tla(e),
+            Stmt::Return(opt) => return opt.as_ref().is_some_and(expr_has_tla),
+            Stmt::Block(ss) => return ss.iter().any(stmt_has_tla),
+            Stmt::VarDecl { decls, .. } => return decls.iter().any(decl_has_tla),
+            Stmt::If { test, cons, alt } => {
+                if expr_has_tla(test) || stmt_has_tla(cons) {
+                    return true;
+                }
+                match alt.as_deref() {
+                    Some(a) => stmt = a,
+                    None => return false,
+                }
+            }
+            Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+                if expr_has_tla(test) {
+                    return true;
+                }
+                stmt = body;
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                if init.as_deref().is_some_and(|i| match i {
+                    ForInit::Var(_, ds) => ds.iter().any(decl_has_tla),
+                    ForInit::Expr(e) => expr_has_tla(e),
+                }) || test.as_deref().is_some_and(expr_has_tla)
+                    || update.as_deref().is_some_and(expr_has_tla)
+                {
+                    return true;
+                }
+                stmt = body;
+            }
+            Stmt::ForIn { left, right, body } => {
+                if for_each_left_has_tla(left) || expr_has_tla(right) {
+                    return true;
+                }
+                stmt = body;
+            }
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => {
+                if *is_await || for_each_left_has_tla(left) || expr_has_tla(right) {
+                    return true;
+                }
+                stmt = body;
+            }
+            Stmt::Switch { disc, cases } => {
+                return expr_has_tla(disc)
+                    || cases.iter().any(|c| {
+                        c.test.as_ref().is_some_and(expr_has_tla) || c.body.iter().any(stmt_has_tla)
+                    });
+            }
+            Stmt::Labeled { body, .. } => stmt = body,
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                return body.iter().any(stmt_has_tla)
+                    || catch.as_ref().is_some_and(|(p, ss)| {
+                        p.as_ref().is_some_and(pattern_has_tla) || ss.iter().any(stmt_has_tla)
+                    })
+                    || finally
+                        .as_ref()
+                        .is_some_and(|ss| ss.iter().any(stmt_has_tla));
+            }
+            Stmt::ClassDecl(c) => return class_has_tla(c),
+            Stmt::ExportNamed { decl, .. } => match decl.as_deref() {
+                Some(d) => stmt = d,
+                None => return false,
+            },
+            Stmt::ExportDefault(kind) => {
+                return match kind.as_ref() {
+                    ExportDefaultKind::Func(_) => false,
+                    ExportDefaultKind::Class(c) => class_has_tla(c),
+                    ExportDefaultKind::Expr(e) => expr_has_tla(e),
+                };
+            }
         }
-        Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
-            expr_has_tla(test) || stmt_has_tla(body)
-        }
-        Stmt::For {
-            init,
-            test,
-            update,
-            body,
-        } => {
-            init.as_deref().is_some_and(|i| match i {
-                ForInit::Var(_, ds) => ds.iter().any(decl_has_tla),
-                ForInit::Expr(e) => expr_has_tla(e),
-            }) || test.as_deref().is_some_and(expr_has_tla)
-                || update.as_deref().is_some_and(expr_has_tla)
-                || stmt_has_tla(body)
-        }
-        Stmt::ForIn { left, right, body } => {
-            for_each_left_has_tla(left) || expr_has_tla(right) || stmt_has_tla(body)
-        }
-        Stmt::ForOf {
-            left,
-            right,
-            body,
-            is_await,
-        } => *is_await || for_each_left_has_tla(left) || expr_has_tla(right) || stmt_has_tla(body),
-        Stmt::Switch { disc, cases } => {
-            expr_has_tla(disc)
-                || cases.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_has_tla) || c.body.iter().any(stmt_has_tla)
-                })
-        }
-        Stmt::Labeled { body, .. } => stmt_has_tla(body),
-        Stmt::Try {
-            body,
-            catch,
-            finally,
-        } => {
-            body.iter().any(stmt_has_tla)
-                || catch.as_ref().is_some_and(|(p, ss)| {
-                    p.as_ref().is_some_and(pattern_has_tla) || ss.iter().any(stmt_has_tla)
-                })
-                || finally
-                    .as_ref()
-                    .is_some_and(|ss| ss.iter().any(stmt_has_tla))
-        }
-        Stmt::ClassDecl(c) => class_has_tla(c),
-        Stmt::ExportNamed { decl, .. } => decl.as_deref().is_some_and(stmt_has_tla),
-        Stmt::ExportDefault(kind) => match kind.as_ref() {
-            ExportDefaultKind::Func(_) => false,
-            ExportDefaultKind::Class(c) => class_has_tla(c),
-            ExportDefaultKind::Expr(e) => expr_has_tla(e),
-        },
     }
 }
 
@@ -157,53 +184,92 @@ fn call_arg_has_tla(a: &CallArg) -> bool {
     }
 }
 
-fn expr_has_tla(expr: &Expr) -> bool {
-    match expr {
-        Expr::Await(_) => true,
-        Expr::Null
-        | Expr::Bool(_)
-        | Expr::Number(_)
-        | Expr::BigInt(_)
-        | Expr::Str(_)
-        | Expr::RegExp { .. }
-        | Expr::This
-        | Expr::NewTarget
-        | Expr::ImportMeta
-        | Expr::Ident(_)
-        | Expr::Function(_)
-        | Expr::Arrow(_) => false,
-        Expr::Class(c) => class_has_tla(c),
-        Expr::DynamicImport(e) | Expr::Unary(_, e) | Expr::PrivateIn { rhs: e, .. } => {
-            expr_has_tla(e)
-        }
-        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_tla),
-        Expr::Update { target, .. } => assign_target_has_tla(target),
-        Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => expr_has_tla(a) || expr_has_tla(b),
-        Expr::Assign { left, right, .. } => assign_target_has_tla(left) || expr_has_tla(right),
-        Expr::Conditional { test, cons, alt } => {
-            expr_has_tla(test) || expr_has_tla(cons) || expr_has_tla(alt)
-        }
-        Expr::Sequence(es) | Expr::Template { exprs: es, .. } => es.iter().any(expr_has_tla),
-        Expr::TaggedTemplate { tag, exprs, .. } => {
-            expr_has_tla(tag) || exprs.iter().any(expr_has_tla)
-        }
-        Expr::Array(elems) => elems.iter().any(|el| match el {
-            ArrayElem::Expr(e) | ArrayElem::Spread(e) => expr_has_tla(e),
-            ArrayElem::Hole => false,
-        }),
-        Expr::Object(props) => props.iter().any(|p| match p {
-            ObjProp::Prop(k, v) => prop_key_has_tla(k) || expr_has_tla(v),
-            ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
-                prop_key_has_tla(k)
+fn expr_has_tla(mut expr: &Expr) -> bool {
+    loop {
+        match expr {
+            Expr::Await(_) => return true,
+            Expr::Null
+            | Expr::Bool(_)
+            | Expr::Number(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::RegExp { .. }
+            | Expr::This
+            | Expr::NewTarget
+            | Expr::ImportMeta
+            | Expr::Ident(_)
+            | Expr::Function(_)
+            | Expr::Arrow(_) => return false,
+            Expr::Class(c) => return class_has_tla(c),
+            Expr::DynamicImport(e)
+            | Expr::Unary(_, e)
+            | Expr::PrivateIn { rhs: e, .. }
+            | Expr::Yield { arg: Some(e), .. }
+            | Expr::SuperMember(MemberProp::Computed(e)) => expr = e,
+            Expr::Yield { arg: None, .. } | Expr::SuperMember(_) => return false,
+            Expr::Update { target, .. } => return assign_target_has_tla(target),
+            Expr::Binary(BinOp::Pow, a, b) => {
+                if expr_has_tla(a) {
+                    return true;
+                }
+                expr = b;
             }
-            ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_has_tla(e),
-        }),
-        Expr::Member { obj, prop, .. } => expr_has_tla(obj) || member_prop_has_tla(prop),
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
-            expr_has_tla(callee) || args.iter().any(call_arg_has_tla)
+            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) => {
+                if expr_has_tla(b) {
+                    return true;
+                }
+                expr = a;
+            }
+            Expr::Assign { left, right, .. } => {
+                if assign_target_has_tla(left) {
+                    return true;
+                }
+                expr = right;
+            }
+            Expr::Conditional { test, cons, alt } => {
+                if expr_has_tla(test) || expr_has_tla(cons) {
+                    return true;
+                }
+                expr = alt;
+            }
+            Expr::Sequence(es) | Expr::Template { exprs: es, .. } => {
+                return es.iter().any(expr_has_tla);
+            }
+            Expr::TaggedTemplate { tag, exprs, .. } => {
+                if exprs.iter().any(expr_has_tla) {
+                    return true;
+                }
+                expr = tag;
+            }
+            Expr::Array(elems) => {
+                return elems.iter().any(|el| match el {
+                    ArrayElem::Expr(e) | ArrayElem::Spread(e) => expr_has_tla(e),
+                    ArrayElem::Hole => false,
+                });
+            }
+            Expr::Object(props) => {
+                return props.iter().any(|p| match p {
+                    ObjProp::Prop(k, v) => prop_key_has_tla(k) || expr_has_tla(v),
+                    ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
+                        prop_key_has_tla(k)
+                    }
+                    ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => expr_has_tla(e),
+                });
+            }
+            Expr::Member { obj, prop, .. } => {
+                if member_prop_has_tla(prop) {
+                    return true;
+                }
+                expr = obj;
+            }
+            Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+                if args.iter().any(call_arg_has_tla) {
+                    return true;
+                }
+                expr = callee;
+            }
+            Expr::SuperCall(args) => return args.iter().any(call_arg_has_tla),
         }
-        Expr::SuperCall(args) => args.iter().any(call_arg_has_tla),
-        Expr::SuperMember(prop) => member_prop_has_tla(prop),
     }
 }
 
@@ -1443,12 +1509,25 @@ pub fn evaluate_module_entry(rt: &mut Runtime, entry_spec: &str) -> JsResult<GcR
         );
         if is_pending {
             rt.run_event_loop()?;
+            rt.drain_microtasks();
         }
-        if let ObjectKind::Promise(ref p) = rt.heap.get_object(eval_p).kind
-            && p.state == PromiseState::Rejected
-        {
-            rt.pending_exception = p.result;
-            return Err(JsThrow);
+        let state_and_res = match &rt.heap.get_object(eval_p).kind {
+            ObjectKind::Promise(p) => Some((p.state, p.result)),
+            _ => None,
+        };
+        match state_and_res {
+            Some((PromiseState::Rejected, exc)) => {
+                rt.pending_exception = exc;
+                return Err(JsThrow);
+            }
+            Some((PromiseState::Pending, _)) if !rt.is_exiting() => {
+                return Err(throw_module_coded_error(
+                    &mut rt,
+                    "ERR_UNSETTLED_TOP_LEVEL_AWAIT",
+                    &format!("Unsettled top-level await in ES module '{entry_spec}'"),
+                ));
+            }
+            _ => {}
         }
     }
     get_or_build_namespace(rt, entry_spec)

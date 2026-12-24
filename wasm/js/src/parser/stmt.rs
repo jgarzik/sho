@@ -228,6 +228,9 @@ impl<'a> Parser<'a> {
                 if !matches!(this.cur_kind(), TokenKind::If) {
                     break Some(Box::new(this.parse_single_stmt()?));
                 }
+                if this.depth + branches.len() > super::MAX_PARSE_DEPTH {
+                    return Err(syntax_err("maximum nesting depth exceeded"));
+                }
             };
             let mut cur = final_alt;
             for (test, cons) in branches.into_iter().rev() {

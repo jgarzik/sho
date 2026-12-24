@@ -1434,8 +1434,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.call(f_this);
         self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_NORMAL);
 
+        let stmt_slot_mark = self.save_temps();
         for s in stmts {
             self.compile_stmt(s)?;
+            // Module bindings live in `P_ENV`, so no temp or inner-block frame
+            // slots remain live across top-level statement boundaries.
+            self.next_slot = stmt_slot_mark;
         }
 
         self.gen_targets.pop();
@@ -1465,6 +1469,80 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.i32_const(0);
         self.body.return_op();
         Ok(())
+    }
+
+    pub(super) fn validate_gen_block_count(&self) -> CompileResult<()> {
+        const GEN_CHUNK_SIZE: usize = 256;
+        const MAX_GEN_BLOCKS: usize = GEN_CHUNK_SIZE * GEN_CHUNK_SIZE;
+        if self.gen_blocks.len() > MAX_GEN_BLOCKS {
+            let msg = if self.is_async_module {
+                "ES module with top-level await too complex"
+            } else {
+                "generator or async function too complex"
+            };
+            return Err(CompileError::syntax(msg.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Emits the state-machine `loop` + `br_table` dispatcher. Uses a flat
+    /// single-level `br_table` for up to 256 basic blocks and a two-level
+    /// 256x256 chunked `br_table` above that (supporting up to 65,536 basic
+    /// blocks while keeping WASM structured control nesting well below 1,024).
+    pub(super) fn emit_gen_dispatch_loop(&mut self) {
+        const CHUNK_SIZE: usize = 256;
+        let n = self.gen_blocks.len();
+        self.body.loop_void();
+        self.body.block_void(); // $step
+        if n <= CHUNK_SIZE {
+            for _ in 0..n {
+                self.body.block_void();
+            }
+            let targets: Vec<u32> = (0..n as u32).collect();
+            let default_target = (n - 1) as u32;
+            self.body.local_get(self.l_gen_pc);
+            self.body.br_table(&targets, default_target);
+            for (k, block_code) in self.gen_blocks.iter().enumerate() {
+                self.body.end(); // ends $b_k
+                self.body.block_void(); // $bb_k (depth 0 inside block_code)
+                self.body.append_raw(block_code);
+                self.body.end(); // ends $bb_k
+                self.body.br((n - 1 - k) as u32);
+            }
+        } else {
+            let num_chunks = n.div_ceil(CHUNK_SIZE);
+            for _ in 0..num_chunks {
+                self.body.block_void();
+            }
+            let chunk_targets: Vec<u32> = (0..num_chunks as u32).collect();
+            self.body.local_get(self.l_gen_pc);
+            self.body.i32_const(8);
+            self.body.i32_shr_u();
+            self.body.br_table(&chunk_targets, (num_chunks - 1) as u32);
+            for (c, chunk) in self.gen_blocks.chunks(CHUNK_SIZE).enumerate() {
+                self.body.end(); // ends $c_c
+                let m = chunk.len();
+                for _ in 0..m {
+                    self.body.block_void();
+                }
+                let inner_targets: Vec<u32> = (0..m as u32).collect();
+                self.body.local_get(self.l_gen_pc);
+                self.body.i32_const((CHUNK_SIZE - 1) as i32);
+                self.body.i32_and();
+                self.body.br_table(&inner_targets, (m - 1) as u32);
+                let outer_rem = num_chunks - 1 - c;
+                for (j, block_code) in chunk.iter().enumerate() {
+                    self.body.end(); // ends $b_j
+                    self.body.block_void(); // $bb_{c*256 + j}
+                    self.body.append_raw(block_code);
+                    self.body.end(); // ends $bb
+                    self.body.br((m - 1 - j + outer_rem) as u32);
+                }
+            }
+        }
+        self.body.end(); // ends $step
+        self.body.br(0); // back to $dispatch
+        self.body.end(); // ends $dispatch
     }
 
     pub(super) fn compile_await(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {

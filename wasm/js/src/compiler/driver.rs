@@ -14,6 +14,26 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 use super::aot_meta::decode_program_meta;
 use super::{CompiledProgram, EnvVarInfo, ModuleCompiler, compile_program_to_wasm};
 
+#[cfg(test)]
+pub(crate) fn compile_module_to_wasm(
+    rt: &mut Runtime,
+    script_id: u32,
+    prog: &Program,
+    local_bindings: &[crate::modules::ModuleLocalBinding],
+) -> crate::error::CompileResult<CompiledProgram> {
+    let mut mc = ModuleCompiler::new(rt, script_id);
+    let env_vars: Vec<EnvVarInfo> = local_bindings
+        .iter()
+        .map(|b| EnvVarInfo {
+            name: b.name.clone(),
+            slot: b.slot,
+            is_const: b.is_const,
+        })
+        .collect();
+    mc.compile_module(prog, &[env_vars])?;
+    Ok(mc.finish())
+}
+
 fn reserve_script_id(rt: &mut Runtime) -> u32 {
     let base = rt.reserved_aot_scripts as usize;
     if rt.scripts.len() < base {

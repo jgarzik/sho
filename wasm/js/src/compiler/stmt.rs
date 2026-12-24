@@ -37,6 +37,7 @@ impl<'a> ModuleCompiler<'a> {
             FuncCompileFlags {
                 is_strict: true,
                 is_async,
+                is_async_module: is_async,
                 has_direct_eval,
                 ..FuncCompileFlags::default()
             },
@@ -108,16 +109,52 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Stmt::Block(stmts) => self.compile_block_stmts(stmts),
             Stmt::VarDecl { kind, decls } => self.compile_var_decl(*kind, decls),
             Stmt::If { test, cons, alt } => {
-                self.compile_cond_i32(test)?;
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.compile_stmt(cons)?;
-                if let Some(alt_stmt) = alt {
-                    self.body.else_op();
-                    self.compile_stmt(alt_stmt)?;
+                if matches!(alt.as_deref(), Some(Stmt::If { .. })) {
+                    self.body.block_void();
+                    self.wasm_depth += 1;
+                    let done_depth = self.wasm_depth;
+                    let mut cur_test = test;
+                    let mut cur_cons = cons;
+                    let mut cur_alt = alt;
+                    loop {
+                        self.compile_cond_i32(cur_test)?;
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.compile_stmt(cur_cons)?;
+                        self.body.br(self.wasm_depth - done_depth);
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                        match cur_alt.as_deref() {
+                            Some(Stmt::If {
+                                test: nt,
+                                cons: nc,
+                                alt: na,
+                            }) => {
+                                cur_test = nt;
+                                cur_cons = nc;
+                                cur_alt = na;
+                            }
+                            Some(final_alt) => {
+                                self.compile_stmt(final_alt)?;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                } else {
+                    self.compile_cond_i32(test)?;
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.compile_stmt(cons)?;
+                    if let Some(alt_stmt) = alt {
+                        self.body.else_op();
+                        self.compile_stmt(alt_stmt)?;
+                    }
+                    self.body.end();
+                    self.wasm_depth -= 1;
                 }
-                self.body.end();
-                self.wasm_depth -= 1;
                 Ok(())
             }
             Stmt::While { test, body } => {
