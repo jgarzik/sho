@@ -1396,19 +1396,27 @@ const BIG_DIR = {big_dir:?};
   let timerStart = 0;
   await new Promise((resolve, reject) => {{
     let t;
+    let warmed = false;
     const cli = net.connect(idleSrv.address().port, '127.0.0.1', () => {{
-      timerStart = Date.now();
-      t = setTimeout(() => resolve(), 100);
-      cli.write('ping');
+      // Warm up lazy net/stream methods before starting the timer window so
+      // first-call delazification cannot outlive the timer on loaded CI hosts.
+      cli.write('warm');
     }});
     cli.on('data', () => {{
+      if (!warmed) {{
+        warmed = true;
+        timerStart = Date.now();
+        t = setTimeout(() => resolve(), 150);
+        cli.write('ping');
+        return;
+      }}
       ioWoke = true;
       cli.destroy();
     }});
     cli.on('error', (e) => {{ if (t) clearTimeout(t); reject(e); }});
   }});
   assert.strictEqual(ioWoke, true);
-  assert.ok(Date.now() - timerStart >= 75, 'timer must fire at due time, not spin/early-exit');
+  assert.ok(Date.now() - timerStart >= 100, 'timer must fire at due time, not spin/early-exit');
   await new Promise((r) => idleSrv.close(r));
 
   // #4: Continuous setImmediate loop must NOT starve in-flight async I/O.
