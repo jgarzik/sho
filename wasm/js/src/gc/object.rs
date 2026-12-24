@@ -72,9 +72,13 @@ impl CompiledFnData {
     pub const FLAG_CONSTRUCTOR: u8 = 1 << 4;
     pub const FLAG_HAS_DIRECT_EVAL: u8 = 1 << 5;
     pub const FLAG_LAZY: u8 = 1 << 6;
+    pub const FLAG_USES_NEW_TARGET: u8 = 1 << 7;
     /// Bitmask of flags that disqualify a function from the inline `call_indirect` fast path.
-    pub const FLAG_SLOW_CALL_MASK: u8 =
-        Self::FLAG_GENERATOR | Self::FLAG_ASYNC | Self::FLAG_HAS_DIRECT_EVAL | Self::FLAG_LAZY;
+    pub const FLAG_SLOW_CALL_MASK: u8 = Self::FLAG_GENERATOR
+        | Self::FLAG_ASYNC
+        | Self::FLAG_HAS_DIRECT_EVAL
+        | Self::FLAG_LAZY
+        | Self::FLAG_USES_NEW_TARGET;
 
     #[inline]
     pub fn env(self) -> Option<GcRef> {
@@ -113,6 +117,11 @@ impl CompiledFnData {
     #[inline]
     pub fn is_constructor(self) -> bool {
         (self.flags & Self::FLAG_CONSTRUCTOR) != 0
+    }
+
+    #[inline]
+    pub fn uses_new_target(self) -> bool {
+        (self.flags & Self::FLAG_USES_NEW_TARGET) != 0
     }
 }
 
@@ -591,20 +600,24 @@ pub enum WeakKey {
 }
 
 /// Element type for the 12 ECMAScript TypedArray constructors.
+///
+/// Discriminants `0..=8` are the 9 hot numeric kinds handled directly by the
+/// inline WASM TypedArray load/store helpers (`br_table` over `0..=8`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TypedArrayKind {
-    Int8,
-    Uint8,
-    Uint8Clamped,
-    Int16,
-    Uint16,
-    Int32,
-    Uint32,
-    Float16,
-    Float32,
-    Float64,
-    BigInt64,
-    BigUint64,
+    Int8 = 0,
+    Uint8 = 1,
+    Uint8Clamped = 2,
+    Int16 = 3,
+    Uint16 = 4,
+    Int32 = 5,
+    Uint32 = 6,
+    Float32 = 7,
+    Float64 = 8,
+    Float16 = 9,
+    BigInt64 = 10,
+    BigUint64 = 11,
 }
 
 impl TypedArrayKind {
@@ -690,13 +703,22 @@ pub struct DataViewData {
     pub auto_length: bool,
 }
 
-/// Internal slots of an ES6/ES2024 integer-indexed `%TypedArray%` view.
+/// Internal slots of an ES6/ES2024 integer-indexed `%TypedArray%` view,
+/// stored inline in [`ObjectKind::TypedArray`] so compiled WASM element
+/// loads/stores read `data_ptr`, `live_len`, and `kind` at fixed offsets.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct TypedArrayData {
+    /// Cached direct pointer to element 0 (`buf_ptr + byte_offset`), or null
+    /// when detached, empty, or out-of-bounds. Refreshed on every buffer
+    /// detach, resize, or grow via `Heap::sync_typed_array_views`.
+    pub data_ptr: *mut u8,
+    /// Cached live element count (`0` when detached or out-of-bounds).
+    pub live_len: u32,
     pub buffer: GcRef,
-    pub kind: TypedArrayKind,
     pub byte_offset: usize,
     pub length: usize,
+    pub kind: TypedArrayKind,
     pub auto_length: bool,
 }
 
@@ -764,6 +786,7 @@ pub enum ObjectKind {
     Map(Box<MapData>) = 3,
     Set(Box<SetData>) = 4,
     Promise(Box<PromiseData>) = 5,
+    TypedArray(TypedArrayData) = 6,
     Error {
         name: SymId,
     },
@@ -791,7 +814,6 @@ pub enum ObjectKind {
     ArrayBuffer(Box<ArrayBufferData>),
     SharedArrayBuffer(Box<SharedArrayBufferData>),
     DataView(Box<DataViewData>),
-    TypedArray(Box<TypedArrayData>),
     /// Isolated `ShadowRealm` handle indexing `Runtime::shadow_realms`.
     ShadowRealm(u32),
     WasmModule(Box<crate::wasm_api::WasmModuleData>),
@@ -818,7 +840,10 @@ pub enum ObjectKind {
 }
 
 const _: () = {
+    #[cfg(target_arch = "wasm32")]
     assert!(std::mem::size_of::<ObjectKind>() <= 40);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(std::mem::size_of::<ObjectKind>() <= 48);
 };
 
 /// Compile-time `wasm32` layout constants shared with compiled JS-to-WASM
@@ -872,9 +897,16 @@ pub const RT_OFF_GLOBAL_LEX_PTR: u32 = 56;
 /// Number of active cells in `Runtime::global_lex_cells` (`0` while inside
 /// `vm.runInContext`).
 pub const RT_OFF_GLOBAL_LEX_LEN: u32 = 60;
-pub const RT_OFF_OBJECTS_PTR: u32 = 64;
-pub const RT_OFF_ENVS_PTR: u32 = 96;
-pub const RT_OFF_STRINGS_PTR: u32 = 128;
+/// Non-zero while `%TypedArray%.prototype`, all typed-array prototypes, and
+/// `Object.prototype` remain unmutated (`TypedArray.prototype.length` intact).
+pub const RT_OFF_FAST_TA_VALID: u32 = 64;
+/// Cached `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID` if mutated).
+pub const RT_OFF_FAST_MATH_IMUL_FN: u32 = 68;
+/// Raw `wasm32` pointer to `Runtime::script_fast_ok.as_ptr()` (`1` per Tier-2/AOT script).
+pub const RT_OFF_SCRIPT_FAST_OK_PTR: u32 = 72;
+pub const RT_OFF_OBJECTS_PTR: u32 = 80;
+pub const RT_OFF_ENVS_PTR: u32 = 112;
+pub const RT_OFF_STRINGS_PTR: u32 = 144;
 pub const OBJ_SLOT_SHIFT: u32 = 7; // 128-byte ObjectArenaSlot stride
 pub const OBJ_OFF_SHAPE: u32 = 0;
 pub const OBJ_OFF_IS_PROTO: u32 = 4;
@@ -882,8 +914,10 @@ pub const OBJ_OFF_IS_PROTO: u32 = 4;
 /// at offset 4: equals `0x0000_0100` on little-endian iff writable non-proto extensible.
 pub const OBJ_OFF_FLAGS_U32: u32 = 4;
 pub const OBJ_FLAGS_WRITABLE_ARRAY: u32 = 0x0000_0100;
+pub const OBJ_OFF_EXTENSIBLE: u32 = 5;
 pub const OBJ_OFF_FROZEN_ELEMENTS: u32 = 7;
 pub const OBJ_OFF_SLOTS_HEAP_PTR: u32 = 8;
+pub const OBJ_OFF_SLOTS_LEN: u32 = 12;
 pub const OBJ_OFF_SLOTS_INLINE: u32 = 16;
 pub const OBJ_OFF_KIND_TAG: u32 = 64;
 pub const OBJ_KIND_ARRAY: u32 = 1;
@@ -891,13 +925,17 @@ pub const OBJ_KIND_FUNCTION: u32 = 2;
 pub const OBJ_KIND_MAP: u32 = 3;
 pub const OBJ_KIND_SET: u32 = 4;
 pub const OBJ_KIND_PROMISE: u32 = 5;
+pub const OBJ_KIND_TYPED_ARRAY: u32 = 6;
 /// Maximum `ObjectKind` discriminant eligible for prototype-chain property IC
-/// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5`).
-pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 5;
+/// (`Ordinary=0, Array=1, Function=2, Map=3, Set=4, Promise=5, TypedArray=6`).
+pub const OBJ_KIND_MAX_PROTO_CACHEABLE: u32 = 6;
 pub const OBJ_OFF_ARRAY_PTR: u32 = 72;
 pub const OBJ_OFF_ARRAY_LEN: u32 = 76;
 pub const OBJ_OFF_ARRAY_CAP: u32 = 80;
 pub const OBJ_OFF_ARRAY_ELEM_KIND: u32 = 84;
+pub const OBJ_OFF_TA_DATA_PTR: u32 = 72;
+pub const OBJ_OFF_TA_LIVE_LEN: u32 = 76;
+pub const OBJ_OFF_TA_KIND: u32 = 92;
 pub const OBJ_OFF_FUNC_TAG: u32 = 72;
 pub const FUNC_TAG_COMPILED: u32 = 0;
 pub const OBJ_OFF_FN_SCRIPT_ID: u32 = 80;
@@ -929,9 +967,15 @@ pub const FAST_IC_OFF_PROTO_EPOCH: u32 = 64;
 /// own-data checks (`obj.shape == entry0.shape`) never match proto entries
 /// without loading `slot_kind` first.
 pub const FAST_IC_SHAPE_PROTO_BIT: u32 = 0x8000_0000;
+/// High bit set on `FastIcEntry::proto_ref` for null-prototype receiver-pinned
+/// entries (such as ES module namespace `ModuleGetter` bindings), distinguishing
+/// exact receiver `GcRef` keys from prototype `GcRef` keys.
+pub const FAST_IC_NS_RECEIVER_BIT: u32 = 0x8000_0000;
 pub const FAST_IC_KIND_OWN_DATA: u32 = 0;
 pub const FAST_IC_KIND_PROTO_DATA: u32 = 1;
 pub const FAST_IC_KIND_PROTO_GETTER: u32 = 2;
+pub const FAST_IC_KIND_MODULE_GETTER: u32 = 3;
+pub const FAST_IC_KIND_SET_TRANSITION: u32 = 4;
 
 /// Maximum own property slots stored inline inside [`JsObject`] without a
 /// separate heap allocation. Covers small object literals (`{ a, b, c }`,
@@ -1390,3 +1434,66 @@ impl JsEnv {
         }
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(offset_of!(JsObject, shape) == OBJ_OFF_SHAPE as usize);
+    assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_IS_PROTO as usize);
+    assert!(offset_of!(JsObject, extensible) == OBJ_OFF_EXTENSIBLE as usize);
+    assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FROZEN_ELEMENTS as usize);
+    assert!(
+        offset_of!(JsObject, slots) + offset_of!(PropSlots, heap_ptr)
+            == OBJ_OFF_SLOTS_HEAP_PTR as usize
+    );
+    assert!(offset_of!(JsObject, slots) + offset_of!(PropSlots, len) == OBJ_OFF_SLOTS_LEN as usize);
+    assert!(
+        offset_of!(JsObject, slots) + offset_of!(PropSlots, inline)
+            == OBJ_OFF_SLOTS_INLINE as usize
+    );
+    assert!(offset_of!(JsObject, kind) == OBJ_OFF_KIND_TAG as usize);
+    assert!(align_of::<ObjectKind>() == 8);
+    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_ARRAY_PTR as usize);
+    assert!(offset_of!(JsArray, ptr) == 0);
+    assert!(offset_of!(JsArray, len) == 4);
+    assert!(offset_of!(JsArray, cap) == 8);
+    assert!(offset_of!(JsArray, elem_kind) == 12);
+    assert!(
+        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, len)
+            == OBJ_OFF_ARRAY_LEN as usize
+    );
+    assert!(
+        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, cap)
+            == OBJ_OFF_ARRAY_CAP as usize
+    );
+    assert!(
+        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, elem_kind)
+            == OBJ_OFF_ARRAY_ELEM_KIND as usize
+    );
+    let ta_base = offset_of!(JsObject, kind) + align_of::<ObjectKind>();
+    assert!(ta_base + offset_of!(TypedArrayData, data_ptr) == OBJ_OFF_TA_DATA_PTR as usize);
+    assert!(ta_base + offset_of!(TypedArrayData, live_len) == OBJ_OFF_TA_LIVE_LEN as usize);
+    assert!(ta_base + offset_of!(TypedArrayData, kind) == OBJ_OFF_TA_KIND as usize);
+    assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_FLAGS_U32 as usize);
+    assert!(offset_of!(JsObject, extensible) == OBJ_OFF_FLAGS_U32 as usize + 1);
+    assert!(offset_of!(JsObject, sealed_elements) == OBJ_OFF_FLAGS_U32 as usize + 2);
+    assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FLAGS_U32 as usize + 3);
+    assert!(align_of::<JsFunction>() == 8);
+    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_FUNC_TAG as usize);
+    let fn_base = offset_of!(JsObject, kind) + align_of::<ObjectKind>() + align_of::<JsFunction>();
+    assert!(fn_base + offset_of!(CompiledFnData, script_id) == OBJ_OFF_FN_SCRIPT_ID as usize);
+    assert!(fn_base + offset_of!(CompiledFnData, table_slot) == OBJ_OFF_FN_TABLE_SLOT as usize);
+    assert!(fn_base + offset_of!(CompiledFnData, env_raw) == OBJ_OFF_FN_ENV_RAW as usize);
+    assert!(
+        fn_base + offset_of!(CompiledFnData, fast_table_slot)
+            == OBJ_OFF_FN_FAST_TABLE_SLOT as usize
+    );
+    assert!(fn_base + offset_of!(CompiledFnData, fast_arity) == OBJ_OFF_FN_FAST_ARITY as usize);
+    assert!(fn_base + offset_of!(CompiledFnData, flags) == OBJ_OFF_FN_FLAGS as usize);
+    assert!(offset_of!(JsObject, proto_raw) == OBJ_OFF_PROTO_RAW as usize);
+    assert!(offset_of!(JsObject, gc_barrier) == OBJ_OFF_GC_BARRIER as usize);
+    assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
+    assert!(size_of::<JsEnv>() <= (1usize << ENV_SLOT_SHIFT));
+    assert!(offset_of!(JsEnv, slots) + offset_of!(JsSlotVec, ptr) == ENV_OFF_SLOTS_PTR as usize);
+    assert!(offset_of!(JsEnv, gc_barrier) == ENV_OFF_GC_BARRIER as usize);
+};

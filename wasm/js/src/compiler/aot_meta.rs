@@ -147,7 +147,8 @@ pub fn encode_program_meta(prog: &CompiledProgram) -> Vec<u8> {
             | (u8::from(f.is_strict) << 2)
             | (u8::from(f.is_generator) << 3)
             | (u8::from(f.is_async) << 4)
-            | (u8::from(f.has_direct_eval) << 5);
+            | (u8::from(f.has_direct_eval) << 5)
+            | (u8::from(f.uses_new_target) << 6);
         enc.u8(flags);
         enc.u8(f.fast_arity);
         enc.u32(f.export_idx);
@@ -255,6 +256,7 @@ pub fn decode_program_meta(buf: &[u8]) -> Option<DecodedProgramMeta> {
             is_generator: (flags & 8) != 0,
             is_async: (flags & 16) != 0,
             has_direct_eval: (flags & 32) != 0,
+            uses_new_target: (flags & 64) != 0,
             needs_outer_env: true,
             fast_arity,
             export_idx,

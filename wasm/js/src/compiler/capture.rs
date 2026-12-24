@@ -1182,61 +1182,60 @@ pub(super) struct FastFuncAnalysis {
 
 pub(super) fn analyze_fast_func(
     stmts: &[Stmt],
-    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    unboxed: &super::num_analysis::NumericAnalysis,
 ) -> FastFuncAnalysis {
     let mut out = FastFuncAnalysis::default();
     for s in stmts {
-        analyze_fast_stmt(s, unboxed_locals, false, &mut out);
+        analyze_fast_stmt(s, unboxed, false, &mut out);
     }
     out
 }
 
 fn analyze_fast_stmt(
     stmt: &Stmt,
-    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    unboxed: &super::num_analysis::NumericAnalysis,
     in_arrow: bool,
     out: &mut FastFuncAnalysis,
 ) {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => {}
-        Stmt::Expr(e) | Stmt::Throw(e) => analyze_fast_expr(e, unboxed_locals, in_arrow, out),
+        Stmt::Expr(e) | Stmt::Throw(e) => analyze_fast_expr(e, unboxed, in_arrow, out),
         Stmt::Return(e) => {
             if let Some(e) = e {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(e, unboxed, in_arrow, out);
             }
         }
         Stmt::Block(list) => {
             for s in list {
-                analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                analyze_fast_stmt(s, unboxed, in_arrow, out);
             }
         }
-        Stmt::VarDecl { decls, .. } => {
+        Stmt::VarDecl { kind, decls } => {
             for d in decls {
-                if !in_arrow {
-                    let id = super::num_analysis::decl_id(d);
-                    if !matches!(d.pat, Pattern::Ident(_)) || !unboxed_locals.contains_key(&id) {
-                        out.has_boxed_local_or_nested_fn = true;
-                    }
+                if !in_arrow
+                    && !matches!(&d.pat, Pattern::Ident(n) if (*kind == crate::ast::VarKind::Var && unboxed.vars.contains_key(n)) || unboxed.locals.contains_key(&super::num_analysis::decl_id(d)))
+                {
+                    out.has_boxed_local_or_nested_fn = true;
                 }
-                analyze_fast_pattern(&d.pat, unboxed_locals, in_arrow, out);
+                analyze_fast_pattern(&d.pat, unboxed, in_arrow, out);
                 if let Some(init) = &d.init {
-                    analyze_fast_expr(init, unboxed_locals, in_arrow, out);
+                    analyze_fast_expr(init, unboxed, in_arrow, out);
                 }
             }
         }
         Stmt::If { test, cons, alt } => {
-            analyze_fast_expr(test, unboxed_locals, in_arrow, out);
-            analyze_fast_stmt(cons, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(test, unboxed, in_arrow, out);
+            analyze_fast_stmt(cons, unboxed, in_arrow, out);
             if let Some(a) = alt {
-                analyze_fast_stmt(a, unboxed_locals, in_arrow, out);
+                analyze_fast_stmt(a, unboxed, in_arrow, out);
             }
         }
         Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
             if !in_arrow {
                 out.has_loop = true;
             }
-            analyze_fast_expr(test, unboxed_locals, in_arrow, out);
-            analyze_fast_stmt(body, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(test, unboxed, in_arrow, out);
+            analyze_fast_stmt(body, unboxed, in_arrow, out);
         }
         Stmt::For {
             init,
@@ -1249,32 +1248,29 @@ fn analyze_fast_stmt(
             }
             if let Some(init) = init {
                 match init.as_ref() {
-                    ForInit::Var(_, decls) => {
+                    ForInit::Var(kind, decls) => {
                         for d in decls {
-                            if !in_arrow {
-                                let id = super::num_analysis::decl_id(d);
-                                if !matches!(d.pat, Pattern::Ident(_))
-                                    || !unboxed_locals.contains_key(&id)
-                                {
-                                    out.has_boxed_local_or_nested_fn = true;
-                                }
+                            if !in_arrow
+                                && !matches!(&d.pat, Pattern::Ident(n) if (*kind == crate::ast::VarKind::Var && unboxed.vars.contains_key(n)) || unboxed.locals.contains_key(&super::num_analysis::decl_id(d)))
+                            {
+                                out.has_boxed_local_or_nested_fn = true;
                             }
-                            analyze_fast_pattern(&d.pat, unboxed_locals, in_arrow, out);
+                            analyze_fast_pattern(&d.pat, unboxed, in_arrow, out);
                             if let Some(e) = &d.init {
-                                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                                analyze_fast_expr(e, unboxed, in_arrow, out);
                             }
                         }
                     }
-                    ForInit::Expr(e) => analyze_fast_expr(e, unboxed_locals, in_arrow, out),
+                    ForInit::Expr(e) => analyze_fast_expr(e, unboxed, in_arrow, out),
                 }
             }
             if let Some(t) = test {
-                analyze_fast_expr(t, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(t, unboxed, in_arrow, out);
             }
             if let Some(u) = update {
-                analyze_fast_expr(u, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(u, unboxed, in_arrow, out);
             }
-            analyze_fast_stmt(body, unboxed_locals, in_arrow, out);
+            analyze_fast_stmt(body, unboxed, in_arrow, out);
         }
         Stmt::ForIn { left, right, body }
         | Stmt::ForOf {
@@ -1285,24 +1281,24 @@ fn analyze_fast_stmt(
                 out.has_boxed_local_or_nested_fn = true;
             }
             match left {
-                ForEachLeft::Var(_, p) => analyze_fast_pattern(p, unboxed_locals, in_arrow, out),
-                ForEachLeft::Target(t) => analyze_fast_target(t, unboxed_locals, in_arrow, out),
+                ForEachLeft::Var(_, p) => analyze_fast_pattern(p, unboxed, in_arrow, out),
+                ForEachLeft::Target(t) => analyze_fast_target(t, unboxed, in_arrow, out),
             }
-            analyze_fast_expr(right, unboxed_locals, in_arrow, out);
-            analyze_fast_stmt(body, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(right, unboxed, in_arrow, out);
+            analyze_fast_stmt(body, unboxed, in_arrow, out);
         }
         Stmt::Switch { disc, cases } => {
-            analyze_fast_expr(disc, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(disc, unboxed, in_arrow, out);
             for c in cases {
                 if let Some(t) = &c.test {
-                    analyze_fast_expr(t, unboxed_locals, in_arrow, out);
+                    analyze_fast_expr(t, unboxed, in_arrow, out);
                 }
                 for s in &c.body {
-                    analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                    analyze_fast_stmt(s, unboxed, in_arrow, out);
                 }
             }
         }
-        Stmt::Labeled { body, .. } => analyze_fast_stmt(body, unboxed_locals, in_arrow, out),
+        Stmt::Labeled { body, .. } => analyze_fast_stmt(body, unboxed, in_arrow, out),
         Stmt::Try {
             body,
             catch,
@@ -1312,22 +1308,22 @@ fn analyze_fast_stmt(
                 out.has_try = true;
             }
             for s in body {
-                analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                analyze_fast_stmt(s, unboxed, in_arrow, out);
             }
             if let Some((pat, cbody)) = catch {
                 if let Some(p) = pat {
                     if !in_arrow {
                         out.has_boxed_local_or_nested_fn = true;
                     }
-                    analyze_fast_pattern(p, unboxed_locals, in_arrow, out);
+                    analyze_fast_pattern(p, unboxed, in_arrow, out);
                 }
                 for s in cbody {
-                    analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                    analyze_fast_stmt(s, unboxed, in_arrow, out);
                 }
             }
             if let Some(fbody) = finally {
                 for s in fbody {
-                    analyze_fast_stmt(s, unboxed_locals, in_arrow, out);
+                    analyze_fast_stmt(s, unboxed, in_arrow, out);
                 }
             }
         }
@@ -1341,15 +1337,15 @@ fn analyze_fast_stmt(
                 out.has_boxed_local_or_nested_fn = true;
             }
             if let Some(sc) = &c.super_class {
-                analyze_fast_expr(sc, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(sc, unboxed, in_arrow, out);
             }
             for elem in &c.elems {
                 match elem {
                     ClassElem::Method { key, .. } => {
-                        analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
+                        analyze_fast_prop_key(key, unboxed, in_arrow, out);
                     }
                     ClassElem::Field { key, .. } => {
-                        analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
+                        analyze_fast_prop_key(key, unboxed, in_arrow, out);
                     }
                     ClassElem::StaticBlock(_) => {}
                 }
@@ -1368,56 +1364,56 @@ fn analyze_fast_stmt(
 
 fn analyze_fast_prop_key(
     key: &PropKey,
-    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    unboxed: &super::num_analysis::NumericAnalysis,
     in_arrow: bool,
     out: &mut FastFuncAnalysis,
 ) {
     if let PropKey::Computed(e) = key {
-        analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+        analyze_fast_expr(e, unboxed, in_arrow, out);
     }
 }
 
 fn analyze_fast_pattern(
     pat: &Pattern,
-    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    unboxed: &super::num_analysis::NumericAnalysis,
     in_arrow: bool,
     out: &mut FastFuncAnalysis,
 ) {
     match pat {
         Pattern::Ident(_) => {}
         Pattern::Member { obj, prop } => {
-            analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(obj, unboxed, in_arrow, out);
             if let MemberProp::Computed(e) = prop {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(e, unboxed, in_arrow, out);
             }
         }
         Pattern::Array { elems, rest } => {
             for e in elems.iter().flatten() {
-                analyze_fast_pattern(e, unboxed_locals, in_arrow, out);
+                analyze_fast_pattern(e, unboxed, in_arrow, out);
             }
             if let Some(r) = rest {
-                analyze_fast_pattern(r, unboxed_locals, in_arrow, out);
+                analyze_fast_pattern(r, unboxed, in_arrow, out);
             }
         }
         Pattern::Object { props, rest } => {
             for (k, p) in props {
-                analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
-                analyze_fast_pattern(p, unboxed_locals, in_arrow, out);
+                analyze_fast_prop_key(k, unboxed, in_arrow, out);
+                analyze_fast_pattern(p, unboxed, in_arrow, out);
             }
             if let Some(r) = rest {
-                analyze_fast_pattern(r, unboxed_locals, in_arrow, out);
+                analyze_fast_pattern(r, unboxed, in_arrow, out);
             }
         }
         Pattern::Default { pat, default } => {
-            analyze_fast_pattern(pat, unboxed_locals, in_arrow, out);
-            analyze_fast_expr(default, unboxed_locals, in_arrow, out);
+            analyze_fast_pattern(pat, unboxed, in_arrow, out);
+            analyze_fast_expr(default, unboxed, in_arrow, out);
         }
     }
 }
 
 fn analyze_fast_target(
     target: &AssignTarget,
-    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    unboxed: &super::num_analysis::NumericAnalysis,
     in_arrow: bool,
     out: &mut FastFuncAnalysis,
 ) {
@@ -1428,18 +1424,18 @@ fn analyze_fast_target(
                 out.member_access_count = out.member_access_count.saturating_add(1);
                 out.sole_member_obj_is_this = false;
             }
-            analyze_fast_expr(obj, unboxed_locals, in_arrow, out);
+            analyze_fast_expr(obj, unboxed, in_arrow, out);
             if let MemberProp::Computed(e) = prop {
-                analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(e, unboxed, in_arrow, out);
             }
         }
-        AssignTarget::Pattern(p) => analyze_fast_pattern(p, unboxed_locals, in_arrow, out),
+        AssignTarget::Pattern(p) => analyze_fast_pattern(p, unboxed, in_arrow, out),
     }
 }
 
 fn analyze_fast_expr(
     mut expr: &Expr,
-    unboxed_locals: &crate::fxhash::FxHashMap<usize, super::num_analysis::LocalNumKind>,
+    unboxed: &super::num_analysis::NumericAnalysis,
     in_arrow: bool,
     out: &mut FastFuncAnalysis,
 ) {
@@ -1457,7 +1453,7 @@ fn analyze_fast_expr(
                 continue;
             }
             Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
-                analyze_fast_expr(r, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(r, unboxed, in_arrow, out);
                 expr = l;
                 continue;
             }
@@ -1469,7 +1465,7 @@ fn analyze_fast_expr(
                         && matches!(prop, MemberProp::Named(_));
                 }
                 if let MemberProp::Computed(e) = prop {
-                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                    analyze_fast_expr(e, unboxed, in_arrow, out);
                 }
                 expr = obj;
                 continue;
@@ -1481,7 +1477,7 @@ fn analyze_fast_expr(
                 for a in args {
                     match a {
                         CallArg::Expr(e) | CallArg::Spread(e) => {
-                            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                            analyze_fast_expr(e, unboxed, in_arrow, out);
                         }
                     }
                 }
@@ -1509,7 +1505,7 @@ fn analyze_fast_expr(
                 for a in args {
                     match a {
                         CallArg::Expr(e) | CallArg::Spread(e) => {
-                            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                            analyze_fast_expr(e, unboxed, in_arrow, out);
                         }
                     }
                 }
@@ -1534,7 +1530,7 @@ fn analyze_fast_expr(
                 for e in elems {
                     match e {
                         ArrayElem::Expr(x) | ArrayElem::Spread(x) => {
-                            analyze_fast_expr(x, unboxed_locals, in_arrow, out);
+                            analyze_fast_expr(x, unboxed, in_arrow, out);
                         }
                         ArrayElem::Hole => {}
                     }
@@ -1544,33 +1540,33 @@ fn analyze_fast_expr(
                 for p in props {
                     match p {
                         ObjProp::Prop(k, v) => {
-                            analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
-                            analyze_fast_expr(v, unboxed_locals, in_arrow, out);
+                            analyze_fast_prop_key(k, unboxed, in_arrow, out);
+                            analyze_fast_expr(v, unboxed, in_arrow, out);
                         }
                         ObjProp::Method(k, _) | ObjProp::Getter(k, _) | ObjProp::Setter(k, _) => {
                             if !in_arrow {
                                 out.has_boxed_local_or_nested_fn = true;
                             }
-                            analyze_fast_prop_key(k, unboxed_locals, in_arrow, out);
+                            analyze_fast_prop_key(k, unboxed, in_arrow, out);
                         }
                         ObjProp::Spread(e) | ObjProp::CoverInit(_, e) => {
-                            analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                            analyze_fast_expr(e, unboxed, in_arrow, out);
                         }
                     }
                 }
             }
             Expr::Template { exprs, .. } => {
                 for e in exprs {
-                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                    analyze_fast_expr(e, unboxed, in_arrow, out);
                 }
             }
             Expr::TaggedTemplate { tag, exprs, .. } => {
                 if !in_arrow {
                     out.has_calls = true;
                 }
-                analyze_fast_expr(tag, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(tag, unboxed, in_arrow, out);
                 for e in exprs {
-                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                    analyze_fast_expr(e, unboxed, in_arrow, out);
                 }
             }
             Expr::Function(_) => {
@@ -1583,19 +1579,20 @@ fn analyze_fast_expr(
                     out.has_boxed_local_or_nested_fn = true;
                 }
                 for p in &f.params {
-                    analyze_fast_pattern(p, unboxed_locals, true, out);
+                    analyze_fast_pattern(p, unboxed, true, out);
                 }
                 if let Some(r) = &f.rest {
-                    analyze_fast_pattern(r, unboxed_locals, true, out);
+                    analyze_fast_pattern(r, unboxed, true, out);
                 }
                 if let Some(lazy) = &f.lazy {
                     out.has_boxed_local_or_nested_fn = true;
+                    out.uses_new_target_or_super = true;
                     if lazy.arrow_uses_this {
                         out.uses_this = true;
                     }
                 } else {
                     for s in &f.body {
-                        analyze_fast_stmt(s, unboxed_locals, true, out);
+                        analyze_fast_stmt(s, unboxed, true, out);
                     }
                 }
             }
@@ -1604,34 +1601,32 @@ fn analyze_fast_expr(
                     out.has_boxed_local_or_nested_fn = true;
                 }
                 if let Some(sc) = &c.super_class {
-                    analyze_fast_expr(sc, unboxed_locals, in_arrow, out);
+                    analyze_fast_expr(sc, unboxed, in_arrow, out);
                 }
                 for elem in &c.elems {
                     match elem {
                         ClassElem::Method { key, .. } | ClassElem::Field { key, .. } => {
-                            analyze_fast_prop_key(key, unboxed_locals, in_arrow, out);
+                            analyze_fast_prop_key(key, unboxed, in_arrow, out);
                         }
                         ClassElem::StaticBlock(_) => {}
                     }
                 }
             }
-            Expr::Update { target, .. } => {
-                analyze_fast_target(target, unboxed_locals, in_arrow, out)
-            }
+            Expr::Update { target, .. } => analyze_fast_target(target, unboxed, in_arrow, out),
             Expr::Assign { left, right, .. } => {
-                analyze_fast_target(left, unboxed_locals, in_arrow, out);
+                analyze_fast_target(left, unboxed, in_arrow, out);
                 expr = right;
                 continue;
             }
             Expr::Conditional { test, cons, alt } => {
-                analyze_fast_expr(test, unboxed_locals, in_arrow, out);
-                analyze_fast_expr(cons, unboxed_locals, in_arrow, out);
+                analyze_fast_expr(test, unboxed, in_arrow, out);
+                analyze_fast_expr(cons, unboxed, in_arrow, out);
                 expr = alt;
                 continue;
             }
             Expr::Sequence(list) => {
                 for e in list {
-                    analyze_fast_expr(e, unboxed_locals, in_arrow, out);
+                    analyze_fast_expr(e, unboxed, in_arrow, out);
                 }
             }
         }

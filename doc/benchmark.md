@@ -279,3 +279,30 @@ E-core and kept out of the tree):
   into `io_uring`:** Inline recv regressed TCP ping-pong (`EAGAIN` misses);
   batching sends regressed P-core (`1.05x -> 1.02x`) and E-core
   (`1.00x -> 0.96x`) geomean vs inline `MSG_DONTWAIT` sends.
+
+### JS compute, TypedArrays, class fields, and Tier-2 wave
+
+Measured on the same Intel Core Ultra 9 285K host (Linux `6.8.0-155-generic`,
+Node.js `v26.15.0`, P-core `taskset -c 2` and E-core `taskset -c 12`) across
+pure-JS `libsodium-sumo` (13 crypto primitives), post-quantum `uov` (UOV-Is,
+byte-exact `#sigsum = -1046629823`), `@oneregex/revera` (POSIX ERE engine),
+and targeted loop/class/TypedArray probes after removing the 64 MiB
+`ArrayBuffer` cap, overhauling the streaming/iterative parser, inlining
+`TypedArray` loads/stores and `Math.*`/aliased `Math.imul`, unboxing `var` and
+dynamic-bound loops, enabling per-script cross-script `call_indirect` plus
+namespace/getter/`TypedArray`/SET-transition ICs, inlining pure class fields
+and fast constructors, prioritizing the Tier-2 queue by instruction cost with
+adaptive `opt_level` above 32K instructions, and outlining `$__binop_slow`:
+
+| Workload / Probe | Before | After | Speedup |
+| :--- | ---: | ---: | ---: |
+| `libsodium-sumo` load (parse + init) | ~810 ms (blocked) | 230.3 ms | 3.5x |
+| `libsodium-sumo` `argon2id` (P-core) | 834.0 ms | 136.0 ms | 6.1x |
+| `libsodium-sumo` `x25519` / `ed25519_sign` (P-core) | 23.0 / 25.3 ms | 3.20 / 3.73 ms | 7.2x / 6.8x |
+| `libsodium-sumo` `sha3_256` / `blake2b` (P-core) | 15.0 / 19.6 ms | 3.95 / 6.33 ms | 3.8x / 3.1x |
+| `uov` `sign` / `verify` / `keypair` (P-core) | 55.6 / 12.5 / 840 ms | 2.21 / 0.656 / 106 ms | 25x / 19x / 7.9x |
+| `uov` `sign` / `verify` / `keypair` (E-core) | — | 2.85 / 0.751 / 148 ms | byte-exact |
+| `revera` `compile` / `test` / `matches` (unpinned) | ~2.1 / ~2.5 / ~110 ms | 0.212 / 0.439 / 42.3 ms | 10x / 5.7x / 2.6x |
+| `let_i_lt_param` / `Uint32Array` kernel (P-core) | 19.5 / 58.0 ms | 0.51 / 2.65 ms | 38x / 21.9x |
+| `new_class_4_fields` / `new_class_ctor_4_args` (P-core) | 218.7 / 102.2 ns | 39.9 / 54.4 ns | 5.5x / 1.88x |
+| `scripts/bench_vs_node.py` (5 workloads) | wins 5/5 | 1.77x–4.82x faster | cold `3.41 ms` |

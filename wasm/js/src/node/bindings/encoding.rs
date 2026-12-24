@@ -523,7 +523,7 @@ pub(super) fn target_js_byte_len(rt: &Runtime, target: JsValue) -> Option<usize>
     let r = target.as_object_ref()?;
     match &rt.heap.get_object(r).kind {
         ObjectKind::TypedArray(ta) => {
-            let ta = **ta;
+            let ta = *ta;
             Some(typed_array_live_len(&rt.heap, ta).unwrap_or(0) * ta.kind.elem_size())
         }
         ObjectKind::ArrayBuffer(ab) if !ab.detached => Some(ab.data.len()),

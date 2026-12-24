@@ -12,10 +12,8 @@ use crate::browser::bridge::{AttachMode, DomError, GetKey, Namespace, NodeKind};
 use crate::browser::state::{browser_state, browser_state_mut};
 use crate::compiler::eval_script_source;
 use crate::ext::HostFnCallback;
-use crate::gc::{
-    ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayData, TypedArrayKind,
-};
-use crate::host::{host_clock_now_ms, host_random_bytes};
+use crate::gc::{ArrayBufferData, JsObject, ObjectKind, PropertyAttrs, TypedArrayKind};
+use crate::host::{CLOCK_MONOTONIC_NS, host_clock_now_ms, host_clock_read_u64, host_random_bytes};
 use crate::runtime::Runtime;
 use crate::typed_array::typed_array_live_len;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue};
@@ -98,13 +96,13 @@ fn alloc_uint8_array(rt: &mut Runtime, data: Vec<u8>) -> JsResult<JsValue> {
     rt.root(JsValue::from_object(ab_ref))?;
     let proto = rt.intrinsics.typed_array_protos[TypedArrayKind::Uint8.intrinsic_index()];
     let mut ta_obj = JsObject::new_ordinary(Some(proto));
-    ta_obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
-        buffer: ab_ref,
-        kind: TypedArrayKind::Uint8,
-        byte_offset: 0,
-        length: len,
-        auto_length: false,
-    }));
+    ta_obj.kind = ObjectKind::TypedArray(rt.heap.make_typed_array_data(
+        ab_ref,
+        TypedArrayKind::Uint8,
+        0,
+        len,
+        false,
+    ));
     let ta_ref = rt.heap.alloc_object(ta_obj);
     Ok(JsValue::from_object(ta_ref))
 }
@@ -113,7 +111,7 @@ fn extract_bytes(rt: &Runtime, val: JsValue) -> Option<Vec<u8>> {
     let r = val.as_object_ref()?;
     match &rt.heap.get_object(r).kind {
         ObjectKind::TypedArray(ta) => {
-            let ta = **ta;
+            let ta = *ta;
             let len = typed_array_live_len(&rt.heap, ta)?;
             let start = ta.byte_offset;
             let end = start + len * ta.kind.elem_size();
@@ -989,8 +987,13 @@ fn b_set_root(rt: &mut Runtime, _: JsValue, args: &[JsValue], _: bool) -> JsResu
 }
 
 fn b_perf_now(rt: &mut Runtime, _: JsValue, _: &[JsValue], _: bool) -> JsResult<JsValue> {
-    let boot_ms = require_state(rt)?.boot_ms;
-    let elapsed = (host_clock_now_ms() as f64 - boot_ms).max(0.0);
+    let st = require_state(rt)?;
+    if let Some(now_ns) = host_clock_read_u64(CLOCK_MONOTONIC_NS) {
+        return Ok(JsValue::from_number(
+            now_ns.saturating_sub(st.boot_mono_ns) as f64 / 1_000_000.0,
+        ));
+    }
+    let elapsed = (host_clock_now_ms() as f64 - st.boot_ms).max(0.0);
     Ok(JsValue::from_number(elapsed))
 }
 

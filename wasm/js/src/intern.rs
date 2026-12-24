@@ -153,6 +153,8 @@ const WELL_KNOWN: &[&str] = &[
 /// preserving lone UTF-16 surrogates losslessly) to dense [`SymId`]s.
 pub struct Interner {
     entries: Vec<Rc<[u8]>>,
+    /// Cached canonical ECMAScript array index (`< 2^32 - 1`), or `u32::MAX` if not an index.
+    array_indices: Vec<u32>,
     map: FxHashMap<Rc<[u8]>, SymId>,
 }
 
@@ -166,6 +168,7 @@ impl Interner {
     pub fn new() -> Self {
         let mut this = Self {
             entries: Vec::with_capacity(256),
+            array_indices: Vec::with_capacity(256),
             map: FxHashMap::with_capacity_and_hasher(256, Default::default()),
         };
         for &s in WELL_KNOWN {
@@ -212,6 +215,8 @@ impl Interner {
         debug_assert!(!id.is_symbol());
         let rc: Rc<[u8]> = Rc::from(bytes);
         self.entries.push(Rc::clone(&rc));
+        self.array_indices
+            .push(crate::value::parse_array_index_str(s).map_or(u32::MAX, |n| n as u32));
         self.map.insert(rc, id);
         id
     }
@@ -230,8 +235,20 @@ impl Interner {
         debug_assert!(!id.is_symbol());
         let rc: Rc<[u8]> = Rc::from(wtf8.into_boxed_slice());
         self.entries.push(Rc::clone(&rc));
+        self.array_indices.push(u32::MAX);
         self.map.insert(rc, id);
         id
+    }
+
+    /// O(1) lookup of the canonical ECMAScript array index (`< 2^32 - 1`) for
+    /// interned property key `id`, or `None` for non-indices and ES6 Symbols.
+    #[inline]
+    pub fn array_index(&self, id: SymId) -> Option<usize> {
+        if id.is_symbol() {
+            return None;
+        }
+        let v = *self.array_indices.get(id.0 as usize)?;
+        (v != u32::MAX).then_some(v as usize)
     }
 
     /// Losslessly decodes string `id` back into a WTF-16 [`JsString`].
@@ -282,5 +299,33 @@ impl Interner {
                 .get(id.0 as usize)
                 .and_then(|b| std::str::from_utf8(b).ok())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interner_caches_canonical_array_indices() {
+        let mut interner = Interner::new();
+        let s0 = interner.intern("0");
+        let s42 = interner.intern("42");
+        let smax = interner.intern("4294967294");
+        let s_oob = interner.intern("4294967295");
+        let s_lead0 = interner.intern("01");
+        let s_neg = interner.intern("-1");
+        let s_word = interner.intern("length");
+        let s_utf16 = interner.intern_js_string(&JsString::from_utf16(vec![0xD800]));
+
+        assert_eq!(interner.array_index(s0), Some(0));
+        assert_eq!(interner.array_index(s42), Some(42));
+        assert_eq!(interner.array_index(smax), Some(u32::MAX as usize - 1));
+        assert_eq!(interner.array_index(s_oob), None);
+        assert_eq!(interner.array_index(s_lead0), None);
+        assert_eq!(interner.array_index(s_neg), None);
+        assert_eq!(interner.array_index(s_word), None);
+        assert_eq!(interner.array_index(s_utf16), None);
+        assert_eq!(interner.array_index(SYM_WK_ITERATOR), None);
     }
 }

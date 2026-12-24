@@ -618,22 +618,34 @@ pub fn host_wasm_mem_size(_mem_id: u32) -> Result<u32, i32> {
     Err(-1)
 }
 
+/// Maximum bytes per `WASM_CTL_MEM_READ` / `WASM_CTL_MEM_WRITE` ring request
+/// (matches `src/kernel/dynamic/resources.rs` per-SQE limit).
+#[cfg(target_arch = "wasm32")]
+const MAX_WASM_MEM_XFER: usize = 64 * 1024 * 1024;
+
 #[cfg(target_arch = "wasm32")]
 pub fn host_wasm_mem_read(mem_id: u32, offset: usize, dst: &mut [u8]) -> Result<(), i32> {
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_WASM_CTL,
-        flags: WASM_CTL_MEM_READ,
-        handle: mem_id,
-        ptr: dst.as_mut_ptr() as u32,
-        len: dst.len() as u32,
-        arg: offset as u64,
-        user_data: 11,
-    });
-    if cqe.status == 0 {
-        Ok(())
-    } else {
-        Err(cqe.status)
+    let mut done = 0usize;
+    while done < dst.len() {
+        let chunk = (dst.len() - done).min(MAX_WASM_MEM_XFER);
+        let Some(off) = offset.checked_add(done) else {
+            return Err(sho_abi::ring::RING_EFAULT);
+        };
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_WASM_CTL,
+            flags: WASM_CTL_MEM_READ,
+            handle: mem_id,
+            ptr: dst[done..].as_mut_ptr() as u32,
+            len: chunk as u32,
+            arg: off as u64,
+            user_data: 11,
+        });
+        if cqe.status != 0 {
+            return Err(cqe.status);
+        }
+        done += chunk;
     }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -643,20 +655,27 @@ pub fn host_wasm_mem_read(_mem_id: u32, _offset: usize, _dst: &mut [u8]) -> Resu
 
 #[cfg(target_arch = "wasm32")]
 pub fn host_wasm_mem_write(mem_id: u32, offset: usize, src: &[u8]) -> Result<(), i32> {
-    let cqe = ring_submit_one(GuestSqe {
-        opcode: OP_WASM_CTL,
-        flags: WASM_CTL_MEM_WRITE,
-        handle: mem_id,
-        ptr: src.as_ptr() as u32,
-        len: src.len() as u32,
-        arg: offset as u64,
-        user_data: 11,
-    });
-    if cqe.status == 0 {
-        Ok(())
-    } else {
-        Err(cqe.status)
+    let mut done = 0usize;
+    while done < src.len() {
+        let chunk = (src.len() - done).min(MAX_WASM_MEM_XFER);
+        let Some(off) = offset.checked_add(done) else {
+            return Err(sho_abi::ring::RING_EFAULT);
+        };
+        let cqe = ring_submit_one(GuestSqe {
+            opcode: OP_WASM_CTL,
+            flags: WASM_CTL_MEM_WRITE,
+            handle: mem_id,
+            ptr: src[done..].as_ptr() as u32,
+            len: chunk as u32,
+            arg: off as u64,
+            user_data: 11,
+        });
+        if cqe.status != 0 {
+            return Err(cqe.status);
+        }
+        done += chunk;
     }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1433,7 +1433,7 @@ fn length_of_array_like_u64(rt: &mut Runtime, obj: JsValue) -> JsResult<u64> {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len() as u64),
             ObjectKind::TypedArray(ta) => {
-                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, **ta) as u64);
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta) as u64);
             }
             _ => {}
         }
@@ -1454,9 +1454,7 @@ fn length_of_array_like(rt: &mut Runtime, obj: JsValue) -> JsResult<usize> {
         match &rt.heap.get_object(r).kind {
             ObjectKind::Array(elems) => return Ok(elems.len()),
             ObjectKind::TypedArray(ta) => {
-                return Ok(crate::typed_array::typed_array_effective_len(
-                    &rt.heap, **ta,
-                ));
+                return Ok(crate::typed_array::typed_array_effective_len(&rt.heap, *ta));
             }
             _ => {}
         }
@@ -1543,7 +1541,7 @@ fn array_like_has_index(rt: &mut Runtime, obj: JsValue, idx: usize) -> JsResult<
             crate::proxy::mop_has_property(rt, obj_ref, sym)
         }
         ObjectKind::TypedArray(ta) => {
-            Ok(idx < crate::typed_array::typed_array_effective_len(&rt.heap, **ta))
+            Ok(idx < crate::typed_array::typed_array_effective_len(&rt.heap, *ta))
         }
         ObjectKind::BoxedPrimitive(inner) if inner.is_string() => {
             let s_ref = inner.as_string_ref().unwrap();
@@ -1945,7 +1943,7 @@ fn array_iterator_next(rt: &mut Runtime, this_arg: JsValue) -> JsResult<JsValue>
     let len = match &rt.heap.get_object(target_ref).kind {
         ObjectKind::Array(elems) => elems.len(),
         ObjectKind::TypedArray(ta) => {
-            match crate::typed_array::typed_array_live_len(&rt.heap, **ta) {
+            match crate::typed_array::typed_array_live_len(&rt.heap, *ta) {
                 Some(n) => n,
                 None => {
                     rt.throw_type_error("TypedArray buffer is detached or out of bounds");

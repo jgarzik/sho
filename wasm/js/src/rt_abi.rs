@@ -20,6 +20,13 @@ pub const MATH_UNOP_ABS: u32 = 1;
 pub const MATH_UNOP_FLOOR: u32 = 2;
 pub const MATH_UNOP_CEIL: u32 = 3;
 pub const MATH_UNOP_TRUNC: u32 = 4;
+pub const MATH_UNOP_CLZ32: u32 = 5;
+pub const MATH_UNOP_FROUND: u32 = 6;
+
+/// Shared intrinsic binary `Math.*` operator tags between `compiler` and `abi.rs`.
+pub const MATH_BINOP_IMUL: u32 = 0;
+pub const MATH_BINOP_MIN: u32 = 1;
+pub const MATH_BINOP_MAX: u32 = 2;
 
 /// Shared binary operator tags between `compiler` and `abi.rs`.
 pub const BINOP_ADD: u32 = 0;
@@ -179,6 +186,7 @@ define_rt_abi! {
     GetProp => js_rt_get_prop(u32, u32, u32, u32) -> i32;
     SetProp => js_rt_set_prop(u32, u32, u32, u32, u32) -> i32;
     MathUnary => js_rt_math_unary(u32, u32, u32, u32) -> i32;
+    MathBinary => js_rt_math_binary(u32, u32, u32, u32, u32) -> i32;
     GetElem => js_rt_get_elem(u32, u32, u32, u32) -> i32;
     SetElem => js_rt_set_elem(u32, u32, u32, u32, u32) -> i32;
     DeleteElem => js_rt_delete_elem(u32, u32, u32, u32, u32) -> i32;
@@ -194,6 +202,7 @@ define_rt_abi! {
     PrivateSet => js_rt_private_set(u32, u32, u32, u32) -> i32;
     PrivateHas => js_rt_private_has(u32, u32, u32, u32) -> i32;
     DefineDataProp => js_rt_define_data_prop(u32, u32, u32, u32) -> i32;
+    InitFieldsShape => js_rt_init_fields_shape(u32, u32, u32, u32, u32) -> i32;
     DefineClassMethod => js_rt_define_class_method(u32, u32, u32, u32) -> i32;
     ToPropKeyVal => js_rt_to_prop_key_val(u32, u32, u32) -> i32;
     ForInKeys => js_rt_for_in_keys(u32, u32, u32) -> i32;
@@ -250,6 +259,6 @@ mod tests {
             assert!(f.name().starts_with("js_rt_"));
             assert!(seen.insert(f.name()), "duplicate rt abi name {}", f.name());
         }
-        assert_eq!(RtFn::ALL.len(), 122);
+        assert_eq!(RtFn::ALL.len(), 124);
     }
 }

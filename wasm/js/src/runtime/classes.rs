@@ -10,7 +10,7 @@ use crate::intern::{
     SYM_WRITABLE,
 };
 use crate::runtime::{GenStepOutcome, MAX_CALL_DEPTH, Runtime};
-use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue, parse_array_index_str};
+use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue};
 
 impl Runtime {
     // -----------------------------------------------------------------------
@@ -261,6 +261,111 @@ impl Runtime {
             return Err(JsThrow);
         };
         let sym = self.to_property_key(key_val)?;
+        self.create_data_property_sym_or_throw(obj_ref, sym, val)
+    }
+
+    /// Bulk-defines `count` public instance fields described by pre-built
+    /// `shape_id` from `self.shadow[vals_base..vals_base + count]` onto
+    /// `self.shadow[this_slot]`, stamping `shape` + `slots` in one step when
+    /// `this` is a fresh empty ordinary object and falling back to per-field
+    /// `CreateDataPropertyOrThrow` otherwise.
+    pub fn init_fields_shape(
+        &mut self,
+        this_slot: u32,
+        shape_id: u32,
+        vals_base: u32,
+        count: u32,
+    ) -> i32 {
+        let this_val = self.shadow.get(this_slot as usize);
+        let shape = crate::value::ShapeId(shape_id);
+        let n = count as usize;
+        let base = vals_base as usize;
+        if let Some(obj_ref) = this_val.as_object_ref() {
+            let can_fast = {
+                let obj = self.heap.get_object(obj_ref);
+                matches!(obj.kind, ObjectKind::Ordinary)
+                    && obj.shape == crate::gc::ShapeTable::EMPTY
+                    && obj.extensible
+                    && !obj.is_proto
+            };
+            if can_fast {
+                let cached = self.shapes.get(shape).has_index_props;
+                let has_index_props = if cached != 0 {
+                    cached == 2
+                } else {
+                    let has = self
+                        .shapes
+                        .get(shape)
+                        .props
+                        .iter()
+                        .any(|p| self.interner.array_index(p.key).is_some());
+                    self.shapes.get_mut(shape).has_index_props = if has { 2 } else { 1 };
+                    has
+                };
+                let mut any_gc_val = false;
+                let slots = if n <= crate::gc::INLINE_PROP_SLOTS {
+                    let mut data = [JsValue::EMPTY; crate::gc::INLINE_PROP_SLOTS];
+                    for (i, dst_slot) in data.iter_mut().enumerate().take(n) {
+                        let v = self.shadow.get(base + i);
+                        if v.as_gc_root().is_some() {
+                            any_gc_val = true;
+                        }
+                        *dst_slot = v;
+                    }
+                    crate::gc::PropSlots::from_inline_array(n as u32, data)
+                } else {
+                    let mut v = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let val = self.shadow.get(base + i);
+                        if val.as_gc_root().is_some() {
+                            any_gc_val = true;
+                        }
+                        v.push(val);
+                    }
+                    crate::gc::PropSlots::from_vec(v)
+                };
+                let obj = self.heap.get_object_mut(obj_ref);
+                obj.shape = shape;
+                obj.slots = slots;
+                if has_index_props {
+                    obj.has_index_props = true;
+                }
+                if any_gc_val {
+                    self.heap.record_old_object_write(obj_ref);
+                }
+                return 0;
+            }
+        }
+        let Some(obj_ref) = this_val.as_object_ref() else {
+            self.throw_type_error("Cannot define property on non-object");
+            return 1;
+        };
+        let keys: Vec<crate::value::SymId> = self
+            .shapes
+            .get(shape)
+            .props
+            .iter()
+            .take(n)
+            .map(|p| p.key)
+            .collect();
+        for (i, key) in keys.into_iter().enumerate() {
+            let val = self.shadow.get(base + i);
+            if self
+                .create_data_property_sym_or_throw(obj_ref, key, val)
+                .is_err()
+            {
+                return 1;
+            }
+        }
+        0
+    }
+
+    fn create_data_property_sym_or_throw(
+        &mut self,
+        obj_ref: GcRef,
+        sym: crate::value::SymId,
+        val: JsValue,
+    ) -> JsResult<()> {
         if matches!(self.heap.get_object(obj_ref).kind, ObjectKind::Proxy(_)) {
             let desc = self.alloc_ordinary_object();
             let desc_ref = desc.as_object_ref().unwrap();
@@ -286,8 +391,7 @@ impl Runtime {
             return self.define_property_from_desc(obj_ref, sym, desc);
         }
         if let ObjectKind::Array(_) = &self.heap.get_object(obj_ref).kind
-            && !sym.is_symbol()
-            && let Some(idx) = parse_array_index_str(&self.interner.get(sym))
+            && let Some(idx) = self.interner.array_index(sym)
         {
             let (ext, frozen, len) = {
                 let obj = self.heap.get_object(obj_ref);
@@ -399,6 +503,7 @@ impl Runtime {
                 }
                 _ => {
                     script.hotness = u32::MAX;
+                    self.set_script_fast_ok(script_id, 1);
                     self.dec_unoptimized_scripts();
                 }
             }
@@ -433,7 +538,7 @@ impl Runtime {
             return Err(JsThrow);
         }
         let env_ref = env.map_or(u32::MAX, |r| r.0);
-        self.active_scripts.push(script_id);
+        self.push_active_script(script_id);
         let rt_ptr = (self as *mut Runtime) as usize as u32;
         // SAFETY: `rt_ptr` points to this dormant `Runtime`, `table_slot` is a
         // validated compiled JS function, and `this_slot` + `args_base..args_base+argc`
@@ -449,7 +554,7 @@ impl Runtime {
                 env_ref,
             )
         };
-        self.active_scripts.pop();
+        self.pop_active_script();
         let result = self.shadow.get(ret_slot);
         self.shadow.pop_to(saved_sp);
         if status == 0 {
@@ -591,7 +696,7 @@ impl Runtime {
         if pushed_nt {
             self.new_target_stack.push(JsValue::UNDEFINED);
         }
-        self.active_scripts.push(cf.script_id);
+        self.push_active_script(cf.script_id);
         self.call_depth += 1;
         let env_raw = cf.env_raw;
         let script_id = cf.script_id;
@@ -645,7 +750,11 @@ impl Runtime {
                 self.maybe_tier_up_script(script_id, false, 1);
             }
             #[cfg(target_arch = "wasm32")]
-            if self.fast_call_disabled == 0 && fast_table_slot != u32::MAX && fast_arity <= 3 {
+            if self.fast_call_disabled == 0
+                && self.is_script_fast_ok(script_id)
+                && fast_table_slot != u32::MAX
+                && fast_arity <= 3
+            {
                 if item.as_gc_root().is_some() {
                     self.shadow.set(arg0_slot, item);
                 }
@@ -698,7 +807,7 @@ impl Runtime {
         }
 
         self.call_depth -= 1;
-        self.active_scripts.pop();
+        self.pop_active_script();
         if pushed_nt {
             self.new_target_stack.pop();
         }
@@ -733,8 +842,7 @@ impl Runtime {
         if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
             if pushed_script {
                 let is_cross_entry = self.active_scripts.last().is_some_and(|&caller_sid| {
-                    caller_sid >= self.reserved_aot_scripts
-                        && !self.active_scripts.contains(&script_id)
+                    caller_sid >= self.reserved_aot_scripts && !self.is_script_active(script_id)
                 });
                 self.maybe_tier_up_script(script_id, is_cross_entry, 1);
             } else {
@@ -785,7 +893,7 @@ impl Runtime {
             self.new_target_stack.push(JsValue::UNDEFINED);
         }
         if pushed_script {
-            self.active_scripts.push(script_id);
+            self.push_active_script(script_id);
         }
         self.call_depth += 1;
         let env_ref = env.map_or(u32::MAX, |r| r.0);
@@ -807,7 +915,7 @@ impl Runtime {
         };
         self.call_depth -= 1;
         if pushed_script {
-            self.active_scripts.pop();
+            self.pop_active_script();
         }
         if !is_arrow {
             self.new_target_stack.pop();
@@ -854,7 +962,7 @@ impl Runtime {
             return Err(JsThrow);
         }
         let env_ref = env.map_or(u32::MAX, |r| r.0);
-        self.active_scripts.push(script_id);
+        self.push_active_script(script_id);
         let rt_ptr = (self as *mut Runtime) as usize as u32;
         // SAFETY: `rt_ptr` points to this dormant `Runtime`, and `table_slot`
         // was registered for a validated compiled JS function in `scripts[script_id]`.
@@ -869,7 +977,7 @@ impl Runtime {
                 env_ref,
             )
         };
-        self.active_scripts.pop();
+        self.pop_active_script();
         let result = self.shadow.get(ret_slot);
         self.shadow.pop_to(saved_sp);
         if status == 0 {

@@ -14,6 +14,26 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 use super::aot_meta::decode_program_meta;
 use super::{CompiledProgram, EnvVarInfo, ModuleCompiler, compile_program_to_wasm};
 
+#[cfg(test)]
+pub(crate) fn compile_module_to_wasm(
+    rt: &mut Runtime,
+    script_id: u32,
+    prog: &Program,
+    local_bindings: &[crate::modules::ModuleLocalBinding],
+) -> crate::error::CompileResult<CompiledProgram> {
+    let mut mc = ModuleCompiler::new(rt, script_id);
+    let env_vars: Vec<EnvVarInfo> = local_bindings
+        .iter()
+        .map(|b| EnvVarInfo {
+            name: b.name.clone(),
+            slot: b.slot,
+            is_const: b.is_const,
+        })
+        .collect();
+    mc.compile_module(prog, &[env_vars])?;
+    Ok(mc.finish())
+}
+
 fn reserve_script_id(rt: &mut Runtime) -> u32 {
     let base = rt.reserved_aot_scripts as usize;
     if rt.scripts.len() < base {
@@ -114,6 +134,7 @@ fn instantiate_and_run_compiled(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
@@ -236,6 +257,30 @@ fn instantiate_and_run_compiled(
 /// Parses, compiles to WebAssembly, loads dynamically via `sho.ring_enter`,
 /// executes natively on `shoken`'s x86-64-v3 backend, and returns the completion value.
 pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> JsResult<JsValue> {
+    eval_script_source_inner(rt, src, force_strict, false, None)
+}
+
+/// Parses, verifies CommonJS wrapper containment (a single top-level function
+/// expression, preventing `}); ... (function(){` breakout), compiles, and
+/// returns the compiled CommonJS wrapper closure in a single parse pass.
+/// Sets `module_specifier` on both Tier-0 and WASM script records so relative
+/// dynamic `import()` inside lazily delazified functions resolves against the
+/// CommonJS file path.
+pub fn eval_cjs_wrapper_source(
+    rt: &mut Runtime,
+    wrapped: &str,
+    module_specifier: Option<String>,
+) -> JsResult<JsValue> {
+    eval_script_source_inner(rt, wrapped, false, true, module_specifier)
+}
+
+fn eval_script_source_inner(
+    rt: &mut Runtime,
+    src: &str,
+    force_strict: bool,
+    require_cjs_wrapper: bool,
+    module_specifier: Option<String>,
+) -> JsResult<JsValue> {
     let script_id = reserve_script_id(rt);
     let lazy_cfg = rt.lazy_parse_config;
     enum ScriptPlan {
@@ -245,6 +290,17 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
     let plan = crate::slab_alloc::with_compile_scratch(|| {
         let prog = parse_program_with_lazy(src, force_strict, lazy_cfg)
             .map_err(|msg| crate::slab_alloc::with_scratch_paused(|| msg.clone()))?;
+        if require_cjs_wrapper
+            && !(prog.body.len() == 1
+                && matches!(
+                    &prog.body[0],
+                    crate::ast::Stmt::Expr(crate::ast::Expr::Function(_))
+                ))
+        {
+            return Err(crate::slab_alloc::with_scratch_paused(|| {
+                crate::error::CompileError::syntax("Unexpected token '}'")
+            }));
+        }
         if let Some(bc) = crate::slab_alloc::with_scratch_paused(|| {
             crate::vm::compile_script_tier0(rt, script_id, &prog)
         }) {
@@ -256,7 +312,7 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
     });
     let compiled = match plan {
         Ok(ScriptPlan::Tier0(bc)) => {
-            return crate::vm::run_script_tier0(rt, script_id, src, bc);
+            return crate::vm::run_script_tier0(rt, script_id, src, bc, module_specifier);
         }
         Ok(ScriptPlan::Wasm(c)) => c,
         Err(err) => {
@@ -278,7 +334,10 @@ pub fn eval_script_source(rt: &mut Runtime, src: &str, force_strict: bool) -> Js
         lazy_source,
         global_this,
         None,
-        ScriptModuleContext::default(),
+        ScriptModuleContext {
+            module_specifier,
+            ..ScriptModuleContext::default()
+        },
     )
 }
 
@@ -429,6 +488,7 @@ pub fn delazify_function(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
@@ -475,6 +535,7 @@ pub fn delazify_function(
         fast_table_slot: funcs[0].fast_table_slot,
         fast_arity: funcs[0].fast_arity,
         has_direct_eval: funcs[0].has_direct_eval,
+        uses_new_target: funcs[0].uses_new_target,
     };
 
     let child_lazy_source = if compiled.lazy_funcs.is_empty() {
@@ -591,6 +652,7 @@ pub fn eval_precompiled_script(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: u32::MAX,
                 name_sym,
                 name_str,
@@ -900,6 +962,7 @@ pub fn compile_and_instantiate_module(
                 is_generator: m.is_generator,
                 is_async: m.is_async,
                 has_direct_eval: m.has_direct_eval,
+                uses_new_target: m.uses_new_target,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,

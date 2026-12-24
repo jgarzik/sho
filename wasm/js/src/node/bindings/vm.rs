@@ -26,11 +26,8 @@ pub(super) fn b_compile_cjs_wrapper(
     let stripped = crate::node::loader::preprocess_ts_source(rt, &filename, clean)?;
     let wrapped =
         format!("(function(exports, require, module, __filename, __dirname) {{\n{stripped}\n}})");
-    if let Err(msg) = crate::node::verify_cjs_wrapper_containment(&wrapped) {
-        rt.throw_syntax_error(&msg);
-        return Err(JsThrow);
-    }
-    crate::compiler::eval_script_source(rt, &wrapped, false)
+    let spec = (!filename.is_empty()).then_some(filename);
+    crate::compiler::eval_cjs_wrapper_source(rt, &wrapped, spec)
 }
 
 pub(super) fn b_is_file_esm(

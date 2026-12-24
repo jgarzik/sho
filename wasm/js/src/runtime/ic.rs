@@ -13,6 +13,7 @@ pub struct LazyFuncCompiled {
     pub fast_table_slot: u32,
     pub fast_arity: u8,
     pub has_direct_eval: bool,
+    pub uses_new_target: bool,
 }
 
 /// Deferred function descriptor attached to a parent [`CompiledScript`] until
@@ -49,6 +50,7 @@ pub struct CompiledFuncMeta {
     pub is_generator: bool,
     pub is_async: bool,
     pub has_direct_eval: bool,
+    pub uses_new_target: bool,
     /// Index into `CompiledScript::lazy_funcs`, or `u32::MAX` if eagerly compiled.
     pub lazy_idx: u32,
     pub name_sym: SymId,
@@ -150,6 +152,9 @@ impl PropIc {
 ///   `obj.proto_raw == proto_ref`.
 /// - `FAST_IC_KIND_PROTO_GETTER` (`2`): inherited compiled JS getter function
 ///   `GcRef(holder_ref)` with the same receiver/prototype/epoch guard.
+/// - `FAST_IC_KIND_MODULE_GETTER` (`3`): own non-configurable ES module
+///   namespace `ModuleGetter { env: holder_ref, slot }` on a null-prototype
+///   ordinary receiver pinned by `proto_ref = obj_ref | FAST_IC_NS_RECEIVER_BIT`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FastIcEntry {
@@ -348,4 +353,159 @@ pub struct ModuleRecord {
     pub error: JsValue,
     pub script_id: Option<u32>,
     pub entry_slot: Option<u32>,
+    pub is_async: bool,
+    pub eval_promise: Option<GcRef>,
+}
+
+impl super::Runtime {
+    /// Populates `prop_ics[ic_idx]` and `fast_ics[ic_idx]` after a cache miss
+    /// on `obj_ref[key]` succeeded in `get_property_sym`.
+    pub(crate) fn populate_get_prop_ic(
+        &mut self,
+        script_id: usize,
+        ic_idx: usize,
+        obj_ref: GcRef,
+        key: SymId,
+    ) {
+        let obj = self.heap.get_object(obj_ref);
+        let shape_id = obj.shape.0;
+        if matches!(obj.kind, crate::gc::ObjectKind::Ordinary)
+            && shape_id >= 2
+            && let Some(prop) = self.shapes.lookup(obj.shape, key)
+        {
+            if !prop.attrs.is_accessor() {
+                let entry = PropIcEntry {
+                    shape_id,
+                    slot: prop.slot,
+                    holder_ref: PROP_IC_NO_HOLDER,
+                    proto_ref: PROP_IC_NO_PROTO,
+                    proto_epoch: 0,
+                };
+                let script = self.scripts[script_id].as_mut().expect("script registered");
+                script.prop_ics[ic_idx].insert(entry);
+                script.fast_ics[ic_idx].insert_own(shape_id, prop.slot);
+                return;
+            }
+            if !prop.attrs.configurable()
+                && obj.proto().is_none()
+                && !obj.is_dict()
+                && (obj_ref.0 & crate::gc::FAST_IC_NS_RECEIVER_BIT) == 0
+                && let Some(acc_ref) = obj.slots[prop.slot as usize].as_accessor_ref()
+                && let Some(getter_ref) = self.heap.get_accessor(acc_ref).0.as_object_ref()
+                && let crate::gc::ObjectKind::Function(crate::gc::JsFunction::ModuleGetter {
+                    env,
+                    slot,
+                }) = self.heap.get_object(getter_ref).kind
+                && slot <= u16::MAX as u32
+                && (slot as usize) < self.heap.get_env(env).slots.len()
+            {
+                // Mark the namespace object so sweeping it bumps `proto_epoch`
+                // and keeps receiver-pinned `FAST_IC_KIND_MODULE_GETTER` ABA-safe.
+                let nobj = self.heap.get_object_mut(obj_ref);
+                if !nobj.is_proto {
+                    nobj.is_proto = true;
+                }
+                let epoch = self.proto_epoch;
+                self.scripts[script_id]
+                    .as_mut()
+                    .expect("script registered")
+                    .fast_ics[ic_idx]
+                    .insert_proto(
+                        epoch,
+                        shape_id,
+                        obj_ref.0 | crate::gc::FAST_IC_NS_RECEIVER_BIT,
+                        env.0,
+                        (crate::gc::FAST_IC_KIND_MODULE_GETTER << 16) | slot,
+                    );
+            }
+            return;
+        }
+        let proto_cacheable_kind = matches!(obj.kind, crate::gc::ObjectKind::Ordinary)
+            || (matches!(
+                obj.kind,
+                crate::gc::ObjectKind::Array(_)
+                    | crate::gc::ObjectKind::Map(_)
+                    | crate::gc::ObjectKind::Set(_)
+                    | crate::gc::ObjectKind::Promise(_)
+                    | crate::gc::ObjectKind::Function(_)
+                    | crate::gc::ObjectKind::TypedArray(_)
+            ) && key != crate::intern::SYM_LENGTH
+                && self.interner.array_index(key).is_none());
+        if !proto_cacheable_kind || obj.is_dict() || obj.lookup_prop(&self.shapes, key).is_some() {
+            return;
+        }
+        let Some(first_proto) = obj.proto() else {
+            return;
+        };
+        let mut cur = Some(first_proto);
+        let mut hops = 0usize;
+        while let Some(p_ref) = cur {
+            if hops > 16 {
+                break;
+            }
+            hops += 1;
+            let pobj = self.heap.get_object_mut(p_ref);
+            if !pobj.is_proto {
+                pobj.is_proto = true;
+            }
+            if !matches!(
+                pobj.kind,
+                crate::gc::ObjectKind::Ordinary
+                    | crate::gc::ObjectKind::Array(_)
+                    | crate::gc::ObjectKind::Function(_)
+            ) {
+                break;
+            }
+            if matches!(pobj.kind, crate::gc::ObjectKind::Array(_))
+                && key == crate::intern::SYM_LENGTH
+            {
+                break;
+            }
+            if let Some(prop) = pobj.lookup_prop(&self.shapes, key) {
+                if !pobj.is_dict() {
+                    if !prop.attrs.is_accessor() {
+                        let entry = PropIcEntry {
+                            shape_id,
+                            slot: prop.slot,
+                            holder_ref: p_ref.0,
+                            proto_ref: first_proto.0,
+                            proto_epoch: self.proto_epoch,
+                        };
+                        let epoch = self.proto_epoch;
+                        let script = self.scripts[script_id].as_mut().expect("script registered");
+                        script.prop_ics[ic_idx].insert(entry);
+                        if prop.slot <= u16::MAX as u32 {
+                            script.fast_ics[ic_idx].insert_proto(
+                                epoch,
+                                shape_id,
+                                first_proto.0,
+                                p_ref.0,
+                                (crate::gc::FAST_IC_KIND_PROTO_DATA << 16) | prop.slot,
+                            );
+                        }
+                    } else if let Some(acc_ref) = pobj.slots[prop.slot as usize].as_accessor_ref()
+                        && let Some(getter_ref) = self.heap.get_accessor(acc_ref).0.as_object_ref()
+                        && let crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) =
+                            self.heap.get_object(getter_ref).kind
+                        && (cf.flags & crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK) == 0
+                    {
+                        let epoch = self.proto_epoch;
+                        self.scripts[script_id]
+                            .as_mut()
+                            .expect("script registered")
+                            .fast_ics[ic_idx]
+                            .insert_proto(
+                                epoch,
+                                shape_id,
+                                first_proto.0,
+                                getter_ref.0,
+                                crate::gc::FAST_IC_KIND_PROTO_GETTER << 16,
+                            );
+                    }
+                }
+                break;
+            }
+            cur = pobj.proto();
+        }
+    }
 }

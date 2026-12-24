@@ -212,6 +212,7 @@ pub(crate) fn spawn_worker_domain(req: WorkerSpawnRequest) -> Result<WorkerLaunc
         modules: ctx.modules.clone(),
         policy: &ctx.policy,
         fuel: ctx.fuel,
+        max_memory_pages: ctx.max_memory_pages,
         argv,
         exec_argv: ctx.exec_argv.clone(),
         cwd_override: worker_cwd,

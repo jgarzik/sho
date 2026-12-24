@@ -532,6 +532,7 @@ pub(super) fn call_function_symbol_native(
                 }
                 ab.detached = true;
                 ab.data = Vec::new();
+                rt.heap.sync_typed_array_views(r);
                 Ok(JsValue::UNDEFINED)
             } else {
                 rt.throw_type_error("$262.detachArrayBuffer requires a non-shared ArrayBuffer");

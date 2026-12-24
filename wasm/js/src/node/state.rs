@@ -5,8 +5,9 @@ use std::any::Any;
 use crate::ext::{AsyncContextSnapshot, HostState, HostTracer};
 use crate::fxhash::FxHashMap;
 use crate::host::{
-    GuestSqe, OP_PROC_INFO, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV, PROC_INFO_STDIO,
-    RING_EBUFFER_TOO_SMALL, RING_OK, host_clock_now_ms, host_ring_submit_one,
+    CLOCK_MONOTONIC_NS, GuestSqe, OP_PROC_INFO, PROC_INFO_ARGV, PROC_INFO_CWD, PROC_INFO_ENV,
+    PROC_INFO_STDIO, RING_EBUFFER_TOO_SMALL, RING_OK, host_clock_now_ms, host_clock_read_u64,
+    host_ring_submit_one,
 };
 use crate::node::codec::HttpAtomCache;
 use crate::node::event_loop::EventLoopState;
@@ -108,12 +109,16 @@ struct ProcessState {
     stderr_handle: u32,
     exit_code: Option<i32>,
     boot_ms: f64,
+    boot_mono_ns: u64,
 }
 
 impl ProcessState {
     fn new() -> Self {
         let cwd = query_proc_info_cwd().unwrap_or_else(|| "/".to_owned());
         let (stdin_handle, stdout_handle, stderr_handle) = query_proc_info_stdio();
+        let boot_ms = host_clock_now_ms();
+        let boot_mono_ns = host_clock_read_u64(CLOCK_MONOTONIC_NS)
+            .unwrap_or_else(|| (boot_ms.max(0) as u64).saturating_mul(1_000_000));
         Self {
             argv: Vec::new(),
             argv_loaded: false,
@@ -124,7 +129,8 @@ impl ProcessState {
             stdout_handle,
             stderr_handle,
             exit_code: None,
-            boot_ms: host_clock_now_ms() as f64,
+            boot_ms: boot_ms as f64,
+            boot_mono_ns,
         }
     }
 
@@ -317,6 +323,11 @@ impl NodeState {
     #[inline]
     pub(crate) fn boot_ms(&self) -> f64 {
         self.proc.boot_ms
+    }
+
+    #[inline]
+    pub(crate) fn boot_mono_ns(&self) -> u64 {
+        self.proc.boot_mono_ns
     }
 
     // ---- Reusable I/O buffer pools & shape/atom caches ----

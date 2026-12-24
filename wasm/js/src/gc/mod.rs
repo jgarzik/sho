@@ -24,8 +24,9 @@ pub use object::{
     AsyncFromSyncIterData, AsyncGenRequest, AsyncGenState, AsyncGeneratorData, BoundFnData,
     BuiltinIterator, COLLECTION_BUCKET_EMPTY, COLLECTION_BUCKET_TOMBSTONE, CompiledFnData,
     DataViewData, ENV_OFF_GC_BARRIER, ENV_OFF_SLOTS_PTR, ENV_SLOT_SHIFT, FAST_BUILTIN_INVALID,
-    FAST_IC_ENTRIES_BYTES, FAST_IC_ENTRY_STRIDE, FAST_IC_KIND_OWN_DATA, FAST_IC_KIND_PROTO_DATA,
-    FAST_IC_KIND_PROTO_GETTER, FAST_IC_OFF_HOLDER_REF, FAST_IC_OFF_PROTO_EPOCH,
+    FAST_IC_ENTRIES_BYTES, FAST_IC_ENTRY_STRIDE, FAST_IC_KIND_MODULE_GETTER, FAST_IC_KIND_OWN_DATA,
+    FAST_IC_KIND_PROTO_DATA, FAST_IC_KIND_PROTO_GETTER, FAST_IC_KIND_SET_TRANSITION,
+    FAST_IC_NS_RECEIVER_BIT, FAST_IC_OFF_HOLDER_REF, FAST_IC_OFF_PROTO_EPOCH,
     FAST_IC_OFF_PROTO_REF, FAST_IC_OFF_SHAPE, FAST_IC_OFF_SLOT_KIND, FAST_IC_SHAPE_PROTO_BIT,
     FAST_IC_STRIDE, FUNC_TAG_COMPILED, FinalizationCell, FinalizationRegistryData,
     GLOBAL_LEX_CELL_STRIDE, GLOBAL_LEX_CONST, GLOBAL_LEX_LET, GLOBAL_LEX_OFF_FLAGS,
@@ -33,20 +34,23 @@ pub use object::{
     GlobalLexCell, INLINE_PROP_SLOTS, IterKind, IteratorHelperData, IteratorHelperKind,
     IteratorHelperState, JsEnv, JsFunction, JsObject, MapData, OBJ_FLAGS_WRITABLE_ARRAY,
     OBJ_KIND_ARRAY, OBJ_KIND_FUNCTION, OBJ_KIND_MAP, OBJ_KIND_MAX_PROTO_CACHEABLE,
-    OBJ_KIND_PROMISE, OBJ_KIND_SET, OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_ELEM_KIND, OBJ_OFF_ARRAY_LEN,
-    OBJ_OFF_ARRAY_PTR, OBJ_OFF_FLAGS_U32, OBJ_OFF_FN_ENV_RAW, OBJ_OFF_FN_FAST_ARITY,
-    OBJ_OFF_FN_FAST_TABLE_SLOT, OBJ_OFF_FN_FLAGS, OBJ_OFF_FN_SCRIPT_ID, OBJ_OFF_FN_TABLE_SLOT,
-    OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_IS_PROTO,
-    OBJ_OFF_KIND_TAG, OBJ_OFF_PROTO_RAW, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR,
-    OBJ_OFF_SLOTS_INLINE, OBJ_SLOT_SHIFT, ObjectKind, PrivateKind, PrivateNameData, PrivateStorage,
-    PromiseAllElementData, PromiseCombinatorMode, PromiseData, PromiseFinallyThunkData,
-    PromiseReaction, PromiseState, PromiseTarget, PropSlots, ProxyData, RT_OFF_CALL_DEPTH,
-    RT_OFF_ENVS_PTR, RT_OFF_FAST_ARRAY_PROTO, RT_OFF_FAST_CALL_DISABLED, RT_OFF_FAST_MAP_PROTO,
+    OBJ_KIND_PROMISE, OBJ_KIND_SET, OBJ_KIND_TYPED_ARRAY, OBJ_OFF_ARRAY_CAP,
+    OBJ_OFF_ARRAY_ELEM_KIND, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_EXTENSIBLE,
+    OBJ_OFF_FLAGS_U32, OBJ_OFF_FN_ENV_RAW, OBJ_OFF_FN_FAST_ARITY, OBJ_OFF_FN_FAST_TABLE_SLOT,
+    OBJ_OFF_FN_FLAGS, OBJ_OFF_FN_SCRIPT_ID, OBJ_OFF_FN_TABLE_SLOT, OBJ_OFF_FROZEN_ELEMENTS,
+    OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_IS_PROTO, OBJ_OFF_KIND_TAG, OBJ_OFF_PROTO_RAW,
+    OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN,
+    OBJ_OFF_TA_DATA_PTR, OBJ_OFF_TA_KIND, OBJ_OFF_TA_LIVE_LEN, OBJ_SLOT_SHIFT, ObjectKind,
+    PrivateKind, PrivateNameData, PrivateStorage, PromiseAllElementData, PromiseCombinatorMode,
+    PromiseData, PromiseFinallyThunkData, PromiseReaction, PromiseState, PromiseTarget, PropSlots,
+    ProxyData, RT_OFF_CALL_DEPTH, RT_OFF_ENVS_PTR, RT_OFF_FAST_ARRAY_PROTO,
+    RT_OFF_FAST_CALL_DISABLED, RT_OFF_FAST_MAP_PROTO, RT_OFF_FAST_MATH_IMUL_FN,
     RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_PROMISE_PROTO, RT_OFF_FAST_SET_PROTO,
-    RT_OFF_FAST_STRING_VALID, RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR, RT_OFF_GLOBAL_OBJ,
-    RT_OFF_IC_TABLE_PTR, RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_STRINGS_PTR, RegExpData,
-    RegExpStringIterData, STR_OFF_IS_UTF16, STR_OFF_LEN, STR_OFF_PTR, STR_SLOT_SHIFT, SetData,
-    SharedArrayBufferData, SuspendKind, TypedArrayData, TypedArrayKind, WasmExportFnData, WeakKey,
+    RT_OFF_FAST_STRING_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR,
+    RT_OFF_GLOBAL_OBJ, RT_OFF_IC_TABLE_PTR, RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH,
+    RT_OFF_SCRIPT_FAST_OK_PTR, RT_OFF_STRINGS_PTR, RegExpData, RegExpStringIterData,
+    STR_OFF_IS_UTF16, STR_OFF_LEN, STR_OFF_PTR, STR_SLOT_SHIFT, SetData, SharedArrayBufferData,
+    SuspendKind, TypedArrayData, TypedArrayKind, WasmExportFnData, WeakKey,
 };
 pub use shape::{DICT_MODE_THRESHOLD, DictProps, PropertyAttrs, Shape, ShapeProp, ShapeTable};
 
@@ -256,6 +260,98 @@ impl Heap {
             .iter()
             .filter(|s| s.val.gc_live)
             .map(|s| &s.val)
+    }
+
+    fn compute_ta_cache(
+        buf_info: Option<(*mut u8, usize)>,
+        kind: TypedArrayKind,
+        byte_offset: usize,
+        length: usize,
+        auto_length: bool,
+    ) -> (*mut u8, u32) {
+        let Some((base_ptr, buf_len)) = buf_info else {
+            return (core::ptr::null_mut(), 0);
+        };
+        if byte_offset > buf_len {
+            return (core::ptr::null_mut(), 0);
+        }
+        let elem_size = kind.elem_size();
+        let live = if auto_length {
+            (buf_len - byte_offset) / elem_size
+        } else {
+            match length
+                .checked_mul(elem_size)
+                .and_then(|bl| byte_offset.checked_add(bl))
+            {
+                Some(end) if end <= buf_len => length,
+                _ => return (core::ptr::null_mut(), 0),
+            }
+        };
+        if live == 0 {
+            return (core::ptr::null_mut(), 0);
+        }
+        // SAFETY: `byte_offset < buf_len` because `live > 0` and `byte_offset + live * elem_size <= buf_len`.
+        let ptr = unsafe { base_ptr.add(byte_offset) };
+        (ptr, live as u32)
+    }
+
+    /// Builds an inline [`TypedArrayData`] with freshly synchronized cached
+    /// `(data_ptr, live_len)` from its backing buffer `buffer`.
+    pub fn make_typed_array_data(
+        &mut self,
+        buffer: GcRef,
+        kind: TypedArrayKind,
+        byte_offset: usize,
+        length: usize,
+        auto_length: bool,
+    ) -> TypedArrayData {
+        let buf_info = match &mut self.get_object_mut(buffer).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => {
+                Some((ab.data.as_mut_ptr(), ab.data.len()))
+            }
+            ObjectKind::SharedArrayBuffer(sab) => Some((sab.data.as_mut_ptr(), sab.data.len())),
+            _ => None,
+        };
+        let (data_ptr, live_len) =
+            Self::compute_ta_cache(buf_info, kind, byte_offset, length, auto_length);
+        TypedArrayData {
+            data_ptr,
+            live_len,
+            buffer,
+            byte_offset,
+            length,
+            kind,
+            auto_length,
+        }
+    }
+
+    /// Refreshes cached `(data_ptr, live_len)` on every live `TypedArray` view
+    /// backed by `buf_ref`. Must be called after every `ArrayBuffer` detach,
+    /// transfer, or resize and every `SharedArrayBuffer` grow.
+    pub fn sync_typed_array_views(&mut self, buf_ref: GcRef) {
+        let buf_info = match &mut self.get_object_mut(buf_ref).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => {
+                Some((ab.data.as_mut_ptr(), ab.data.len()))
+            }
+            ObjectKind::SharedArrayBuffer(sab) => Some((sab.data.as_mut_ptr(), sab.data.len())),
+            _ => None,
+        };
+        for slot in &mut self.objects.slots {
+            if slot.val.gc_live
+                && let ObjectKind::TypedArray(ta) = &mut slot.val.kind
+                && ta.buffer == buf_ref
+            {
+                let (ptr, len) = Self::compute_ta_cache(
+                    buf_info,
+                    ta.kind,
+                    ta.byte_offset,
+                    ta.length,
+                    ta.auto_length,
+                );
+                ta.data_ptr = ptr;
+                ta.live_len = len;
+            }
+        }
     }
 
     #[inline]
@@ -1895,62 +1991,9 @@ impl Drop for Heap {
 
 #[cfg(target_arch = "wasm32")]
 const _: () = {
-    use std::mem::{align_of, offset_of, size_of};
-    assert!(offset_of!(JsObject, shape) == OBJ_OFF_SHAPE as usize);
-    assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_IS_PROTO as usize);
-    assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FROZEN_ELEMENTS as usize);
-    assert!(
-        offset_of!(JsObject, slots) + offset_of!(PropSlots, heap_ptr)
-            == OBJ_OFF_SLOTS_HEAP_PTR as usize
-    );
-    assert!(
-        offset_of!(JsObject, slots) + offset_of!(PropSlots, inline)
-            == OBJ_OFF_SLOTS_INLINE as usize
-    );
-    assert!(offset_of!(JsObject, kind) == OBJ_OFF_KIND_TAG as usize);
-    // For `#[repr(C, u8)]`, the payload union starts at `align_of::<ObjectKind>()`.
-    assert!(align_of::<ObjectKind>() == 8);
-    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_ARRAY_PTR as usize);
-    assert!(offset_of!(JsArray, ptr) == 0);
-    assert!(offset_of!(JsArray, len) == 4);
-    assert!(offset_of!(JsArray, cap) == 8);
-    assert!(offset_of!(JsArray, elem_kind) == 12);
-    assert!(
-        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, len)
-            == OBJ_OFF_ARRAY_LEN as usize
-    );
-    assert!(
-        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, cap)
-            == OBJ_OFF_ARRAY_CAP as usize
-    );
-    assert!(
-        offset_of!(JsObject, kind) + align_of::<ObjectKind>() + offset_of!(JsArray, elem_kind)
-            == OBJ_OFF_ARRAY_ELEM_KIND as usize
-    );
-    assert!(offset_of!(JsObject, is_proto) == OBJ_OFF_FLAGS_U32 as usize);
-    assert!(offset_of!(JsObject, extensible) == OBJ_OFF_FLAGS_U32 as usize + 1);
-    assert!(offset_of!(JsObject, sealed_elements) == OBJ_OFF_FLAGS_U32 as usize + 2);
-    assert!(offset_of!(JsObject, frozen_elements) == OBJ_OFF_FLAGS_U32 as usize + 3);
-    assert!(align_of::<JsFunction>() == 8);
-    assert!(offset_of!(JsObject, kind) + align_of::<ObjectKind>() == OBJ_OFF_FUNC_TAG as usize);
-    let fn_base = offset_of!(JsObject, kind) + align_of::<ObjectKind>() + align_of::<JsFunction>();
-    assert!(fn_base + offset_of!(CompiledFnData, script_id) == OBJ_OFF_FN_SCRIPT_ID as usize);
-    assert!(fn_base + offset_of!(CompiledFnData, table_slot) == OBJ_OFF_FN_TABLE_SLOT as usize);
-    assert!(fn_base + offset_of!(CompiledFnData, env_raw) == OBJ_OFF_FN_ENV_RAW as usize);
-    assert!(
-        fn_base + offset_of!(CompiledFnData, fast_table_slot)
-            == OBJ_OFF_FN_FAST_TABLE_SLOT as usize
-    );
-    assert!(fn_base + offset_of!(CompiledFnData, fast_arity) == OBJ_OFF_FN_FAST_ARITY as usize);
-    assert!(fn_base + offset_of!(CompiledFnData, flags) == OBJ_OFF_FN_FLAGS as usize);
-    assert!(offset_of!(JsObject, proto_raw) == OBJ_OFF_PROTO_RAW as usize);
-    assert!(offset_of!(JsObject, gc_barrier) == OBJ_OFF_GC_BARRIER as usize);
-    assert!(size_of::<JsObject>() <= (1usize << OBJ_SLOT_SHIFT));
+    use std::mem::{offset_of, size_of};
     assert!(size_of::<ObjectArenaSlot>() == (1usize << OBJ_SLOT_SHIFT));
-    assert!(size_of::<JsEnv>() <= (1usize << ENV_SLOT_SHIFT));
     assert!(size_of::<EnvArenaSlot>() == (1usize << ENV_SLOT_SHIFT));
-    assert!(offset_of!(JsEnv, slots) + offset_of!(JsSlotVec, ptr) == ENV_OFF_SLOTS_PTR as usize);
-    assert!(offset_of!(JsEnv, gc_barrier) == ENV_OFF_GC_BARRIER as usize);
     assert!(offset_of!(Heap, objects) == 0);
     assert!(offset_of!(ObjectArena, fast_ptr) == 0);
     assert!(offset_of!(Heap, envs) == (RT_OFF_ENVS_PTR - RT_OFF_OBJECTS_PTR) as usize);

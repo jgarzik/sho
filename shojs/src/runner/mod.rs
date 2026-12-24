@@ -35,6 +35,7 @@ use self::wasi::{run_wasi_bytes, run_wasm_bytes};
 /// Shared execution options for CLI script, module, WASM, and REPL entrypoints.
 pub(crate) struct RunOptions<'a> {
     pub(crate) fuel: u64,
+    pub(crate) max_memory_pages: u32,
     pub(crate) workers: usize,
     pub(crate) policy: &'a SandboxPolicy,
     pub(crate) argv: Vec<String>,
@@ -148,6 +149,7 @@ pub(super) struct NodeDomainConfig<'a> {
     pub(super) modules: JsModules,
     pub(super) policy: &'a SandboxPolicy,
     pub(super) fuel: u64,
+    pub(super) max_memory_pages: u32,
     pub(super) argv: Vec<String>,
     pub(super) exec_argv: Vec<String>,
     pub(super) cwd_override: Option<String>,
@@ -333,6 +335,7 @@ impl NodeDomain {
             modules: cfg.modules.clone(),
             policy: cfg.policy.clone(),
             fuel: cfg.fuel,
+            max_memory_pages: cfg.max_memory_pages,
             exec_argv: cfg.exec_argv.clone(),
             conditions: cfg.conditions,
             active_workers: cfg.active_workers,
@@ -378,10 +381,10 @@ impl NodeDomain {
         spec.config = InstanceConfig {
             fuel_budget: cfg.fuel,
             background_osr: !cfg.no_osr,
-            // Node.js apps routinely allocate multi-tens-of-MiB buffers/JSON
-            // payloads (e.g. >16 MiB IPC messages) that exceed the 64 MiB
-            // micro-domain default; pages are demand-allocated on Linux.
-            max_memory_pages: 8192,
+            // Node.js apps and wasm2js bundles (e.g. libsodium-sumo) routinely
+            // allocate >64 MiB buffers; pages are demand-allocated on Linux and
+            // bounded by `--max-memory-mb` (default 1024 MiB = 16384 pages).
+            max_memory_pages: cfg.max_memory_pages,
             ..spec.config
         };
 
@@ -662,6 +665,7 @@ pub(crate) fn run_js_script(
         modules,
         policy: opts.policy,
         fuel: opts.fuel,
+        max_memory_pages: opts.max_memory_pages,
         argv: opts.argv,
         exec_argv: opts.exec_argv.to_vec(),
         cwd_override: None,

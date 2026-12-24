@@ -383,7 +383,7 @@ fn extract_buffer_source(rt: &mut Runtime, val: JsValue) -> JsResult<Vec<u8>> {
             Ok(ab.data[off..off + len].to_vec())
         }
         ObjectKind::TypedArray(ta) => {
-            let Some(live_len) = crate::typed_array::typed_array_live_len(&rt.heap, **ta) else {
+            let Some(live_len) = crate::typed_array::typed_array_live_len(&rt.heap, *ta) else {
                 rt.throw_type_error("Buffer view is detached or out of bounds");
                 return Err(JsThrow);
             };
@@ -1038,83 +1038,122 @@ fn try_alloc_zeroed_bytes(byte_len: usize) -> Option<Vec<u8>> {
     Some(v)
 }
 
-fn sync_single_memory_to_host(rt: &Runtime, mem_ref: GcRef) {
-    let (host_id, buf_ref) = match &rt.heap.get_object(mem_ref).kind {
-        ObjectKind::WasmMemory(m) => (m.host_id, m.buffer),
-        _ => return,
-    };
-    let Some(hid) = host_id else { return };
-    if let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(buf_ref).kind
+fn alloc_wasm_mem_bytes(
+    rt: &mut Runtime,
+    byte_len: usize,
+    root_mem: Option<GcRef>,
+) -> JsResult<Vec<u8>> {
+    if let Some(d) = try_alloc_zeroed_bytes(byte_len) {
+        return Ok(d);
+    }
+    if let Some(r) = root_mem {
+        let saved = rt.shadow.sp();
+        if rt.try_root_push(JsValue::from_object(r)).is_some() {
+            rt.gc_collect();
+            rt.shadow.pop_to(saved);
+        }
+    } else {
+        rt.gc_collect();
+    }
+    try_alloc_zeroed_bytes(byte_len).ok_or_else(|| {
+        rt.throw_range_error("WebAssembly.Memory buffer allocation failed");
+        JsThrow
+    })
+}
+
+fn alloc_wasm_ab(rt: &mut Runtime, data: Vec<u8>, wasm_memory: Option<GcRef>) -> GcRef {
+    let max_byte_length = data.len();
+    let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
+    ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
+        data,
+        max_byte_length,
+        resizable: false,
+        detached: false,
+        wasm_memory,
+    }));
+    rt.heap.alloc_object(ab)
+}
+
+fn read_host_mem_checked(rt: &mut Runtime, host_id: u32, dst: &mut [u8]) -> JsResult<()> {
+    if !dst.is_empty() && host_wasm_mem_read(host_id, 0, dst).is_err() {
+        rt.throw_range_error("WebAssembly.Memory host read sync failed");
+        return Err(JsThrow);
+    }
+    Ok(())
+}
+
+fn sync_single_memory_to_host_raw(rt: &Runtime, mem_ref: GcRef) -> Result<(), i32> {
+    if let ObjectKind::WasmMemory(m) = &rt.heap.get_object(mem_ref).kind
+        && let Some(hid) = m.host_id
+        && let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(m.buffer).kind
         && !ab.detached
         && !ab.data.is_empty()
     {
-        let _ = host_wasm_mem_write(hid, 0, &ab.data);
+        return host_wasm_mem_write(hid, 0, &ab.data);
     }
+    Ok(())
+}
+
+fn sync_single_memory_to_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()> {
+    sync_single_memory_to_host_raw(rt, mem_ref).map_err(|_| {
+        rt.throw_range_error("WebAssembly.Memory host write sync failed");
+        JsThrow
+    })
 }
 
 fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()> {
-    let (host_id, old_buf, old_pages) = match &rt.heap.get_object(mem_ref).kind {
-        ObjectKind::WasmMemory(m) => (m.host_id, m.buffer, m.pages),
-        _ => return Ok(()),
+    let ObjectKind::WasmMemory(m) = &rt.heap.get_object(mem_ref).kind else {
+        return Ok(());
     };
-    let Some(hid) = host_id else { return Ok(()) };
+    let (Some(hid), old_buf, old_pages) = (m.host_id, m.buffer, m.pages) else {
+        return Ok(());
+    };
     let Ok(cur_pages) = host_wasm_mem_size(hid) else {
         return Ok(());
     };
     let byte_len = (cur_pages as usize).saturating_mul(65536);
     if cur_pages != old_pages {
         if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind {
-            ab.detached = true;
-            ab.wasm_memory = None;
-            ab.data = Vec::new();
+            (ab.detached, ab.wasm_memory, ab.data) = (true, None, Vec::new());
         }
-        let mut data = match try_alloc_zeroed_bytes(byte_len) {
-            Some(d) => d,
-            None => {
-                let saved = rt.shadow.sp();
-                if rt.try_root_push(JsValue::from_object(mem_ref)).is_some() {
-                    rt.gc_collect();
-                    rt.shadow.pop_to(saved);
-                }
-                match try_alloc_zeroed_bytes(byte_len) {
-                    Some(d) => d,
-                    None => {
-                        rt.throw_range_error("WebAssembly.Memory buffer allocation failed");
-                        return Err(JsThrow);
-                    }
-                }
-            }
-        };
-        if byte_len > 0 {
-            let _ = host_wasm_mem_read(hid, 0, &mut data);
-        }
-        let mut new_ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-        new_ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
-            data,
-            max_byte_length: byte_len,
-            resizable: false,
-            detached: false,
-            wasm_memory: Some(mem_ref),
-        }));
-        let new_buf = rt.heap.alloc_object(new_ab);
+        rt.heap.sync_typed_array_views(old_buf);
+        let mut data = alloc_wasm_mem_bytes(rt, byte_len, Some(mem_ref))?;
+        read_host_mem_checked(rt, hid, &mut data)?;
+        let new_buf = alloc_wasm_ab(rt, data, Some(mem_ref));
         if let ObjectKind::WasmMemory(m) = &mut rt.heap.get_object_mut(mem_ref).kind {
-            m.pages = cur_pages;
-            m.buffer = new_buf;
+            (m.pages, m.buffer) = (cur_pages, new_buf);
         }
-    } else if byte_len > 0
-        && let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind
-        && !ab.detached
-        && ab.data.len() == byte_len
-    {
-        let _ = host_wasm_mem_read(hid, 0, &mut ab.data);
+    } else if byte_len > 0 {
+        let failed = match &mut rt.heap.get_object_mut(old_buf).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached && ab.data.len() == byte_len => {
+                host_wasm_mem_read(hid, 0, &mut ab.data).is_err()
+            }
+            _ => false,
+        };
+        if failed {
+            rt.throw_range_error("WebAssembly.Memory host read sync failed");
+            return Err(JsThrow);
+        }
     }
     Ok(())
 }
 
-fn sync_all_wasm_memories_to_host(rt: &Runtime) {
+fn flush_wasm_memories_best_effort(rt: &Runtime) {
     for &mem_ref in rt.wasm_host_memories.values() {
-        sync_single_memory_to_host(rt, mem_ref);
+        let _ = sync_single_memory_to_host_raw(rt, mem_ref);
     }
+}
+
+fn sync_all_wasm_memories_to_host(rt: &mut Runtime) -> JsResult<()> {
+    if rt
+        .wasm_host_memories
+        .values()
+        .any(|&r| sync_single_memory_to_host_raw(rt, r).is_err())
+    {
+        rt.throw_range_error("WebAssembly.Memory host write sync failed");
+        return Err(JsThrow);
+    }
+    Ok(())
 }
 
 fn sync_all_wasm_memories_from_host(rt: &mut Runtime) -> JsResult<()> {
@@ -1133,31 +1172,9 @@ fn wrap_host_memory(rt: &mut Runtime, host_id: u32, maximum: Option<u32>) -> JsR
     }
     let pages = host_wasm_mem_size(host_id).unwrap_or(0);
     let byte_len = (pages as usize).saturating_mul(65536);
-    let mut data = match try_alloc_zeroed_bytes(byte_len) {
-        Some(d) => d,
-        None => {
-            rt.gc_collect();
-            match try_alloc_zeroed_bytes(byte_len) {
-                Some(d) => d,
-                None => {
-                    rt.throw_range_error("WebAssembly.Memory buffer allocation failed");
-                    return Err(JsThrow);
-                }
-            }
-        }
-    };
-    if byte_len > 0 {
-        let _ = host_wasm_mem_read(host_id, 0, &mut data);
-    }
-    let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-    ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
-        data,
-        max_byte_length: byte_len,
-        resizable: false,
-        detached: false,
-        wasm_memory: None,
-    }));
-    let buf_ref = rt.heap.alloc_object(ab);
+    let mut data = alloc_wasm_mem_bytes(rt, byte_len, None)?;
+    read_host_mem_checked(rt, host_id, &mut data)?;
+    let buf_ref = alloc_wasm_ab(rt, data, None);
     let mut mem = JsObject::new_ordinary(Some(rt.intrinsics.wasm_memory_proto));
     mem.kind = ObjectKind::WasmMemory(Box::new(WasmMemoryData {
         host_id: Some(host_id),
@@ -1286,14 +1303,14 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
         Err(JsThrow) => {
             // Flush any JS memory writes made before throwing, then preserve
             // `rt.pending_exception` (including `throw undefined;`).
-            sync_all_wasm_memories_to_host(rt);
+            flush_wasm_memories_best_effort(rt);
             rt.wasm_import_threw = true;
             rt.shadow.pop_to(saved);
             return -1;
         }
     };
     if rt.try_root_push(ret_val).is_none() {
-        sync_all_wasm_memories_to_host(rt);
+        flush_wasm_memories_best_effort(rt);
         rt.shadow.pop_to(saved);
         return -1;
     }
@@ -1306,7 +1323,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
             let (iter, next_fn) = match rt.get_iterator(ret_val) {
                 Ok(pair) => pair,
                 Err(JsThrow) => {
-                    sync_all_wasm_memories_to_host(rt);
+                    flush_wasm_memories_best_effort(rt);
                     rt.wasm_import_threw = true;
                     rt.wasm_externref_pins.truncate(saved_pins);
                     rt.shadow.pop_to(saved);
@@ -1314,7 +1331,7 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
                 }
             };
             if rt.try_root_push(iter).is_none() || rt.try_root_push(next_fn).is_none() {
-                sync_all_wasm_memories_to_host(rt);
+                flush_wasm_memories_best_effort(rt);
                 rt.throw_range_error("Maximum call stack size exceeded");
                 rt.wasm_import_threw = true;
                 rt.wasm_externref_pins.truncate(saved_pins);
@@ -1364,13 +1381,17 @@ pub fn invoke_js_import_trampoline(cb_id: u32, buf_ptr: u32, buf_len: u32) -> i3
 
     // Flush JS memory writes AFTER result conversion (generators / `valueOf`
     // may write linear memory while producing results) and on error paths too.
-    sync_all_wasm_memories_to_host(rt);
-
     let Ok(host_rets) = encoded_rets else {
+        flush_wasm_memories_best_effort(rt);
         rt.wasm_import_threw = true;
         rt.wasm_externref_pins.truncate(saved_pins);
         return -1;
     };
+    if sync_all_wasm_memories_to_host(rt).is_err() {
+        rt.wasm_import_threw = true;
+        rt.wasm_externref_pins.truncate(saved_pins);
+        return -1;
+    }
     // Note: in-flight returned `externref` pins remain pinned until the outer
     // `call_wasm_export_fn` / `instantiate_wasm_module_obj` truncates
     // `wasm_externref_pins` once the host returns control.
@@ -1606,20 +1627,22 @@ fn instantiate_wasm_module_obj(
                 kind,
             });
         }
-        Ok(())
+        sync_all_wasm_memories_to_host(rt)
     })();
-    if let Err(e) = link_res {
-        for cb_id in added_cb_ids {
+    let cleanup_inst = |rt: &mut Runtime, cbs: &[u32], globals: &[u32]| {
+        for &cb_id in cbs {
             rt.wasm_import_callbacks.remove(&cb_id);
         }
-        for hid in temp_host_globals {
+        for &hid in globals {
             let _ = host_wasm_res_free(3, hid);
         }
+    };
+    if let Err(e) = link_res {
+        cleanup_inst(rt, &added_cb_ids, &temp_host_globals);
         rt.wasm_externref_pins.truncate(saved_pins);
         return Err(e);
     }
 
-    sync_all_wasm_memories_to_host(rt);
     let prev_threw = std::mem::replace(&mut rt.wasm_import_threw, false);
     let inst_res = {
         let _guard = ActiveWasmRtGuard::enter(rt);
@@ -1632,20 +1655,13 @@ fn instantiate_wasm_module_obj(
     let host_exports = match inst_res {
         Ok(exps) => {
             if let Err(e) = sync_res {
-                for cb_id in added_cb_ids {
-                    rt.wasm_import_callbacks.remove(&cb_id);
-                }
+                cleanup_inst(rt, &added_cb_ids, &[]);
                 return Err(e);
             }
             exps
         }
         Err(HostModuleCallError::Trap(code)) => {
-            for cb_id in added_cb_ids {
-                rt.wasm_import_callbacks.remove(&cb_id);
-            }
-            for hid in temp_host_globals {
-                let _ = host_wasm_res_free(3, hid);
-            }
+            cleanup_inst(rt, &added_cb_ids, &temp_host_globals);
             if import_threw {
                 return Err(JsThrow);
             }
@@ -1657,12 +1673,7 @@ fn instantiate_wasm_module_obj(
             ));
         }
         Err(HostModuleCallError::Ring(rc)) => {
-            for cb_id in added_cb_ids {
-                rt.wasm_import_callbacks.remove(&cb_id);
-            }
-            for hid in temp_host_globals {
-                let _ = host_wasm_res_free(3, hid);
-            }
+            cleanup_inst(rt, &added_cb_ids, &temp_host_globals);
             return Err(throw_wasm_error(
                 rt,
                 rt.intrinsics.wasm_link_error_proto,
@@ -2040,24 +2051,12 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         Some(m as u32)
     };
     let byte_len = (pages as usize).saturating_mul(65536);
-    if byte_len > 64 * 1024 * 1024 {
+    if byte_len > isize::MAX as usize {
         rt.throw_range_error("WebAssembly.Memory exceeds maximum allocation limit");
         return Err(JsThrow);
     }
     rt.maybe_gc();
-    let data = match try_alloc_zeroed_bytes(byte_len) {
-        Some(d) => d,
-        None => {
-            rt.gc_collect();
-            match try_alloc_zeroed_bytes(byte_len) {
-                Some(d) => d,
-                None => {
-                    rt.throw_range_error("Failed to allocate WebAssembly.Memory");
-                    return Err(JsThrow);
-                }
-            }
-        }
-    };
+    let data = alloc_wasm_mem_bytes(rt, byte_len, None)?;
     let host_res = match host_wasm_mem_new(pages, maximum) {
         Err(-4) => {
             rt.gc_collect();
@@ -2066,15 +2065,7 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         other => other,
     };
     let host_id = host_alloc_or_fallback(rt, host_res, "Failed to allocate WebAssembly.Memory")?;
-    let mut ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-    ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
-        data,
-        max_byte_length: byte_len,
-        resizable: false,
-        detached: false,
-        wasm_memory: None,
-    }));
-    let buf_ref = rt.heap.alloc_object(ab);
+    let buf_ref = alloc_wasm_ab(rt, data, None);
     let mut mem = JsObject::new_ordinary(Some(rt.intrinsics.wasm_memory_proto));
     mem.kind = ObjectKind::WasmMemory(Box::new(WasmMemoryData {
         host_id,
@@ -2129,36 +2120,36 @@ pub fn wasm_memory_grow(
     let target_pages = old_pages.saturating_add(delta);
     let target_bytes = (target_pages as usize).saturating_mul(65536);
     if delta > 0 {
-        let can_reserve =
-            if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind {
-                ab.data
-                    .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
-                    .is_ok()
-            } else {
-                true
-            };
+        let can_reserve = match &mut rt.heap.get_object_mut(old_buf).kind {
+            ObjectKind::ArrayBuffer(ab) => ab
+                .data
+                .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
+                .is_ok(),
+            _ => true,
+        };
         if !can_reserve {
             let saved = rt.shadow.sp();
             if rt.try_root_push(JsValue::from_object(r)).is_some() {
                 rt.gc_collect();
                 rt.shadow.pop_to(saved);
             }
-            let retry_ok =
-                if let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(old_buf).kind {
-                    ab.data
-                        .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
-                        .is_ok()
-                } else {
-                    true
-                };
+            let retry_ok = match &mut rt.heap.get_object_mut(old_buf).kind {
+                ObjectKind::ArrayBuffer(ab) => ab
+                    .data
+                    .try_reserve_exact(target_bytes.saturating_sub(ab.data.len()))
+                    .is_ok(),
+                _ => true,
+            };
             if !retry_ok {
                 rt.throw_range_error("WebAssembly.Memory.grow exceeds memory limit");
                 return Err(JsThrow);
             }
         }
+        // `try_reserve_exact` may have reallocated `old_buf`'s backing Vec.
+        rt.heap.sync_typed_array_views(old_buf);
     }
     let old_pages = if let Some(hid) = host_id {
-        sync_single_memory_to_host(rt, r);
+        sync_single_memory_to_host(rt, r)?;
         match host_wasm_mem_grow(hid, delta) {
             Ok(prev) => prev,
             Err(_) => {
@@ -2183,27 +2174,17 @@ pub fn wasm_memory_grow(
         }
         _ => Vec::new(),
     };
+    rt.heap.sync_typed_array_views(old_buf);
     let new_bytes = (new_pages as usize).saturating_mul(65536);
     if new_bytes > data.len() && data.try_reserve_exact(new_bytes - data.len()).is_err() {
         rt.throw_range_error("WebAssembly.Memory.grow exceeds memory limit");
         return Err(JsThrow);
     }
     data.resize(new_bytes, 0);
-    if let Some(hid) = host_id
-        && !data.is_empty()
-    {
-        let _ = host_wasm_mem_read(hid, 0, &mut data);
+    if let Some(hid) = host_id {
+        read_host_mem_checked(rt, hid, &mut data)?;
     }
-    let mut new_ab = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
-    let max_byte_length = data.len();
-    new_ab.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
-        data,
-        max_byte_length,
-        resizable: false,
-        detached: false,
-        wasm_memory: Some(r),
-    }));
-    let new_buf = rt.heap.alloc_object(new_ab);
+    let new_buf = alloc_wasm_ab(rt, data, Some(r));
     if let ObjectKind::WasmMemory(m) = &mut rt.heap.get_object_mut(r).kind {
         m.pages = new_pages;
         m.buffer = new_buf;
@@ -2787,7 +2768,10 @@ pub fn call_wasm_export_fn(
         }
     }
 
-    sync_all_wasm_memories_to_host(rt);
+    if let Err(e) = sync_all_wasm_memories_to_host(rt) {
+        rt.wasm_externref_pins.truncate(saved_pins);
+        return Err(e);
+    }
     let prev_threw = std::mem::replace(&mut rt.wasm_import_threw, false);
     let call_res = {
         let _guard = ActiveWasmRtGuard::enter(rt);

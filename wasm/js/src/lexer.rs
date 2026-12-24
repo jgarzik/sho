@@ -135,12 +135,7 @@ pub struct Token {
     pub end: u32,
 }
 
-pub fn tokenize(src: &str) -> CompileResult<Vec<Token>> {
-    let mut lexer = Lexer::new(src);
-    lexer.lex_all()
-}
-
-struct Lexer<'a> {
+pub struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -164,11 +159,26 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &'a str) -> Self {
+    pub fn new(src: &'a str) -> Self {
+        let bytes = src.as_bytes();
+        let mut pos = 0usize;
+        // Allow UTF-8 BOM at byte 0.
+        if src.starts_with('\u{FEFF}') {
+            pos += 3;
+        }
+        // Allow POSIX `#!` hashbang on line 1 (ECMA-262 HashbangComment).
+        if src[pos..].starts_with("#!") {
+            while let Some(&b) = bytes.get(pos) {
+                pos += 1;
+                if b == b'\n' || b == b'\r' {
+                    break;
+                }
+            }
+        }
         Self {
             src,
-            bytes: src.as_bytes(),
-            pos: 0,
+            bytes,
+            pos,
             template_brace_stack: Vec::new(),
             brace_depth: 0,
             allow_regexp: true,
@@ -203,86 +213,70 @@ impl<'a> Lexer<'a> {
         Some(ch)
     }
 
-    fn lex_all(&mut self) -> CompileResult<Vec<Token>> {
-        let mut tokens = Vec::with_capacity(self.src.len() / 4 + 8);
-        // Allow UTF-8 BOM at byte 0.
-        if self.src.starts_with('\u{FEFF}') {
-            self.pos += 3;
-        }
-        // Allow POSIX `#!` hashbang on line 1 (ECMA-262 HashbangComment).
-        if self.src[self.pos..].starts_with("#!") {
-            while let Some(b) = self.peek() {
+    /// Lexes and returns the next token on demand (streaming cursor, zero
+    /// upfront token-vector allocation).
+    pub fn next_token(&mut self) -> CompileResult<Token> {
+        let newline_before = self.skip_ws_and_comments()?;
+        let start = self.pos as u32;
+        let Some(b) = self.peek() else {
+            return Ok(Token {
+                kind: TokenKind::Eof,
+                newline_before,
+                escaped_ident: false,
+                start,
+                end: start,
+            });
+        };
+
+        let mut escaped_ident = false;
+        let kind = match b {
+            b'\'' | b'"' => self.lex_string(b)?,
+            b'`' => self.lex_template_chunk(true)?,
+            b'/' if self.allow_regexp => self.lex_regexp()?,
+            b'0'..=b'9' => self.lex_number()?,
+            b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) => self.lex_number()?,
+            b'{' => {
                 self.pos += 1;
-                if b == b'\n' || b == b'\r' {
-                    break;
+                self.brace_depth += 1;
+                let is_block = if let Some((p_depth, b_flag)) = self.pending_fn_class_stmt_brace
+                    && p_depth == self.paren_stack.len()
+                {
+                    self.pending_fn_class_stmt_brace = None;
+                    b_flag
+                } else {
+                    // `{` at statement start or immediately after `)` (method/block body) is a block.
+                    self.at_stmt_start || !self.allow_regexp
+                };
+                self.brace_stack.push(is_block);
+                TokenKind::LBrace
+            }
+            b'}' => {
+                if self.template_brace_stack.last().copied() == Some(self.brace_depth) {
+                    self.template_brace_stack.pop();
+                    self.brace_depth -= 1;
+                    self.lex_template_chunk(false)?
+                } else {
+                    self.pos += 1;
+                    self.brace_depth = self.brace_depth.saturating_sub(1);
+                    TokenKind::RBrace
                 }
             }
-        }
-
-        loop {
-            let newline_before = self.skip_ws_and_comments()?;
-            let start = self.pos as u32;
-            let Some(b) = self.peek() else {
-                tokens.push(Token {
-                    kind: TokenKind::Eof,
-                    newline_before,
-                    escaped_ident: false,
-                    start,
-                    end: start,
-                });
-                return Ok(tokens);
-            };
-
-            let mut escaped_ident = false;
-            let kind = match b {
-                b'\'' | b'"' => self.lex_string(b)?,
-                b'`' => self.lex_template_chunk(true)?,
-                b'/' if self.allow_regexp => self.lex_regexp()?,
-                b'0'..=b'9' => self.lex_number()?,
-                b'.' if self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) => self.lex_number()?,
-                b'{' => {
-                    self.pos += 1;
-                    self.brace_depth += 1;
-                    let is_block = if let Some((p_depth, b_flag)) = self.pending_fn_class_stmt_brace
-                        && p_depth == self.paren_stack.len()
-                    {
-                        self.pending_fn_class_stmt_brace = None;
-                        b_flag
-                    } else {
-                        // `{` at statement start or immediately after `)` (method/block body) is a block.
-                        self.at_stmt_start || !self.allow_regexp
-                    };
-                    self.brace_stack.push(is_block);
-                    TokenKind::LBrace
-                }
-                b'}' => {
-                    if self.template_brace_stack.last().copied() == Some(self.brace_depth) {
-                        self.template_brace_stack.pop();
-                        self.brace_depth -= 1;
-                        self.lex_template_chunk(false)?
-                    } else {
-                        self.pos += 1;
-                        self.brace_depth = self.brace_depth.saturating_sub(1);
-                        TokenKind::RBrace
-                    }
-                }
-                b'#' => self.lex_private_ident()?,
-                _ if is_ident_start_byte(b) || b == b'\\' || b >= 0x80 => {
-                    let (k, esc) = self.lex_ident_or_keyword()?;
-                    escaped_ident = esc;
-                    k
-                }
-                _ => self.lex_punct()?,
-            };
-            self.update_regexp_context(&kind, newline_before, escaped_ident);
-            tokens.push(Token {
-                kind,
-                newline_before,
-                escaped_ident,
-                start,
-                end: self.pos as u32,
-            });
-        }
+            b'#' => self.lex_private_ident()?,
+            _ if is_ident_start_byte(b) || b == b'\\' || b >= 0x80 => {
+                let (k, esc) = self.lex_ident_or_keyword()?;
+                escaped_ident = esc;
+                k
+            }
+            _ => self.lex_punct()?,
+        };
+        self.update_regexp_context(&kind, newline_before, escaped_ident);
+        Ok(Token {
+            kind,
+            newline_before,
+            escaped_ident,
+            start,
+            end: self.pos as u32,
+        })
     }
 
     fn lex_regexp(&mut self) -> CompileResult<TokenKind> {

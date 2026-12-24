@@ -50,7 +50,7 @@ pub(crate) static GLOBAL_ALLOC: slab_alloc::SmallSlabAlloc = slab_alloc::SmallSl
 #[cfg(test)]
 mod compiler_tests {
     use crate::compiler::compile_program_to_wasm;
-    use crate::parser::parse_program;
+    use crate::parser::{parse_module, parse_program};
     use crate::runtime::Runtime;
 
     fn compile_src(src: &str) -> Vec<u8> {
@@ -83,8 +83,21 @@ mod compiler_tests {
 
     #[test]
     fn parser_rejects_syntax_errors_and_excessive_nesting_cleanly() {
-        assert!(parse_program("'unterminated", false).is_err());
-        assert!(parse_program("/* unclosed", false).is_err());
+        let err_str = parse_program("let s = \"unterminated;", false).unwrap_err();
+        assert!(
+            err_str.message.contains("unterminated string"),
+            "got {err_str}"
+        );
+        let err_cmt = parse_program("/* unclosed", false).unwrap_err();
+        assert!(
+            err_cmt.message.contains("unterminated block comment"),
+            "got {err_cmt}"
+        );
+        let err_tail_cmt = parse_program("let x = 1; /* unclosed", false).unwrap_err();
+        assert!(
+            err_tail_cmt.message.contains("unterminated block comment"),
+            "got {err_tail_cmt}"
+        );
         assert!(parse_program("1 + * 2", false).is_err());
         assert!(parse_program("1 = 2", false).is_err());
         assert!(parse_program("break;", false).is_err());
@@ -92,18 +105,101 @@ mod compiler_tests {
         assert!(parse_program("return 1;", false).is_err());
         assert!(parse_program("const x;", false).is_err());
 
+        // Adversarial true syntactic nesting still fails cleanly with SyntaxError.
         let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
         assert!(parse_program(&deep_parens, false).is_err());
         let deep_blocks = format!("{}1{}", "{".repeat(200), "}".repeat(200));
         assert!(parse_program(&deep_blocks, false).is_err());
-        let deep_unary = format!("{}1", "!".repeat(300));
-        assert!(parse_program(&deep_unary, false).is_err());
-        let deep_assign = format!("{}1", "a=".repeat(300));
-        assert!(parse_program(&deep_assign, false).is_err());
-        let deep_ternary = format!("{}0{}", "1?".repeat(300), ":0".repeat(300));
-        assert!(parse_program(&deep_ternary, false).is_err());
-        let deep_arrow = format!("{}1", "x=>".repeat(300));
+        let deep_arrow = format!("{}1", "x=>".repeat(200));
         assert!(parse_program(&deep_arrow, false).is_err());
+        let deep_nested_cons_ternary = format!("{}0{}", "1?".repeat(200), ":0".repeat(200));
+        assert!(parse_program(&deep_nested_cons_ternary, false).is_err());
+
+        // Iterative parser paths (unary, assignment, chained alt ternary, else-if,
+        // binary, and realistic 60-deep nested expressions like wasm2js bundles)
+        // succeed in O(1) stack without hitting MAX_PARSE_DEPTH.
+        let deep_unary = format!("{}1", "!".repeat(300));
+        assert!(parse_program(&deep_unary, false).is_ok());
+        let deep_assign = format!("{}1", "a=".repeat(300));
+        assert!(parse_program(&deep_assign, false).is_ok());
+        let deep_alt_ternary = format!("{}0", "1?0:".repeat(300));
+        assert!(parse_program(&deep_alt_ternary, false).is_ok());
+        let mut bounded_else_if = String::from("if (x === 0) { y = 0; }");
+        for i in 1..100 {
+            bounded_else_if.push_str(&format!(" else if (x === {i}) {{ y = {i}; }}"));
+        }
+        assert!(parse_program(&bounded_else_if, false).is_ok());
+        let mut excessive_else_if = String::from("if (x === 0) { y = 0; }");
+        for i in 1..5000 {
+            excessive_else_if.push_str(&format!(" else if (x === {i}) {{ y = {i}; }}"));
+        }
+        let err_if = parse_program(&excessive_else_if, false).unwrap_err();
+        assert!(
+            err_if.message.contains("maximum nesting depth exceeded"),
+            "got {err_if}"
+        );
+        let nested_60 = format!("{}1{}", "(".repeat(60), ")".repeat(60));
+        assert!(parse_program(&nested_60, false).is_ok());
+    }
+
+    #[test]
+    fn tla_walker_handles_long_chains_and_large_tla_modules_compile() {
+        // Long left-nested binary and member/call chains must not overflow stack in `program_has_top_level_await`.
+        let mut sum_chain = String::from("export const s = p0");
+        for i in 1..5000 {
+            sum_chain.push_str(&format!(" + p{i}"));
+        }
+        sum_chain.push(';');
+        let prog_sum = parse_module(&sum_chain).expect("parse long sum module");
+        assert!(!crate::modules::program_has_top_level_await(&prog_sum.body));
+
+        let mut call_chain = String::from("export const c = x");
+        for _ in 0..5000 {
+            call_chain.push_str(".a()");
+        }
+        call_chain.push(';');
+        let prog_call = parse_module(&call_chain).expect("parse long call chain module");
+        assert!(!crate::modules::program_has_top_level_await(
+            &prog_call.body
+        ));
+
+        let sum_with_tla = format!("{sum_chain}\nexport const v = await p0;");
+        let prog_sum_tla = parse_module(&sum_with_tla).expect("parse long sum + tla");
+        assert!(crate::modules::program_has_top_level_await(
+            &prog_sum_tla.body
+        ));
+
+        // Large TLA module with >350 top-level `if` statements (>900 CFG blocks)
+        // and thousands of top-level calls must compile cleanly without hitting
+        // the old 900-block cap or exhausting shadow-stack slots.
+        let mut big_tla = String::from("let acc = 0;\n");
+        for i in 0..400 {
+            big_tla.push_str(&format!("if (acc === {i}) {{ acc = {}; }}\n", i + 1));
+        }
+        for _ in 0..2000 {
+            big_tla.push_str("acc = acc + 1;\n");
+        }
+        big_tla.push_str("export const done = await Promise.resolve(acc);\n");
+        let prog_big = parse_module(&big_tla).expect("parse large TLA module");
+        assert!(crate::modules::program_has_top_level_await(&prog_big.body));
+        let mut rt = Runtime::new();
+        let locals = vec![
+            crate::modules::ModuleLocalBinding {
+                name: "acc".to_owned(),
+                slot: 0,
+                is_const: false,
+                is_var: false,
+            },
+            crate::modules::ModuleLocalBinding {
+                name: "done".to_owned(),
+                slot: 1,
+                is_const: true,
+                is_var: false,
+            },
+        ];
+        let compiled = crate::compiler::compile_module_to_wasm(&mut rt, 0, &prog_big, &locals)
+            .expect("large TLA module must compile");
+        assert!(compiled.wasm.starts_with(b"\0asm"));
     }
 
     #[test]

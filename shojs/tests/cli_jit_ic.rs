@@ -1781,3 +1781,548 @@ fn large_script_exceeding_1mib_dynamic_wasm_compiles_and_runs() {
     // Each f_i returns (10 + 20 + 1 + 3 + i) = 34 + i; sum_{i=0..499} (34 + i) = 500*34 + 499*500/2 = 141750.
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "141750\n");
 }
+
+#[test]
+fn cross_script_getter_typed_array_and_namespace_ics() {
+    let dir = TempDir::new("shojs_ic_5b");
+
+    // Module A: exported class with getters (plain + closure-capturing + self-deleting)
+    // and live mutable ESM exports.
+    let mod_a = dir.path().join("mod_a.mjs");
+    fs::write(
+        &mod_a,
+        r#"
+export let count = 10;
+export function inc(delta) {
+  count += delta;
+  return count;
+}
+export function tag() { return "A"; }
+
+export function makeBoxClass(factor) {
+  return class Box {
+    constructor(x) { this._x = x; }
+    get val() { return this._x + 1; }
+    get scaled() { return this._x * factor; }
+  };
+}
+
+export class Volatile {
+  constructor(v) { this._v = v; }
+  get boom() {
+    if (this._v === 500) {
+      delete Volatile.prototype.boom;
+      // Allocate to exercise GC while getter is on the stack.
+      const trash = [];
+      for (let i = 0; i < 64; i++) trash.push({ i });
+      return trash.length + 1000;
+    }
+    return this._v;
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Module B: IDENTICAL export names (`count`, `inc`, `tag`) so namespace shape
+    // matches `mod_a.mjs` exactly — proves receiver-pinned namespace IC never aliases!
+    let mod_b = dir.path().join("mod_b.mjs");
+    fs::write(
+        &mod_b,
+        r#"
+export let count = 1000;
+export function inc(delta) {
+  count += delta * 2;
+  return count;
+}
+export function tag() { return "B"; }
+"#,
+    )
+    .unwrap();
+
+    let main = dir.path().join("main.mjs");
+    fs::write(
+        &main,
+        r#"
+import assert from "node:assert";
+import * as nsA from "./mod_a.mjs";
+import * as nsB from "./mod_b.mjs";
+import { makeBoxClass, Volatile } from "./mod_a.mjs";
+
+// 1. Cross-script prototype getters (no-env and closure-capturing).
+const Box = makeBoxClass(3);
+const box = new Box(7);
+let sumVal = 0;
+let sumScaled = 0;
+for (let i = 0; i < 4000; i++) {
+  sumVal += box.val;
+  sumScaled += box.scaled;
+}
+assert.strictEqual(sumVal, 4000 * 8);
+assert.strictEqual(sumScaled, 4000 * 21);
+
+// Self-deleting cross-script getter + GC safety.
+let vSum = 0;
+for (let i = 0; i < 600; i++) {
+  const v = new Volatile(i);
+  const r = v.boom;
+  vSum += r === undefined ? 0 : r;
+}
+// 0..499 sum = 124750, i=500 returns 1064, 501..599 returns undefined (deleted).
+assert.strictEqual(vSum, 124750 + 1064);
+
+// 2. TypedArray prototype method ICs + prototype mutation invalidation.
+const u8 = new Uint8Array([1, 2, 3, 4, 5, 6]);
+const i32 = new Int32Array([10, 20, 30, 40]);
+let taSum = 0;
+for (let i = 0; i < 2000; i++) {
+  const s1 = u8.subarray(1, 4);
+  const s2 = i32.subarray(1, 3);
+  taSum += s1[0] + s1.length + s2[0] + s2.length;
+}
+assert.strictEqual(taSum, 2000 * (2 + 3 + 20 + 2));
+
+const origSubarray = Object.getPrototypeOf(Uint8Array.prototype).subarray;
+Object.getPrototypeOf(Uint8Array.prototype).subarray = function() { return [99]; };
+assert.strictEqual(u8.subarray(0, 1)[0], 99);
+Object.getPrototypeOf(Uint8Array.prototype).subarray = origSubarray;
+assert.strictEqual(u8.subarray(2, 4)[0], 3);
+
+// 3. ESM namespace live-binding IC + polymorphic identical-shape namespaces
+//    + null-prototype ordinary object at the same callsite.
+function probeNs(obj, d) {
+  const before = obj.count;
+  const after = obj.inc(d);
+  return obj.tag() + ":" + before + "->" + after;
+}
+const nullObj = Object.create(null);
+nullObj.count = 5;
+nullObj.inc = (d) => { nullObj.count += d * 10; return nullObj.count; };
+nullObj.tag = () => "N";
+
+let lastA = "";
+let lastB = "";
+let lastN = "";
+for (let i = 0; i < 2000; i++) {
+  lastA = probeNs(nsA, 1);
+  lastB = probeNs(nsB, 1);
+  lastN = probeNs(nullObj, 1);
+}
+assert.strictEqual(lastA, "A:2009->2010");
+assert.strictEqual(lastB, "B:4998->5000");
+assert.strictEqual(lastN, "N:19995->20005");
+assert.strictEqual(nsA.count, 2010);
+assert.strictEqual(nsB.count, 5000);
+
+console.log("IC_5B_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[main.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "cross_script_getter_typed_array_and_namespace_ics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "IC_5B_OK\n");
+}
+
+#[test]
+fn constructor_fast_path_new_target_and_inline_set_transition_ics() {
+    let dir = TempDir::new("shojs_ic_6a1");
+    let script = dir.path().join("ctor_ic.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require("node:assert");
+
+// 1. new.target preservation when constructors call helpers without disabling fast_call.
+function plainHelper(x) { return x * 2 + 1; }
+function readsNewTarget() { return new.target; }
+function arrowNewTarget() { const f = () => new.target; return f(); }
+function evalNewTarget() { return eval("new.target"); }
+
+class Outer {
+  constructor(x) {
+    this.h = plainHelper(x);
+    this.nt1 = readsNewTarget();
+    this.nt2 = arrowNewTarget();
+    this.nt3 = evalNewTarget();
+    this.selfNt = new.target;
+  }
+}
+class Sub extends Outer {
+  constructor(x) { super(x); }
+}
+
+for (let i = 0; i < 2000; i++) {
+  const o = new Outer(i);
+  assert.strictEqual(o.h, i * 2 + 1);
+  assert.strictEqual(o.nt1, undefined);
+  assert.strictEqual(o.nt2, undefined);
+  assert.strictEqual(o.nt3, undefined);
+  assert.strictEqual(o.selfNt, Outer);
+}
+const s = new Sub(5);
+assert.strictEqual(s.h, 11);
+assert.strictEqual(s.nt1, undefined);
+assert.strictEqual(s.nt2, undefined);
+assert.strictEqual(s.nt3, undefined);
+assert.strictEqual(s.selfNt, Sub);
+
+// Direct `new Iterator()` inside a constructor must still throw TypeError.
+class CallsIterator {
+  constructor() {
+    let threw = false;
+    try { new Iterator(); } catch (e) { threw = e instanceof TypeError; }
+    this.threw = threw;
+  }
+}
+assert.strictEqual(new CallsIterator().threw, true);
+
+// 2. Inline shape-transition SET IC + prototype setter invalidation + tenured GC barrier.
+class Point4 {
+  constructor(a, b, c, d) {
+    this.a = a;
+    this.b = b;
+    this.c = c;
+    this.d = d;
+  }
+}
+let pSum = 0;
+for (let i = 0; i < 3000; i++) {
+  const p = new Point4(i, i + 1, i + 2, i + 3);
+  pSum += p.a + p.b + p.c + p.d;
+}
+assert.strictEqual(pSum, 3000 * 6 + 4 * (2999 * 3000 / 2));
+
+let setterHits = 0;
+Object.defineProperty(Point4.prototype, "b", {
+  set(v) { setterHits += v; },
+  configurable: true,
+});
+const p2 = new Point4(1, 42, 3, 4);
+assert.strictEqual(setterHits, 42);
+assert.strictEqual(Object.prototype.hasOwnProperty.call(p2, "b"), false);
+assert.strictEqual(p2.a, 1);
+assert.strictEqual(p2.c, 3);
+assert.strictEqual(p2.d, 4);
+delete Point4.prototype.b;
+
+// 3. Fast TypedArray creation, subarray, slice, and copyWithin.
+let taCheck = 0;
+for (let i = 0; i < 1000; i++) {
+  const a = new Uint8Array(8);
+  for (let j = 0; j < 8; j++) a[j] = (i + j) & 255;
+  const sub = a.subarray(2, 6);
+  const sl = a.slice(1, 5);
+  sl.copyWithin(0, 2, 4);
+  taCheck += sub[0] + sl[0];
+}
+assert.strictEqual(taCheck > 0, true);
+
+// Edge cases: negative bounds and non-int bounds.
+const base = new Int32Array([10, 20, 30, 40, 50]);
+assert.deepStrictEqual(Array.from(base.subarray(-3, -1)), [30, 40]);
+assert.deepStrictEqual(Array.from(base.slice(-2)), [40, 50]);
+assert.deepStrictEqual(Array.from(base.subarray("1", "4")), [20, 30, 40]);
+
+console.log("CTOR_IC_6A1_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "constructor_fast_path_new_target_and_inline_set_transition_ics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "CTOR_IC_6A1_OK\n");
+}
+
+#[test]
+fn inline_class_fields_shape_and_define_semantics() {
+    let dir = TempDir::new("shojs_ic_6a2");
+    let script = dir.path().join("class_fields.js");
+    fs::write(
+        &script,
+        r#"
+const assert = require("node:assert");
+
+// 1. 4-field pure-constant base class (inline WASM fast path + fast_reg ctor).
+class Fields4 {
+  a = 1;
+  b = -2;
+  c = true;
+  d = null;
+}
+let sum4 = 0;
+for (let i = 0; i < 3000; i++) {
+  const f = new Fields4();
+  sum4 += f.a + f.b;
+  if (i === 2999) {
+    assert.strictEqual(f.c, true);
+    assert.strictEqual(f.d, null);
+    assert.deepStrictEqual(Object.keys(f), ["a", "b", "c", "d"]);
+  }
+}
+assert.strictEqual(sum4, -3000);
+
+// 2. 4-field TypeScript-style class with constructor overwriting all 4 fields.
+class Slice {
+  buf;
+  off;
+  len;
+  cap;
+  constructor(buf, off, len, cap) {
+    this.buf = buf;
+    this.off = off;
+    this.len = len;
+    this.cap = cap;
+  }
+}
+for (let i = 0; i < 1000; i++) {
+  const s = new Slice("x", i, i + 1, i + 2);
+  assert.strictEqual(s.buf, "x");
+  assert.strictEqual(s.off, i);
+  assert.strictEqual(s.len, i + 1);
+  assert.strictEqual(s.cap, i + 2);
+}
+
+// 3. >4-field (8-field) base class with strings & primitives (`InitFieldsShape` bulk path).
+class Wide8 {
+  f0 = 0;
+  f1 = "hello";
+  f2;
+  f3 = false;
+  f4 = null;
+  f5 = 5;
+  f6 = "world";
+  f7 = -7;
+}
+for (let i = 0; i < 500; i++) {
+  const w = new Wide8();
+  assert.strictEqual(w.f0, 0);
+  assert.strictEqual(w.f1, "hello");
+  assert.strictEqual(w.f2, undefined);
+  assert.strictEqual(w.f3, false);
+  assert.strictEqual(w.f4, null);
+  assert.strictEqual(w.f5, 5);
+  assert.strictEqual(w.f6, "world");
+  assert.strictEqual(w.f7, -7);
+}
+assert.deepStrictEqual(Object.keys(new Wide8()), ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"]);
+
+// 4. [[DefineOwnProperty]] semantics: prototype setters MUST NOT be invoked by fields.
+let setterCalled = 0;
+class ShadowBase {
+  x = 10;
+  y = 20;
+}
+Object.defineProperty(ShadowBase.prototype, "x", {
+  set() { setterCalled++; },
+  configurable: true,
+});
+class ShadowSub extends ShadowBase {
+  z = 30;
+}
+Object.defineProperty(ShadowSub.prototype, "y", {
+  set() { setterCalled++; },
+  configurable: true,
+});
+const sb = new ShadowBase();
+assert.strictEqual(sb.x, 10);
+assert.strictEqual(sb.y, 20);
+const ss = new ShadowSub();
+assert.strictEqual(ss.x, 10);
+assert.strictEqual(ss.y, 20);
+assert.strictEqual(ss.z, 30);
+const rc = Reflect.construct(ShadowBase, [], ShadowSub);
+assert.strictEqual(rc.x, 10);
+assert.strictEqual(rc.y, 20);
+assert.strictEqual(Object.getPrototypeOf(rc), ShadowSub.prototype);
+assert.strictEqual(setterCalled, 0);
+
+// 5. Numeric index field key preserves array-index property order.
+class Indexed {
+  b = 2;
+  0 = "zero";
+  a = 1;
+}
+const idx = new Indexed();
+assert.strictEqual(idx[0], "zero");
+assert.deepStrictEqual(Object.keys(idx), ["0", "b", "a"]);
+
+// 6. Non-pure field referencing outer scope (not constructor param) + duplicate field key.
+const outerX = 99;
+class OuterScope {
+  a = outerX;
+  constructor(outerX) {
+    this.b = outerX;
+  }
+}
+const os = new OuterScope(7);
+assert.strictEqual(os.a, 99);
+assert.strictEqual(os.b, 7);
+
+class DupField {
+  x = 1;
+  x = 2;
+}
+assert.strictEqual(new DupField().x, 2);
+
+console.log("CLASS_FIELDS_6A2_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "inline_class_fields_shape_and_define_semantics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "CLASS_FIELDS_6A2_OK\n"
+    );
+}
+
+#[test]
+fn numeric_unboxing_buffer_proto_surrogate_fields_pow_and_require_esm_edge_cases() {
+    let dir = TempDir::new("shojs_edge_cases");
+
+    let sync_esm = dir.path().join("sync_await_prop.mjs");
+    fs::write(
+        &sync_esm,
+        r#"
+export const o = { await: 1, async m() { return await 2; } };
+"#,
+    )
+    .unwrap();
+
+    let async_heritage = dir.path().join("async_heritage.mjs");
+    fs::write(
+        &async_heritage,
+        r#"
+export class Sub extends (await Promise.resolve(class Base {})) {}
+"#,
+    )
+    .unwrap();
+
+    let script = dir.path().join("edge_cases.cjs");
+    fs::write(
+        &script,
+        r#"
+const assert = require("node:assert");
+
+// 1. Labeled-block conditional break must not unbox skipped `var` as 0.
+function labeledVar(skip) {
+  lbl: {
+    if (skip) break lbl;
+    var x = 42;
+  }
+  return x;
+}
+assert.strictEqual(labeledVar(true), undefined);
+assert.strictEqual(labeledVar(false), 42);
+
+// 2. Dynamic-bound loop with quadratic init & variable step must not wrap Int50.
+function bigStepLoop() {
+  let last = 0;
+  for (let s = 1 << 24; s <= 1 << 24; s++) {
+    for (let j = s * s; j < 562950000000000; j += s) {
+      last = j;
+      if (j > 562949953421312) break;
+    }
+  }
+  return last;
+}
+assert.strictEqual(bigStepLoop(), 562949970198528);
+
+// 3. Wide Add tree inside bitwise op must preserve IEEE-754 f64 rounding past 2^53.
+function wideAddBitOr() {
+  const b = 281474976710656; // 2^48
+  const p2 = b + b;
+  const p4 = p2 + p2;
+  const p8 = p4 + p4;
+  const p16 = p8 + p8;
+  const p32 = p16 + p16; // 2^53
+  return (p32 + 1) | 0;
+}
+assert.strictEqual(wideAddBitOr(), 0);
+
+// 4. Lone-surrogate class field key preserves exact UTF-16 code unit.
+class SurrogateField {
+  "\uD800" = 123;
+}
+const sf = new SurrogateField();
+assert.strictEqual(sf["\uD800"], 123);
+assert.strictEqual(sf["\uFFFD"], undefined);
+
+// 5. Prefix ++/-- on LHS of `**` is valid UpdateExpression; `-++x ** 2` is SyntaxError.
+let u = 2;
+assert.strictEqual(++u ** 2, 9);
+assert.strictEqual(--u ** 3, 8);
+assert.throws(() => new Function("let x = 2; return -++x ** 2;"), SyntaxError);
+
+// 6. Buffer.prototype length override invalidates inline TypedArray.length fast path.
+const buf = Buffer.from([1, 2, 3]);
+assert.strictEqual(buf.length, 3);
+const origDesc = Object.getOwnPropertyDescriptor(Buffer.prototype, "length");
+Object.defineProperty(Buffer.prototype, "length", {
+  get() { return 999; },
+  configurable: true,
+});
+assert.strictEqual(buf.length, 999);
+if (origDesc) {
+  Object.defineProperty(Buffer.prototype, "length", origDesc);
+} else {
+  delete Buffer.prototype.length;
+}
+assert.strictEqual(buf.length, 3);
+
+// 7. Deleting Math.imul and churning GC must never alias another function slot.
+const origImul = Math.imul;
+delete Math.imul;
+const trash = [];
+for (let i = 0; i < 4000; i++) trash.push({ i }, (a, b) => a + b);
+const addFn = (a, b) => a + b;
+assert.strictEqual(addFn(3, 4), 7);
+Math.imul = origImul;
+
+// 8. require(esm) uses parsed AST for top-level await detection.
+const syncMod = require("./sync_await_prop.mjs");
+assert.strictEqual(syncMod.o.await, 1);
+let asyncCode = null;
+try {
+  require("./async_heritage.mjs");
+} catch (e) {
+  asyncCode = e.code;
+}
+assert.strictEqual(asyncCode, "ERR_REQUIRE_ASYNC_MODULE");
+
+// 9. SharedArrayBuffer.prototype.slice saturates >32-bit bounds on wasm32.
+const sab = new SharedArrayBuffer(8);
+assert.strictEqual(sab.slice(2, 0x100000000).byteLength, 6);
+assert.strictEqual(sab.slice(0x100000000, 7).byteLength, 0);
+
+console.log("EDGE_CASES_OK");
+"#,
+    )
+    .unwrap();
+
+    let out = run_shojs(&[script.to_str().unwrap()], None);
+    assert!(
+        out.status.success(),
+        "numeric_unboxing_buffer_proto_surrogate_fields_pow_and_require_esm_edge_cases failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "EDGE_CASES_OK\n");
+}

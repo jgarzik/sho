@@ -99,6 +99,9 @@ impl Runtime {
             if let Some(m) = rec.meta_obj {
                 roots.push(GcRoot::Object(m));
             }
+            if let Some(p) = rec.eval_promise {
+                roots.push(GcRoot::Object(p));
+            }
             if let Some(err) = rec.error.as_gc_root() {
                 roots.push(err);
             }
@@ -110,6 +113,9 @@ impl Runtime {
         }
         for &r in self.realm_exports.iter().flatten() {
             roots.push(GcRoot::Object(r));
+        }
+        if self.fast_math_imul_fn != crate::gc::FAST_BUILTIN_INVALID {
+            roots.push(GcRoot::Object(GcRef(self.fast_math_imul_fn)));
         }
         if !self.wasm_externrefs.is_empty() {
             if let Ok(live_ids) = crate::host::host_wasm_externref_live_ids() {

@@ -316,8 +316,8 @@ pub struct Runtime {
     pub fast_math_valid: u32,
     /// Active JS call nesting depth (offset 20 = `RT_OFF_CALL_DEPTH` on `wasm32`).
     pub call_depth: u32,
-    /// Non-zero whenever any dynamic script is awaiting Tier-2 promotion OR a
-    /// constructor `new.target` frame is active (offset 24 = `RT_OFF_FAST_CALL_DISABLED`).
+    /// Non-zero whenever a constructor `new.target` frame is active
+    /// (offset 24 = `RT_OFF_FAST_CALL_DISABLED` on `wasm32`).
     pub fast_call_disabled: u32,
     /// Global object reference (offset 28 = `RT_OFF_GLOBAL_OBJ` on `wasm32`).
     pub global_obj: GcRef,
@@ -345,10 +345,21 @@ pub struct Runtime {
     /// `vm.runInContext`, offset 56 = `RT_OFF_GLOBAL_LEX_PTR`).
     pub global_lex_ptr: u32,
     /// Number of entries in `global_lex_cells` (`0` during `vm.runInContext`,
-    /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`, keeping `heap` 8-byte aligned at 64).
+    /// offset 60 = `RT_OFF_GLOBAL_LEX_LEN`).
     pub global_lex_len: u32,
-    /// Kept at offset 64 (`RT_OFF_OBJECTS_PTR` = 64, `RT_OFF_ENVS_PTR` = 96,
-    /// `RT_OFF_STRINGS_PTR` = 128) so inline property ICs, array ops, `JsEnv`,
+    /// Non-zero while `%TypedArray%.prototype`, typed-array prototypes, and
+    /// `Object.prototype` remain unmutated (offset 64 = `RT_OFF_FAST_TA_VALID`).
+    pub fast_ta_valid: u32,
+    /// GC-rooted `GcRef` ID of intrinsic `Math.imul` (`FAST_BUILTIN_INVALID`
+    /// before installation, offset 68 = `RT_OFF_FAST_MATH_IMUL_FN`).
+    pub fast_math_imul_fn: u32,
+    /// Raw `wasm32` pointer to `self.script_fast_ok.as_ptr()` (`1` iff script
+    /// is Tier-2 promoted or AOT; offset 72 = `RT_OFF_SCRIPT_FAST_OK_PTR`).
+    pub script_fast_ok_ptr: u32,
+    /// Alignment pad keeping `heap` 8-byte aligned at offset 80 on `wasm32`.
+    _rt_pad_76: u32,
+    /// Kept at offset 80 (`RT_OFF_OBJECTS_PTR` = 80, `RT_OFF_ENVS_PTR` = 112,
+    /// `RT_OFF_STRINGS_PTR` = 144) so inline property ICs, array ops, `JsEnv`,
     /// `String`, and `call_indirect` fast paths index GC arenas directly.
     pub heap: Heap,
     pub shapes: ShapeTable,
@@ -393,6 +404,9 @@ pub struct Runtime {
     /// Parallel `wasm32` pointer table (`script_id -> script.mono_ics.as_ptr() as u32`)
     /// mirrored into `Runtime::fast_ic_ptrs` for inline compiled JS IC prologues.
     pub script_ic_ptrs: Vec<u32>,
+    /// Per-script fast-call eligibility flags (`1` = Tier-2 promoted or AOT,
+    /// `0` = Tier-1 awaiting hotness/promotion), mirrored into `script_fast_ok_ptr`.
+    pub script_fast_ok: Vec<u8>,
     /// Number of currently loaded dynamic user scripts eligible for Tier-1 -> Cranelift Tier-2 promotion.
     pub unoptimized_scripts: u32,
     /// Number of leading `scripts` slots reserved for precompiled AOT bundles
@@ -402,6 +416,8 @@ pub struct Runtime {
     tier_up_sample: u32,
     /// Stack of `script_id`s currently executing on the call stack (pinned from GC unload).
     pub active_scripts: Vec<u32>,
+    /// O(1) active-frame reference counts indexed by `script_id`.
+    active_script_counts: Vec<u32>,
     /// Stack of active `new.target` values for non-arrow calls/constructions (GC-rooted).
     pub new_target_stack: Vec<JsValue>,
     /// Registered ES module source code keyed by canonical specifier.
@@ -537,6 +553,11 @@ const _: () = {
     );
     assert!(offset_of!(Runtime, global_lex_ptr) == crate::gc::RT_OFF_GLOBAL_LEX_PTR as usize);
     assert!(offset_of!(Runtime, global_lex_len) == crate::gc::RT_OFF_GLOBAL_LEX_LEN as usize);
+    assert!(offset_of!(Runtime, fast_ta_valid) == crate::gc::RT_OFF_FAST_TA_VALID as usize);
+    assert!(offset_of!(Runtime, fast_math_imul_fn) == crate::gc::RT_OFF_FAST_MATH_IMUL_FN as usize);
+    assert!(
+        offset_of!(Runtime, script_fast_ok_ptr) == crate::gc::RT_OFF_SCRIPT_FAST_OK_PTR as usize
+    );
     assert!(offset_of!(Runtime, heap) == crate::gc::RT_OFF_OBJECTS_PTR as usize);
     assert!(
         std::mem::size_of::<crate::gc::GlobalLexCell>()
@@ -913,6 +934,10 @@ impl Runtime {
             fast_promise_proto: crate::gc::FAST_BUILTIN_INVALID,
             global_lex_ptr: 0,
             global_lex_len: 0,
+            fast_ta_valid: 0,
+            fast_math_imul_fn: crate::gc::FAST_BUILTIN_INVALID,
+            script_fast_ok_ptr: 0,
+            _rt_pad_76: 0,
             heap,
             shapes,
             interner,
@@ -936,10 +961,12 @@ impl Runtime {
             lazy_parse_config: crate::parser::LazyParseConfig::DEFAULT,
             scripts: Vec::new(),
             script_ic_ptrs: Vec::new(),
+            script_fast_ok: Vec::new(),
             unoptimized_scripts: 0,
             reserved_aot_scripts: 0,
             tier_up_sample: 0,
             active_scripts: Vec::new(),
+            active_script_counts: Vec::new(),
             new_target_stack: Vec::new(),
             module_sources: HashMap::default(),
             module_records: HashMap::default(),
@@ -1199,6 +1226,17 @@ impl Runtime {
         id
     }
 
+    pub(crate) fn register_host_fn_dedup(&mut self, cb: HostFnCallback) -> HostFnId {
+        if let Some(idx) = self
+            .host_fns
+            .iter()
+            .position(|&f| std::ptr::fn_addr_eq(f, cb))
+        {
+            return HostFnId(idx as u32);
+        }
+        self.register_host_fn(cb)
+    }
+
     /// Allocates a JS function object invoking registered host function `fn_id`.
     pub fn alloc_host_fn(
         &mut self,
@@ -1383,14 +1421,42 @@ impl Runtime {
         if self.script_ic_ptrs.len() <= idx {
             self.script_ic_ptrs.resize(idx + 1, 0);
         }
+        if self.script_fast_ok.len() <= idx {
+            self.script_fast_ok.resize(idx + 1, 0);
+        }
         let ic_ptr = if script.fast_ics.is_empty() {
             0
         } else {
             script.fast_ics.as_ptr() as usize as u32
         };
+        let fast_ok = u8::from(script.hotness >= script.tier_up_threshold);
         self.scripts[idx] = Some(script);
         self.script_ic_ptrs[idx] = ic_ptr;
+        self.script_fast_ok[idx] = fast_ok;
         self.fast_ic_ptrs = self.script_ic_ptrs.as_ptr() as usize as u32;
+        self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize as u32;
+    }
+
+    /// Updates the per-script fast-call eligibility flag (`1` once Tier-2/AOT).
+    #[inline]
+    pub fn set_script_fast_ok(&mut self, script_id: u32, flag: u8) {
+        let idx = script_id as usize;
+        if idx >= self.script_fast_ok.len() {
+            self.script_fast_ok.resize(idx + 1, 0);
+            self.script_fast_ok_ptr = self.script_fast_ok.as_ptr() as usize as u32;
+        }
+        self.script_fast_ok[idx] = flag;
+    }
+
+    /// Returns `true` when `script_id` has completed/bypassed Tier-2 hotness
+    /// gating and may be invoked via direct register-ABI `call_indirect`.
+    #[inline]
+    pub fn is_script_fast_ok(&self, script_id: u32) -> bool {
+        self.script_fast_ok
+            .get(script_id as usize)
+            .copied()
+            .unwrap_or(0)
+            != 0
     }
 
     /// Clears `script_id` from `scripts` and zeroes its `script_ic_ptrs` entry.
@@ -1399,6 +1465,9 @@ impl Runtime {
         if idx < self.script_ic_ptrs.len() {
             self.script_ic_ptrs[idx] = 0;
         }
+        if idx < self.script_fast_ok.len() {
+            self.script_fast_ok[idx] = 0;
+        }
         self.scripts.get_mut(idx).and_then(Option::take)
     }
 
@@ -1406,7 +1475,37 @@ impl Runtime {
     #[inline]
     pub fn inc_unoptimized_scripts(&mut self) {
         self.unoptimized_scripts = self.unoptimized_scripts.saturating_add(1);
-        self.fast_call_disabled = self.fast_call_disabled.saturating_add(1);
+    }
+
+    /// Pushes `script_id` onto the active call stack with O(1) liveness count.
+    #[inline]
+    pub fn push_active_script(&mut self, script_id: u32) {
+        self.active_scripts.push(script_id);
+        let idx = script_id as usize;
+        if idx >= self.active_script_counts.len() {
+            self.active_script_counts.resize(idx + 1, 0);
+        }
+        self.active_script_counts[idx] += 1;
+    }
+
+    /// Pops the top `script_id` from the active call stack.
+    #[inline]
+    pub fn pop_active_script(&mut self) {
+        if let Some(script_id) = self.active_scripts.pop()
+            && let Some(c) = self.active_script_counts.get_mut(script_id as usize)
+        {
+            *c -= 1;
+        }
+    }
+
+    /// O(1) check whether `script_id` is currently active on the call stack.
+    #[inline]
+    pub fn is_script_active(&self, script_id: u32) -> bool {
+        self.active_script_counts
+            .get(script_id as usize)
+            .copied()
+            .unwrap_or(0)
+            != 0
     }
 
     /// Marks one dynamic script as promoted or unloaded.
@@ -1414,7 +1513,6 @@ impl Runtime {
     pub fn dec_unoptimized_scripts(&mut self) {
         if self.unoptimized_scripts > 0 {
             self.unoptimized_scripts -= 1;
-            self.fast_call_disabled = self.fast_call_disabled.saturating_sub(1);
         }
     }
 
@@ -1464,6 +1562,9 @@ impl Runtime {
                 *slot = None;
                 if idx < self.script_ic_ptrs.len() {
                     self.script_ic_ptrs[idx] = 0;
+                }
+                if idx < self.script_fast_ok.len() {
+                    self.script_fast_ok[idx] = 0;
                 }
             }
         }
@@ -1531,6 +1632,15 @@ impl Runtime {
         {
             self.fast_promise_proto = crate::gc::FAST_BUILTIN_INVALID;
         }
+        if self.fast_ta_valid != 0
+            && (obj_ref == self.intrinsics.typed_array_proto
+                || obj_ref == self.intrinsics.object_proto
+                || self.intrinsics.typed_array_protos.contains(&obj_ref)
+                || (self.heap.get_object(obj_ref).is_proto
+                    && (key.is_none() || key == Some(crate::intern::SYM_LENGTH))))
+        {
+            self.fast_ta_valid = 0;
+        }
     }
 
     /// Updates `obj_ref`'s prototype pointer, marks `proto` as a prototype, and
@@ -1539,6 +1649,12 @@ impl Runtime {
     #[inline]
     pub fn set_object_proto(&mut self, obj_ref: GcRef, proto: Option<GcRef>) {
         self.note_obj_mutated(obj_ref, None);
+        if matches!(
+            self.heap.get_object(obj_ref).kind,
+            ObjectKind::TypedArray(_)
+        ) {
+            self.fast_ta_valid = 0;
+        }
         let was_proto = self.heap.get_object(obj_ref).is_proto;
         if let Some(p) = proto {
             self.heap.get_object_mut(p).is_proto = true;
@@ -1667,6 +1783,9 @@ impl Runtime {
         if meta.has_direct_eval {
             flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
         }
+        if meta.uses_new_target {
+            flags |= crate::gc::CompiledFnData::FLAG_USES_NEW_TARGET;
+        }
         let (eff_script_id, eff_table_slot, eff_fast_slot, eff_fast_arity) =
             if meta.lazy_idx != u32::MAX {
                 let cached = self
@@ -1684,6 +1803,9 @@ impl Runtime {
                 if let Some(c) = cached {
                     if c.has_direct_eval {
                         flags |= crate::gc::CompiledFnData::FLAG_HAS_DIRECT_EVAL;
+                    }
+                    if c.uses_new_target {
+                        flags |= crate::gc::CompiledFnData::FLAG_USES_NEW_TARGET;
                     }
                     (
                         c.child_script_id,
@@ -1782,6 +1904,7 @@ impl Runtime {
             is_generator,
             is_async,
             has_direct_eval: false,
+            uses_new_target: false,
             lazy_idx: u32::MAX,
             name_sym,
             name_str,

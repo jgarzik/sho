@@ -522,8 +522,7 @@ pub(super) fn call_object_native(
                 if sym == SYM_LENGTH {
                     return Ok(JsValue::TRUE);
                 }
-                if let Some(ks) = rt.interner.try_get(sym)
-                    && let Some(idx) = crate::value::parse_array_index_str(ks)
+                if let Some(idx) = rt.interner.array_index(sym)
                     && idx < rt.heap.get_string(s_ref).utf16_len()
                 {
                     return Ok(JsValue::TRUE);
@@ -570,8 +569,7 @@ pub(super) fn call_object_native(
                     if sym == SYM_LENGTH {
                         return Ok(JsValue::FALSE);
                     }
-                    if let Some(ks) = rt.interner.try_get(sym)
-                        && let Some(idx) = crate::value::parse_array_index_str(ks)
+                    if let Some(idx) = rt.interner.array_index(sym)
                         && elems.get_val(idx).is_some_and(|v| !v.is_empty())
                     {
                         return Ok(JsValue::TRUE);
@@ -582,8 +580,7 @@ pub(super) fn call_object_native(
                 }
                 Ok(JsValue::FALSE)
             } else if let Some(s_ref) = this_arg.as_string_ref() {
-                if let Some(ks) = rt.interner.try_get(sym)
-                    && let Some(idx) = crate::value::parse_array_index_str(ks)
+                if let Some(idx) = rt.interner.array_index(sym)
                     && idx < rt.heap.get_string(s_ref).utf16_len()
                 {
                     return Ok(JsValue::TRUE);

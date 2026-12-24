@@ -7,10 +7,72 @@ use crate::ast::{
 use crate::error::{CompileError, CompileResult};
 use crate::fxhash::FxHashSet as HashSet;
 
-use super::capture::{collect_block_lex_names, collect_pattern_names};
-use super::{
-    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, CtrlTarget, FuncCompiler, P_RT, VarStorage,
+use super::capture::{
+    collect_block_lex_names, collect_captures_in_stmt, collect_pattern_names,
+    stmts_have_direct_eval,
 };
+use super::{
+    ABRUPT_NORMAL, ABRUPT_RETURN, ABRUPT_THROW, CtrlTarget, EnvVarInfo, FuncCompileFlags,
+    FuncCompiler, ModuleCompiler, P_ENV, P_RT, VarStorage,
+};
+use crate::wasm_emit::FuncBody;
+
+impl<'a> ModuleCompiler<'a> {
+    pub(super) fn compile_module_entry(
+        &mut self,
+        fn_idx: u32,
+        stmts: &[Stmt],
+        outer_envs: &[Vec<EnvVarInfo>],
+        is_async: bool,
+    ) -> CompileResult<FuncBody> {
+        let mut captured_names = HashSet::default();
+        let mut arrow_uses_this = false;
+        for s in stmts {
+            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
+        }
+        let has_direct_eval = stmts_have_direct_eval(stmts);
+        let mut fc = FuncCompiler::new(
+            self,
+            fn_idx,
+            FuncCompileFlags {
+                is_strict: true,
+                is_async,
+                is_async_module: is_async,
+                has_direct_eval,
+                ..FuncCompileFlags::default()
+            },
+            captured_names,
+            outer_envs.to_vec(),
+        );
+        fc.ret_tmp_slot = fc.alloc_slot();
+        if is_async {
+            fc.compile_async_module_body(stmts)?;
+            return fc.finish();
+        }
+        fc.body.local_get(P_ENV);
+        fc.body.local_set(fc.l_cur_env);
+        fc.body.i32_const(ABRUPT_NORMAL);
+        fc.body.local_set(fc.l_abrupt);
+        fc.body.block_void();
+        fc.wasm_depth += 1;
+        fc.targets.push(CtrlTarget::FuncExit {
+            wasm_depth: fc.wasm_depth,
+        });
+        for s in stmts {
+            fc.compile_stmt(s)?;
+        }
+        fc.body.end();
+        fc.wasm_depth -= 1;
+        fc.targets.pop();
+        fc.body.local_get(P_RT);
+        fc.body.local_get(fc.l_frame_base);
+        fc.body.i32_store(2, 0);
+        fc.body.local_get(fc.l_abrupt);
+        fc.body.i32_const(ABRUPT_THROW);
+        fc.body.i32_eq();
+        fc.finish()
+    }
+}
 
 impl<'a, 'b> FuncCompiler<'a, 'b> {
     // -----------------------------------------------------------------------
@@ -47,16 +109,52 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             Stmt::Block(stmts) => self.compile_block_stmts(stmts),
             Stmt::VarDecl { kind, decls } => self.compile_var_decl(*kind, decls),
             Stmt::If { test, cons, alt } => {
-                self.compile_cond_i32(test)?;
-                self.body.if_void();
-                self.wasm_depth += 1;
-                self.compile_stmt(cons)?;
-                if let Some(alt_stmt) = alt {
-                    self.body.else_op();
-                    self.compile_stmt(alt_stmt)?;
+                if matches!(alt.as_deref(), Some(Stmt::If { .. })) {
+                    self.body.block_void();
+                    self.wasm_depth += 1;
+                    let done_depth = self.wasm_depth;
+                    let mut cur_test = test;
+                    let mut cur_cons = cons;
+                    let mut cur_alt = alt;
+                    loop {
+                        self.compile_cond_i32(cur_test)?;
+                        self.body.if_void();
+                        self.wasm_depth += 1;
+                        self.compile_stmt(cur_cons)?;
+                        self.body.br(self.wasm_depth - done_depth);
+                        self.body.end();
+                        self.wasm_depth -= 1;
+                        match cur_alt.as_deref() {
+                            Some(Stmt::If {
+                                test: nt,
+                                cons: nc,
+                                alt: na,
+                            }) => {
+                                cur_test = nt;
+                                cur_cons = nc;
+                                cur_alt = na;
+                            }
+                            Some(final_alt) => {
+                                self.compile_stmt(final_alt)?;
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                    self.body.end();
+                    self.wasm_depth -= 1;
+                } else {
+                    self.compile_cond_i32(test)?;
+                    self.body.if_void();
+                    self.wasm_depth += 1;
+                    self.compile_stmt(cons)?;
+                    if let Some(alt_stmt) = alt {
+                        self.body.else_op();
+                        self.compile_stmt(alt_stmt)?;
+                    }
+                    self.body.end();
+                    self.wasm_depth -= 1;
                 }
-                self.body.end();
-                self.wasm_depth -= 1;
                 Ok(())
             }
             Stmt::While { test, body } => {

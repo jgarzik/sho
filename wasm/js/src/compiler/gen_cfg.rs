@@ -1,6 +1,8 @@
 //! Generator / async-function / async-generator flat-CFG state-machine lowering.
 
-use crate::ast::{BinOp, Expr, ForEachLeft, ForInit, Pattern, Stmt, SwitchCase, VarKind};
+use crate::ast::{
+    BinOp, ExportDefaultKind, Expr, ForEachLeft, ForInit, Pattern, Stmt, SwitchCase, VarKind,
+};
 use crate::error::{CompileError, CompileResult};
 use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::SuspendKind;
@@ -17,12 +19,45 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     pub(super) fn compile_gen_stmt_inner(&mut self, stmt: &Stmt) -> CompileResult<()> {
         match stmt {
-            Stmt::Empty
-            | Stmt::FuncDecl(_)
-            | Stmt::ImportDecl { .. }
-            | Stmt::ExportNamed { .. }
-            | Stmt::ExportDefault(_)
-            | Stmt::ExportAll { .. } => Ok(()),
+            Stmt::Empty | Stmt::FuncDecl(_) | Stmt::ImportDecl { .. } | Stmt::ExportAll { .. } => {
+                Ok(())
+            }
+            Stmt::ExportNamed { decl, .. } => {
+                if let Some(d) = decl {
+                    self.compile_stmt(d)?;
+                }
+                Ok(())
+            }
+            Stmt::ExportDefault(kind) => match kind.as_ref() {
+                ExportDefaultKind::Func(f) => {
+                    if f.name.is_some() {
+                        Ok(())
+                    } else {
+                        let tmp = self.alloc_slot();
+                        let env_snap = self.all_envs_snapshot();
+                        let child = self.mc.compile_nested_function(f, &env_snap, true, false)?;
+                        let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
+                        self.body.local_get(P_RT);
+                        self.body.i32_const(self.mc.script_id as i32);
+                        self.body.i32_const(child as i32);
+                        self.emit_closure_env_for(child);
+                        self.emit_abs_slot(tmp);
+                        self.body.call(f_mk);
+                        self.emit_var_init("*default*", tmp)
+                    }
+                }
+                ExportDefaultKind::Class(c) => {
+                    let tmp = self.alloc_slot();
+                    self.compile_class(c, tmp)?;
+                    let target = c.name.as_deref().unwrap_or("*default*");
+                    self.emit_var_init(target, tmp)
+                }
+                ExportDefaultKind::Expr(e) => {
+                    let tmp = self.alloc_slot();
+                    self.compile_expr(e, tmp)?;
+                    self.emit_var_init("*default*", tmp)
+                }
+            },
             Stmt::Expr(expr) => {
                 let dst = self.alloc_slot();
                 self.compile_expr(expr, dst)
@@ -1381,6 +1416,133 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.emit_gen_goto(outer_unwind);
         self.body.end();
         self.wasm_depth -= 1;
+    }
+
+    /// Compiles an ES module body containing top-level `await` as a flat-CFG
+    /// async state machine using the live module `JsEnv` (`P_ENV`).
+    pub(super) fn compile_async_module_body(&mut self, stmts: &[Stmt]) -> CompileResult<()> {
+        self.gen_this_slot = self.alloc_slot();
+        self.gen_abrupt_slot = self.alloc_slot();
+        self.gen_exit_pc = self.new_gen_block();
+        self.gen_targets.push(GenCtrlTarget::FuncExit {
+            exit_pc: self.gen_exit_pc,
+        });
+        let f_this = self.mc.import_rt(crate::rt_abi::RtFn::GenGetThis);
+        self.body.local_get(P_RT);
+        self.emit_p_this();
+        self.emit_abs_slot(self.gen_this_slot);
+        self.body.call(f_this);
+        self.emit_slot_i32_set_const(self.gen_abrupt_slot, ABRUPT_NORMAL);
+
+        let stmt_slot_mark = self.save_temps();
+        for s in stmts {
+            self.compile_stmt(s)?;
+            // Module bindings live in `P_ENV`, so no temp or inner-block frame
+            // slots remain live across top-level statement boundaries.
+            self.next_slot = stmt_slot_mark;
+        }
+
+        self.gen_targets.pop();
+        self.emit_store_undefined(self.ret_tmp_slot);
+        self.emit_gen_goto(self.gen_exit_pc);
+
+        self.switch_gen_block(self.gen_exit_pc);
+        let f_complete = self.mc.import_rt(crate::rt_abi::RtFn::GenComplete);
+        self.emit_slot_i32_get(self.gen_abrupt_slot);
+        self.body.i32_const(ABRUPT_THROW);
+        self.body.i32_eq();
+        self.body.if_void();
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_frame_base);
+        self.body.i32_store(2, 0);
+        self.body.i32_const(1);
+        self.body.return_op();
+        self.body.end();
+
+        self.body.local_get(P_RT);
+        self.emit_p_this();
+        self.emit_abs_slot(self.ret_tmp_slot);
+        self.body.call(f_complete);
+        self.body.local_get(P_RT);
+        self.body.local_get(self.l_frame_base);
+        self.body.i32_store(2, 0);
+        self.body.i32_const(0);
+        self.body.return_op();
+        Ok(())
+    }
+
+    pub(super) fn validate_gen_block_count(&self) -> CompileResult<()> {
+        const GEN_CHUNK_SIZE: usize = 256;
+        const MAX_GEN_BLOCKS: usize = GEN_CHUNK_SIZE * GEN_CHUNK_SIZE;
+        if self.gen_blocks.len() > MAX_GEN_BLOCKS {
+            let msg = if self.is_async_module {
+                "ES module with top-level await too complex"
+            } else {
+                "generator or async function too complex"
+            };
+            return Err(CompileError::syntax(msg.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Emits the state-machine `loop` + `br_table` dispatcher. Uses a flat
+    /// single-level `br_table` for up to 256 basic blocks and a two-level
+    /// 256x256 chunked `br_table` above that (supporting up to 65,536 basic
+    /// blocks while keeping WASM structured control nesting well below 1,024).
+    pub(super) fn emit_gen_dispatch_loop(&mut self) {
+        const CHUNK_SIZE: usize = 256;
+        let n = self.gen_blocks.len();
+        self.body.loop_void();
+        self.body.block_void(); // $step
+        if n <= CHUNK_SIZE {
+            for _ in 0..n {
+                self.body.block_void();
+            }
+            let targets: Vec<u32> = (0..n as u32).collect();
+            let default_target = (n - 1) as u32;
+            self.body.local_get(self.l_gen_pc);
+            self.body.br_table(&targets, default_target);
+            for (k, block_code) in self.gen_blocks.iter().enumerate() {
+                self.body.end(); // ends $b_k
+                self.body.block_void(); // $bb_k (depth 0 inside block_code)
+                self.body.append_raw(block_code);
+                self.body.end(); // ends $bb_k
+                self.body.br((n - 1 - k) as u32);
+            }
+        } else {
+            let num_chunks = n.div_ceil(CHUNK_SIZE);
+            for _ in 0..num_chunks {
+                self.body.block_void();
+            }
+            let chunk_targets: Vec<u32> = (0..num_chunks as u32).collect();
+            self.body.local_get(self.l_gen_pc);
+            self.body.i32_const(8);
+            self.body.i32_shr_u();
+            self.body.br_table(&chunk_targets, (num_chunks - 1) as u32);
+            for (c, chunk) in self.gen_blocks.chunks(CHUNK_SIZE).enumerate() {
+                self.body.end(); // ends $c_c
+                let m = chunk.len();
+                for _ in 0..m {
+                    self.body.block_void();
+                }
+                let inner_targets: Vec<u32> = (0..m as u32).collect();
+                self.body.local_get(self.l_gen_pc);
+                self.body.i32_const((CHUNK_SIZE - 1) as i32);
+                self.body.i32_and();
+                self.body.br_table(&inner_targets, (m - 1) as u32);
+                let outer_rem = num_chunks - 1 - c;
+                for (j, block_code) in chunk.iter().enumerate() {
+                    self.body.end(); // ends $b_j
+                    self.body.block_void(); // $bb_{c*256 + j}
+                    self.body.append_raw(block_code);
+                    self.body.end(); // ends $bb
+                    self.body.br((m - 1 - j + outer_rem) as u32);
+                }
+            }
+        }
+        self.body.end(); // ends $step
+        self.body.br(0); // back to $dispatch
+        self.body.end(); // ends $dispatch
     }
 
     pub(super) fn compile_await(&mut self, expr: &Expr, dst: u32) -> CompileResult<()> {

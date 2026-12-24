@@ -934,6 +934,8 @@ pub fn synthesize_evaluated_module_record(
             error: JsValue::UNDEFINED,
             script_id: None,
             entry_slot: None,
+            is_async: false,
+            eval_promise: None,
         },
     );
     Ok(())

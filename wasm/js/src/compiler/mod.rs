@@ -15,30 +15,35 @@ mod aot_meta;
 mod builtins_inline;
 mod capture;
 mod driver;
+mod elem_inline;
 mod fast_ops;
 mod gen_cfg;
 mod ic_emit;
+mod ic_poly;
 mod ir;
 mod ir_emit;
+mod math_inline;
 mod num_analysis;
 mod pattern;
 mod prop_cse;
 mod stmt;
 
 pub use aot_meta::{DecodedProgramMeta, decode_program_meta, encode_program_meta};
+#[cfg(test)]
+pub(crate) use driver::compile_module_to_wasm;
 pub use driver::{
-    compile_and_instantiate_module, delazify_function, eval_direct_source, eval_precompiled_script,
-    eval_script_source,
+    compile_and_instantiate_module, delazify_function, eval_cjs_wrapper_source, eval_direct_source,
+    eval_precompiled_script, eval_script_source,
 };
 
 use capture::{
-    analyze_fast_func, collect_block_lex_names, collect_captures_in_expr,
-    collect_captures_in_pattern, collect_captures_in_stmt, collect_hoisted_vars_in_stmts,
-    collect_mutated_idents, collect_pattern_names, expr_has_direct_eval, pattern_has_default,
-    pattern_has_direct_eval, stmts_have_direct_eval, stmts_reference_ident,
+    analyze_fast_func, collect_block_lex_names, collect_captures_in_pattern,
+    collect_captures_in_stmt, collect_hoisted_vars_in_stmts, collect_mutated_idents,
+    collect_pattern_names, pattern_has_default, pattern_has_direct_eval, stmts_have_direct_eval,
+    stmts_reference_ident,
 };
 
-use crate::ast::{ExportDefaultKind, Expr, FuncNode, Pattern, Program, PropKey, Stmt};
+use crate::ast::{ExportDefaultKind, FuncNode, Pattern, Program, Stmt};
 use crate::error::{CompileResult, syntax_err};
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::SuspendKind;
@@ -87,6 +92,7 @@ pub struct PendingFuncMeta {
     pub is_generator: bool,
     pub is_async: bool,
     pub has_direct_eval: bool,
+    pub uses_new_target: bool,
     /// True when the compiled function reads an enclosing `JsEnv` (directly,
     /// via direct `eval`, or via a nested closure). When false, `MakeClosure`
     /// passes `env_raw = u32::MAX` to avoid retaining outer envs and skip
@@ -177,6 +183,9 @@ pub(super) struct ModuleCompiler<'a> {
     binop_slow_fn: Option<usize>,
     get_elem_slow_fn: Option<usize>,
     set_elem_slow_fn: Option<usize>,
+    pub(super) ta_get_fn: Option<usize>,
+    pub(super) ta_set_fn: Option<usize>,
+    pub(super) num_to_i32_fn: Option<usize>,
     lazy_enter_fn: Option<usize>,
     pub(super) module_imports: Vec<String>,
     pub(super) module_ns_imports: Vec<String>,
@@ -203,37 +212,14 @@ impl<'a> ModuleCompiler<'a> {
             ],
             results: vec![WasmType::I32],
         });
-        let fast_reg_types = [
+        let fast_reg_types = [0usize, 1, 2, 3].map(|arity| {
+            let mut params = vec![WasmType::I32, WasmType::I32, WasmType::I64];
+            params.resize(3 + arity, WasmType::I64);
             wasm.intern_type(FuncSig {
-                params: vec![WasmType::I32, WasmType::I32, WasmType::I64],
+                params,
                 results: vec![WasmType::I64],
-            }),
-            wasm.intern_type(FuncSig {
-                params: vec![WasmType::I32, WasmType::I32, WasmType::I64, WasmType::I64],
-                results: vec![WasmType::I64],
-            }),
-            wasm.intern_type(FuncSig {
-                params: vec![
-                    WasmType::I32,
-                    WasmType::I32,
-                    WasmType::I64,
-                    WasmType::I64,
-                    WasmType::I64,
-                ],
-                results: vec![WasmType::I64],
-            }),
-            wasm.intern_type(FuncSig {
-                params: vec![
-                    WasmType::I32,
-                    WasmType::I32,
-                    WasmType::I64,
-                    WasmType::I64,
-                    WasmType::I64,
-                    WasmType::I64,
-                ],
-                results: vec![WasmType::I64],
-            }),
-        ];
+            })
+        });
         Self {
             rt,
             script_id,
@@ -259,6 +245,9 @@ impl<'a> ModuleCompiler<'a> {
             binop_slow_fn: None,
             get_elem_slow_fn: None,
             set_elem_slow_fn: None,
+            ta_get_fn: None,
+            ta_set_fn: None,
+            num_to_i32_fn: None,
             lazy_enter_fn: None,
             module_imports: Vec::new(),
             module_ns_imports: Vec::new(),
@@ -266,34 +255,13 @@ impl<'a> ModuleCompiler<'a> {
     }
 
     pub(super) fn finish(mut self) -> CompiledProgram {
-        if let Some(def_idx) = self.ic_get_poly_fn {
-            let body = self.build_ic_get_poly_body();
-            self.wasm.set_defined_func_body(def_idx, body);
-        }
-        if let Some(def_idx) = self.ic_set_poly_fn {
-            let body = self.build_ic_set_poly_body();
-            self.wasm.set_defined_func_body(def_idx, body);
-        }
-        if let Some(def_idx) = self.to_f64_slow_fn {
-            let body = self.build_to_f64_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
-        }
-        if let Some(def_idx) = self.binop_slow_fn {
-            let body = self.build_binop_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
-        }
-        if let Some(def_idx) = self.get_elem_slow_fn {
-            let body = self.build_get_elem_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
-        }
-        if let Some(def_idx) = self.set_elem_slow_fn {
-            let body = self.build_set_elem_slow_body();
-            self.wasm.set_defined_func_body(def_idx, body);
-        }
-        if let Some(def_idx) = self.lazy_enter_fn {
+        self.finish_ic_helpers();
+        self.finish_ta_helpers();
+        self.finish_math_helpers();
+        if let Some(d) = self.lazy_enter_fn {
             let f_overflow = self.import_rt(crate::rt_abi::RtFn::StackOverflow);
-            let body = ic_emit::build_lazy_enter_body(f_overflow);
-            self.wasm.set_defined_func_body(def_idx, body);
+            self.wasm
+                .set_defined_func_body(d, ic_emit::build_lazy_enter_body(f_overflow));
         }
         let num_exports = self.wasm.export_count();
         crate::slab_alloc::with_scratch_paused(|| CompiledProgram {
@@ -309,19 +277,6 @@ impl<'a> ModuleCompiler<'a> {
             env_metas: self.env_metas.clone(),
             prop_ic_count: self.prop_ic_count,
         })
-    }
-
-    pub(super) fn ensure_lazy_enter(&mut self) -> usize {
-        if let Some(idx) = self.lazy_enter_fn {
-            return idx;
-        }
-        let ty = self.wasm.intern_type(FuncSig {
-            params: vec![WasmType::I32, WasmType::I32],
-            results: vec![WasmType::I32],
-        });
-        let idx = self.wasm.reserve_defined_func(String::new(), ty);
-        self.lazy_enter_fn = Some(idx);
-        idx
     }
 
     pub(super) fn alloc_prop_ic(&mut self) -> u32 {
@@ -430,6 +385,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx,
@@ -473,6 +429,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx,
@@ -517,6 +474,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: false,
             is_async: false,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx: init_export_idx,
@@ -529,6 +487,7 @@ impl<'a> ModuleCompiler<'a> {
             .reserve_defined_func(format!("f{init_idx}"), self.js_fn_type);
 
         // f1: Module body evaluator (runs at evaluation time with `this = undefined`, `P_ENV = module.env`).
+        let has_tla = crate::modules::program_has_top_level_await(&prog.body);
         let entry_export_idx = self.wasm.export_count();
         let entry_idx = self.reserve_func(PendingFuncMeta {
             arity: 0,
@@ -536,8 +495,9 @@ impl<'a> ModuleCompiler<'a> {
             is_constructor: false,
             is_strict: true,
             is_generator: false,
-            is_async: false,
+            is_async: has_tla,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity: 0xFF,
             export_idx: entry_export_idx,
@@ -548,11 +508,9 @@ impl<'a> ModuleCompiler<'a> {
         let entry_slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{entry_idx}"), self.js_fn_type);
-
         let init_body = self.compile_module_init_funcs(init_idx, &prog.body, outer_envs)?;
         self.wasm.set_defined_func_body(init_slot_idx, init_body);
-
-        let entry_body = self.compile_module_entry(entry_idx, &prog.body, outer_envs)?;
+        let entry_body = self.compile_module_entry(entry_idx, &prog.body, outer_envs, has_tla)?;
         self.wasm.set_defined_func_body(entry_slot_idx, entry_body);
         Ok(())
     }
@@ -626,54 +584,6 @@ impl<'a> ModuleCompiler<'a> {
         fc.finish()
     }
 
-    fn compile_module_entry(
-        &mut self,
-        fn_idx: u32,
-        stmts: &[Stmt],
-        outer_envs: &[Vec<EnvVarInfo>],
-    ) -> CompileResult<FuncBody> {
-        let mut captured_names = HashSet::default();
-        let mut arrow_uses_this = false;
-        for s in stmts {
-            collect_captures_in_stmt(s, false, &mut captured_names, &mut arrow_uses_this);
-        }
-        let has_direct_eval = stmts_have_direct_eval(stmts);
-        let mut fc = FuncCompiler::new(
-            self,
-            fn_idx,
-            FuncCompileFlags {
-                is_strict: true,
-                has_direct_eval,
-                ..FuncCompileFlags::default()
-            },
-            captured_names,
-            outer_envs.to_vec(),
-        );
-        fc.ret_tmp_slot = fc.alloc_slot();
-        fc.body.local_get(P_ENV);
-        fc.body.local_set(fc.l_cur_env);
-        fc.body.i32_const(ABRUPT_NORMAL);
-        fc.body.local_set(fc.l_abrupt);
-        fc.body.block_void();
-        fc.wasm_depth += 1;
-        fc.targets.push(CtrlTarget::FuncExit {
-            wasm_depth: fc.wasm_depth,
-        });
-        for s in stmts {
-            fc.compile_stmt(s)?;
-        }
-        fc.body.end();
-        fc.wasm_depth -= 1;
-        fc.targets.pop();
-        fc.body.local_get(P_RT);
-        fc.body.local_get(fc.l_frame_base);
-        fc.body.i32_store(2, 0);
-        fc.body.local_get(fc.l_abrupt);
-        fc.body.i32_const(ABRUPT_THROW);
-        fc.body.i32_eq();
-        fc.finish()
-    }
-
     fn reserve_func(&mut self, meta: PendingFuncMeta) -> u32 {
         let idx = self.funcs.len() as u32;
         self.funcs.push(meta);
@@ -725,13 +635,14 @@ impl<'a> ModuleCompiler<'a> {
         if arrow_uses_this && !func.is_arrow {
             return None;
         }
-        let unboxed_locals = num_analysis::infer_local_numeric_kinds(
+        let unboxed = num_analysis::infer_local_numeric_kinds(
             &func.params,
             None,
             &func.body,
             &captured_names,
+            func.name.as_deref(),
         );
-        let analysis = analyze_fast_func(&func.body, &unboxed_locals);
+        let analysis = analyze_fast_func(&func.body, &unboxed);
         if analysis.uses_new_target_or_super {
             return None;
         }
@@ -760,6 +671,7 @@ impl<'a> ModuleCompiler<'a> {
             is_generator: func.is_generator,
             is_async: func.is_async,
             has_direct_eval: false,
+            uses_new_target: false,
             needs_outer_env: true,
             fast_arity,
             export_idx,
@@ -835,6 +747,34 @@ impl<'a> ModuleCompiler<'a> {
         disallow_fast_reg: bool,
         pre_reserved: Option<(u32, usize, usize, u8)>,
     ) -> CompileResult<u32> {
+        self.compile_nested_function_with_fields(
+            func,
+            outer_envs,
+            outer_direct_fns,
+            is_constructor,
+            is_fn_expr,
+            in_static_class_member,
+            base_ctor_init_fields,
+            disallow_fast_reg,
+            pre_reserved,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_nested_function_with_fields(
+        &mut self,
+        func: &FuncNode,
+        outer_envs: &[Vec<EnvVarInfo>],
+        outer_direct_fns: &HashMap<String, DirectFnInfo>,
+        is_constructor: bool,
+        is_fn_expr: bool,
+        in_static_class_member: bool,
+        base_ctor_init_fields: bool,
+        disallow_fast_reg: bool,
+        pre_reserved: Option<(u32, usize, usize, u8)>,
+        inline_pure_fields: Option<&[ir_emit::class::PureClassField]>,
+    ) -> CompileResult<u32> {
         // ECMA-262 ExpectedArgumentCount: count params before the first default initializer.
         let arity = func
             .params
@@ -855,6 +795,7 @@ impl<'a> ModuleCompiler<'a> {
                 is_generator: func.is_generator,
                 is_async: func.is_async,
                 has_direct_eval: lazy.has_direct_eval,
+                uses_new_target: false,
                 needs_outer_env: true,
                 fast_arity: 0xFF,
                 export_idx: u32::MAX,
@@ -927,6 +868,7 @@ impl<'a> ModuleCompiler<'a> {
                 is_generator: func.is_generator,
                 is_async: func.is_async,
                 has_direct_eval: false,
+                uses_new_target: false,
                 needs_outer_env: true,
                 fast_arity,
                 export_idx,
@@ -950,8 +892,8 @@ impl<'a> ModuleCompiler<'a> {
         };
 
         if let Some((fast_slot_idx, fast_arity, analysis)) = fast_info {
-            let is_leaf = !analysis.has_calls;
-            let fast_body = self.compile_function_body(
+            let is_leaf = !analysis.has_calls && inline_pure_fields.is_none();
+            let fast_body = self.compile_function_body_with_fields(
                 fn_idx,
                 &func.params,
                 None,
@@ -969,6 +911,7 @@ impl<'a> ModuleCompiler<'a> {
                 outer_envs,
                 outer_direct_fns,
                 Some((fast_arity, analysis)),
+                inline_pure_fields,
             )?;
             self.wasm.set_defined_func_body(fast_slot_idx, fast_body);
             let thunk = ic_emit::build_fast_abi_thunk(fast_slot_idx, fast_arity, is_leaf);
@@ -976,7 +919,7 @@ impl<'a> ModuleCompiler<'a> {
             return Ok(fn_idx);
         }
 
-        let body = self.compile_function_body(
+        let body = self.compile_function_body_with_fields(
             fn_idx,
             &func.params,
             func.rest.as_deref(),
@@ -998,151 +941,9 @@ impl<'a> ModuleCompiler<'a> {
             outer_envs,
             outer_direct_fns,
             None,
+            inline_pure_fields,
         )?;
         self.wasm.set_defined_func_body(abi_slot_idx, body);
-        Ok(fn_idx)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn compile_instance_init_function(
-        &mut self,
-        has_instance_brand: bool,
-        instance_fields: &[(Option<usize>, &PropKey, Option<&Expr>, bool)],
-        outer_envs: &[Vec<EnvVarInfo>],
-    ) -> CompileResult<u32> {
-        let export_idx = self.wasm.export_count();
-        let fn_idx = self.reserve_func(PendingFuncMeta {
-            arity: 0,
-            is_arrow: false,
-            is_constructor: false,
-            is_strict: true,
-            is_generator: false,
-            is_async: false,
-            has_direct_eval: false,
-            needs_outer_env: true,
-            fast_arity: 0xFF,
-            export_idx,
-            fast_export_idx: u32::MAX,
-            lazy_idx: u32::MAX,
-            name: String::new(),
-        });
-        let slot_idx = self
-            .wasm
-            .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
-
-        let mut captured_names = HashSet::default();
-        let mut arrow_uses_this = false;
-        for &(_, _, init, _) in instance_fields {
-            if let Some(expr) = init {
-                collect_captures_in_expr(expr, false, &mut captured_names, &mut arrow_uses_this);
-            }
-        }
-        if arrow_uses_this {
-            captured_names.insert("$this".to_owned());
-        }
-        let has_direct_eval = instance_fields
-            .iter()
-            .any(|&(_, _, init, _)| init.is_some_and(expr_has_direct_eval));
-        self.funcs[fn_idx as usize].has_direct_eval = has_direct_eval;
-
-        let mut fc = FuncCompiler::new(
-            self,
-            fn_idx,
-            FuncCompileFlags {
-                is_strict: true,
-                has_direct_eval,
-                ..FuncCompileFlags::default()
-            },
-            captured_names,
-            outer_envs.to_vec(),
-        );
-        fc.ret_tmp_slot = fc.alloc_slot();
-        fc.body.local_get(P_ENV);
-        fc.body.local_set(fc.l_cur_env);
-        fc.body.i32_const(ABRUPT_NORMAL);
-        fc.body.local_set(fc.l_abrupt);
-        fc.body.block_void();
-        fc.wasm_depth += 1;
-        fc.targets.push(CtrlTarget::FuncExit {
-            wasm_depth: fc.wasm_depth,
-        });
-
-        let mut env_vars = Vec::new();
-        if arrow_uses_this {
-            env_vars.push(("$this".to_owned(), false));
-        }
-        fc.push_scope_ex(env_vars, has_direct_eval, true);
-        if arrow_uses_this {
-            let tmp = fc.alloc_slot();
-            fc.emit_copy_this_to_rel(tmp);
-            fc.emit_var_init("$this", tmp)?;
-        }
-
-        let this_slot = fc.alloc_slot();
-        fc.emit_copy_this_to_rel(this_slot);
-
-        if has_instance_brand {
-            let brand_slot = fc.alloc_slot();
-            fc.emit_var_get("\0brand", brand_slot)?;
-            let f_brand = fc.mc.import_rt(crate::rt_abi::RtFn::PrivateBrandAdd);
-            fc.body.local_get(P_RT);
-            fc.emit_abs_slot(this_slot);
-            fc.emit_abs_slot(brand_slot);
-            fc.body.call(f_brand);
-            fc.emit_check_throw();
-        }
-
-        let key_slot = fc.alloc_slot();
-        let val_slot = fc.alloc_slot();
-        for &(fkey_idx, key, init, is_private) in instance_fields {
-            if let Some(expr) = init {
-                fc.compile_expr(expr, val_slot)?;
-            } else {
-                fc.emit_store_undefined(val_slot);
-            }
-            if is_private {
-                if let PropKey::Private(pname) = key {
-                    let pvar = format!("\0priv:{pname}");
-                    fc.emit_var_get(&pvar, key_slot)?;
-                    let f_add = fc.mc.import_rt(crate::rt_abi::RtFn::PrivateFieldAdd);
-                    fc.body.local_get(P_RT);
-                    fc.emit_abs_slot(this_slot);
-                    fc.emit_abs_slot(key_slot);
-                    fc.emit_abs_slot(val_slot);
-                    fc.body.call(f_add);
-                    fc.emit_check_throw();
-                }
-            } else {
-                if let Some(idx) = fkey_idx {
-                    let fvar = format!("\0fkey_{idx}");
-                    fc.emit_var_get(&fvar, key_slot)?;
-                } else {
-                    fc.compile_prop_key_to_slot(key, key_slot)?;
-                }
-                let f_def = fc.mc.import_rt(crate::rt_abi::RtFn::DefineDataProp);
-                fc.body.local_get(P_RT);
-                fc.emit_abs_slot(this_slot);
-                fc.emit_abs_slot(key_slot);
-                fc.emit_abs_slot(val_slot);
-                fc.body.call(f_def);
-                fc.emit_check_throw();
-            }
-        }
-
-        fc.emit_store_undefined(fc.ret_tmp_slot);
-        fc.pop_scope();
-        fc.body.end();
-        fc.wasm_depth -= 1;
-        fc.targets.pop();
-        fc.emit_copy_rel_to_ret(fc.ret_tmp_slot);
-        fc.body.local_get(P_RT);
-        fc.body.local_get(fc.l_frame_base);
-        fc.body.i32_store(2, 0);
-        fc.body.local_get(fc.l_abrupt);
-        fc.body.i32_const(ABRUPT_THROW);
-        fc.body.i32_eq();
-        let body = fc.finish()?;
-        self.wasm.set_defined_func_body(slot_idx, body);
         Ok(fn_idx)
     }
 
@@ -1153,11 +954,39 @@ impl<'a> ModuleCompiler<'a> {
         params: &[Pattern],
         rest: Option<&Pattern>,
         stmts: &[Stmt],
+        flags: FuncCompileFlags,
+        self_expr_name: Option<&str>,
+        outer_envs: &[Vec<EnvVarInfo>],
+        outer_direct_fns: &HashMap<String, DirectFnInfo>,
+        fast_reg: Option<(u8, capture::FastFuncAnalysis)>,
+    ) -> CompileResult<FuncBody> {
+        self.compile_function_body_with_fields(
+            fn_idx,
+            params,
+            rest,
+            stmts,
+            flags,
+            self_expr_name,
+            outer_envs,
+            outer_direct_fns,
+            fast_reg,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_function_body_with_fields(
+        &mut self,
+        fn_idx: u32,
+        params: &[Pattern],
+        rest: Option<&Pattern>,
+        stmts: &[Stmt],
         mut flags: FuncCompileFlags,
         self_expr_name: Option<&str>,
         outer_envs: &[Vec<EnvVarInfo>],
         outer_direct_fns: &HashMap<String, DirectFnInfo>,
         fast_reg: Option<(u8, capture::FastFuncAnalysis)>,
+        inline_pure_fields: Option<&[ir_emit::class::PureClassField]>,
     ) -> CompileResult<FuncBody> {
         crate::slab_alloc::with_scratch_checkpoint(|| {
             // Analyze names referenced inside nested functions to decide which
@@ -1181,20 +1010,28 @@ impl<'a> ModuleCompiler<'a> {
                 || rest.is_some_and(pattern_has_direct_eval)
                 || stmts_have_direct_eval(stmts);
             self.funcs[fn_idx as usize].has_direct_eval = flags.has_direct_eval;
+            self.funcs[fn_idx as usize].uses_new_target =
+                ir_emit::class::func_uses_new_target(params, rest, stmts);
             let uses_arguments = !flags.is_arrow
                 && !flags.is_script
                 && !flags.is_direct_eval
                 && (flags.has_direct_eval || stmts_reference_ident(stmts, "arguments"));
 
-            let unboxed_locals = if !flags.is_generator
+            let unboxed = if !flags.is_generator
                 && !flags.is_async
                 && !flags.has_direct_eval
                 && !flags.is_direct_eval
                 && !flags.is_script
             {
-                num_analysis::infer_local_numeric_kinds(params, rest, stmts, &captured_names)
+                num_analysis::infer_local_numeric_kinds(
+                    params,
+                    rest,
+                    stmts,
+                    &captured_names,
+                    self_expr_name,
+                )
             } else {
-                HashMap::default()
+                num_analysis::NumericAnalysis::default()
             };
             let mut fc = FuncCompiler::new_with_fast(
                 self,
@@ -1205,7 +1042,7 @@ impl<'a> ModuleCompiler<'a> {
                 outer_direct_fns.clone(),
                 fast_reg,
             );
-            fc.unboxed_locals = unboxed_locals;
+            fc.unboxed = unboxed;
 
             fc.compile_body(
                 params,
@@ -1214,6 +1051,7 @@ impl<'a> ModuleCompiler<'a> {
                 self_expr_name,
                 uses_arguments,
                 arrow_uses_this,
+                inline_pure_fields,
             )?;
             let needs_outer_env = fc.needs_outer_env;
             let body = crate::slab_alloc::with_scratch_paused(|| fc.finish())?;
@@ -1369,6 +1207,7 @@ struct FuncCompileFlags {
     is_arrow: bool,
     is_generator: bool,
     is_async: bool,
+    is_async_module: bool,
     in_static_class_member: bool,
     base_ctor_init_fields: bool,
 }
@@ -1384,6 +1223,7 @@ struct FuncCompiler<'a, 'b> {
     is_arrow: bool,
     is_generator: bool,
     is_async: bool,
+    is_async_module: bool,
     captured_names: HashSet<String>,
     /// Outer function `JsEnv` layers (index 0 = outermost, last = immediate parent `P_ENV`).
     outer_envs: Vec<Vec<EnvVarInfo>>,
@@ -1432,7 +1272,7 @@ struct FuncCompiler<'a, 'b> {
     /// Active loop-invariant and basic-block property-shape/slot caches keyed by `var_local`.
     prop_cse: HashMap<u32, prop_cse::CachedObjInfo>,
     /// Statically inferred unboxed numeric locals keyed by `VarDeclarator` AST pointer.
-    unboxed_locals: HashMap<usize, num_analysis::LocalNumKind>,
+    unboxed: num_analysis::NumericAnalysis,
 
     // Shadow-stack slot allocator (linear bump within function frame; peak size patched in prologue)
     next_slot: u32,
@@ -1576,6 +1416,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             is_arrow: flags.is_arrow,
             is_generator: flags.is_generator,
             is_async: flags.is_async,
+            is_async_module: flags.is_async_module,
             captured_names,
             outer_envs,
             outer_direct_fns,
@@ -1612,7 +1453,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             free_i64_locals: Vec::new(),
             free_f64_locals: Vec::new(),
             prop_cse: HashMap::default(),
-            unboxed_locals: HashMap::default(),
+            unboxed: num_analysis::NumericAnalysis::default(),
             next_slot: 0,
             max_slots: 0,
             ret_tmp_slot: 0,
@@ -1904,8 +1745,23 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.free_f64_locals.push(loc);
     }
 
-    /// Allocates an unboxed numeric local (`UnboxedInt`/`UnboxedF64`) when
-    /// proven safe by `num_analysis`, otherwise falls back to `alloc_local_var`.
+    fn alloc_unboxed_kind(
+        &mut self,
+        kind: num_analysis::LocalNumKind,
+        is_const: bool,
+    ) -> VarStorage {
+        match kind {
+            num_analysis::LocalNumKind::Int => VarStorage::UnboxedInt {
+                wasm_local: self.body.add_local(self.param_count, WasmType::I64),
+                is_const,
+            },
+            num_analysis::LocalNumKind::F64 => VarStorage::UnboxedF64 {
+                wasm_local: self.body.add_local(self.param_count, WasmType::F64),
+                is_const,
+            },
+        }
+    }
+
     pub(super) fn alloc_local_var_for_decl(
         &mut self,
         is_const: bool,
@@ -1913,24 +1769,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         decl_id_opt: Option<usize>,
     ) -> VarStorage {
         if let Some(id) = decl_id_opt
-            && let Some(&kind) = self.unboxed_locals.get(&id)
+            && let Some(&kind) = self.unboxed.locals.get(&id)
         {
-            return match kind {
-                num_analysis::LocalNumKind::Int => {
-                    let wasm_local = self.body.add_local(self.param_count, WasmType::I64);
-                    VarStorage::UnboxedInt {
-                        wasm_local,
-                        is_const,
-                    }
-                }
-                num_analysis::LocalNumKind::F64 => {
-                    let wasm_local = self.body.add_local(self.param_count, WasmType::F64);
-                    VarStorage::UnboxedF64 {
-                        wasm_local,
-                        is_const,
-                    }
-                }
-            };
+            return self.alloc_unboxed_kind(kind, is_const);
         }
         self.alloc_local_var(is_const, tdz)
     }
@@ -2963,6 +2804,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     // Function Body Prologue / Epilogue & Compilation
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_body(
         &mut self,
         params: &[Pattern],
@@ -2971,6 +2813,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self_expr_name: Option<&str>,
         uses_arguments: bool,
         arrow_uses_this: bool,
+        inline_pure_fields: Option<&[ir_emit::class::PureClassField]>,
     ) -> CompileResult<()> {
         // Reserve the prologue placeholder by compiling the body into `self.body`
         // and prepending the exact inline shadow-stack prologue in `finish()`.
@@ -3140,7 +2983,9 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         // Base class constructor: initialize instance fields & private brands on `this`
         // before parameter defaults and constructor body per ECMA-262 [[Construct]].
-        if self.base_ctor_init_fields && self.resolve_var("\0init_fields").is_some() {
+        if let Some(pure_fields) = inline_pure_fields {
+            self.emit_inline_pure_class_fields(pure_fields);
+        } else if self.base_ctor_init_fields && self.resolve_var("\0init_fields").is_some() {
             let init_fn_slot = self.alloc_slot();
             let this_copy = self.alloc_slot();
             let dummy_dst = self.alloc_slot();
@@ -3239,7 +3084,15 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                 }
                 let is_const =
                     self_expr_name == Some(n.as_str()) && !shadowed_by_param && self.is_strict;
-                let storage = self.alloc_local_var(is_const, is_tdz_param);
+                let storage = if !is_const
+                    && !is_tdz_param
+                    && !shadowed_by_param
+                    && let Some(&kind) = self.unboxed.vars.get(n)
+                {
+                    self.alloc_unboxed_kind(kind, false)
+                } else {
+                    self.alloc_local_var(is_const, is_tdz_param)
+                };
                 self.declare_in_current_scope(n.clone(), storage);
             }
         }
@@ -3668,10 +3521,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     fn finish_generator(mut self) -> CompileResult<FuncBody> {
         // Flush active basic block back into `self.gen_blocks`.
         self.body.swap_code(&mut self.gen_blocks[self.gen_cur_bb]);
-        let n = self.gen_blocks.len();
-        if n > 900 {
-            return Err(syntax_err("generator or async function too complex"));
-        }
+        self.validate_gen_block_count()?;
 
         let f_overflow = self.mc.import_rt(crate::rt_abi::RtFn::StackOverflow);
         let f_gen_enter = self.mc.import_rt(crate::rt_abi::RtFn::GenEnter);
@@ -3722,27 +3572,7 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         self.body.local_set(self.l_cur_env);
         self.body.end();
 
-        // Emit `loop $dispatch { block $step { block $b_{n-1} ... block $b_0 { br_table } end ... } end br 0 } end`.
-        self.body.loop_void();
-        self.body.block_void(); // $step
-        for _ in 0..n {
-            self.body.block_void();
-        }
-        let targets: Vec<u32> = (0..n as u32).collect();
-        let default_target = (n - 1) as u32;
-        self.body.local_get(self.l_gen_pc);
-        self.body.br_table(&targets, default_target);
-        for (k, block_code) in self.gen_blocks.iter().enumerate() {
-            self.body.end(); // ends $b_k
-            self.body.block_void(); // $bb_k (depth 0 inside block_code)
-            self.body.append_raw(block_code);
-            self.body.end(); // ends $bb_k
-            // Jump to end of $step -> loops to $dispatch.
-            self.body.br((n - 1 - k) as u32);
-        }
-        self.body.end(); // ends $step
-        self.body.br(0); // back to $dispatch
-        self.body.end(); // ends $dispatch
+        self.emit_gen_dispatch_loop();
         self.body.i32_const(0);
         Ok(self.body)
     }

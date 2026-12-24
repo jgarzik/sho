@@ -6,12 +6,13 @@
 //! fast baseline T1 emitter and `enter_jit`.
 
 mod bg;
+mod mem_bulk;
 mod opt;
 mod stubs;
 mod thunks;
 mod translate;
 
-pub(crate) use self::bg::{run_on_compiler_stack, submit_bg_compile};
+pub(crate) use self::bg::{run_on_compiler_stack, submit_bg_compile_prioritized};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -135,17 +136,16 @@ pub(crate) fn can_compile_with_cranelift(validated: &ValidatedModule) -> bool {
     true
 }
 
-/// Returns the process-wide cached x86-64-v3 Cranelift ISA configured for
-/// 100% PIC `opt_level=speed` emission with preserved frame pointers and no
-/// `probestack` (`SIGILL`/`SIGFPE` traps recover via sorted `TrapSite` tables).
-fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
-    static ISA: std::sync::OnceLock<OwnedTargetIsa> = std::sync::OnceLock::new();
-    if let Some(isa) = ISA.get() {
-        return Ok(isa.as_ref());
-    }
+/// Functions above this WASM instruction count use Cranelift `opt_level=none`
+/// (still full SSA + x86-64-v3 selection + regalloc2, 100% PIC) to avoid
+/// multi-second super-linear e-graph compilation on giant unrolled kernels
+/// (e.g. 600K+ instruction Keccak / BLAKE2b functions) starving worker threads.
+const LARGE_FUNC_FAST_OPT_INSTRS: usize = 32_768;
+
+fn build_x86_64_v3_isa(opt_level: &str) -> Result<OwnedTargetIsa, CompileError> {
     let mut flag_builder = settings::builder();
     for (k, v) in [
-        ("opt_level", "speed"),
+        ("opt_level", opt_level),
         ("is_pic", "true"),
         ("preserve_frame_pointers", "true"),
         ("enable_probestack", "false"),
@@ -170,10 +170,33 @@ fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
     isa_builder
         .enable("x86-64-v3")
         .map_err(|_| CompileError::LimitExceeded("cranelift x86-64-v3 preset"))?;
-    let built = isa_builder
+    isa_builder
         .finish(flags)
-        .map_err(|_| CompileError::LimitExceeded("cranelift isa finish"))?;
+        .map_err(|_| CompileError::LimitExceeded("cranelift isa finish"))
+}
+
+/// Returns the process-wide cached x86-64-v3 Cranelift ISA configured for
+/// 100% PIC `opt_level=speed` emission with preserved frame pointers and no
+/// `probestack` (`SIGILL`/`SIGFPE` traps recover via sorted `TrapSite` tables).
+fn cached_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
+    static ISA: std::sync::OnceLock<OwnedTargetIsa> = std::sync::OnceLock::new();
+    if let Some(isa) = ISA.get() {
+        return Ok(isa.as_ref());
+    }
+    let built = build_x86_64_v3_isa("speed")?;
     Ok(ISA.get_or_init(|| built).as_ref())
+}
+
+/// Returns the process-wide cached x86-64-v3 Cranelift ISA configured for
+/// 100% PIC `opt_level=none` emission for monolithic functions above
+/// [`LARGE_FUNC_FAST_OPT_INSTRS`].
+fn cached_fast_isa() -> Result<&'static dyn isa::TargetIsa, CompileError> {
+    static FAST_ISA: std::sync::OnceLock<OwnedTargetIsa> = std::sync::OnceLock::new();
+    if let Some(isa) = FAST_ISA.get() {
+        return Ok(isa.as_ref());
+    }
+    let built = build_x86_64_v3_isa("none")?;
+    Ok(FAST_ISA.get_or_init(|| built).as_ref())
 }
 
 enum RelocTargetId {
@@ -233,11 +256,15 @@ impl<'a> PicBuilder<'a> {
     }
 
     fn emit_clif_func(&mut self) -> Result<usize, CompileError> {
+        self.emit_clif_func_with_isa(self.isa)
+    }
+
+    fn emit_clif_func_with_isa(&mut self, isa: &dyn isa::TargetIsa) -> Result<usize, CompileError> {
         align_code(&mut self.code, 16);
         let base_off = self.code.len();
         let _ = self
             .ctx
-            .compile(self.isa, &mut self.ctrl_plane)
+            .compile(isa, &mut self.ctrl_plane)
             .map_err(|_| CompileError::LimitExceeded("cranelift function compilation failed"))?;
         let compiled = self
             .ctx
@@ -348,8 +375,9 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
     }
 
     let opt_info = ModuleOptInfo::analyze(validated);
-    for local_idx in 0..num_local {
+    for (local_idx, code_body) in module.codes.iter().enumerate() {
         let func_idx = num_imported + local_idx;
+        let body_instrs = code_body.body.len();
         pb.ctx.func = translate_function(
             validated,
             &opt_info,
@@ -358,7 +386,12 @@ pub(crate) fn compile_to_pic_cranelift_unchecked(
             &mut fb_ctx,
             frontend_config,
         );
-        clif_body_offsets[func_idx] = pb.emit_clif_func()?;
+        let fn_isa = if body_instrs > LARGE_FUNC_FAST_OPT_INSTRS {
+            cached_fast_isa()?
+        } else {
+            isa
+        };
+        clif_body_offsets[func_idx] = pb.emit_clif_func_with_isa(fn_isa)?;
     }
 
     // 3. Emit T1-ABI entry points (`func_offsets`) and `clif_deltas`:
@@ -679,7 +712,16 @@ pub(crate) fn compile_osr_entry(
     }
 
     pb.ctx.func = osr_func;
-    let osr_entry_off = pb.emit_clif_func()?;
+    let body_instrs = (func_idx as usize)
+        .checked_sub(num_imported)
+        .and_then(|li| validated.module().codes.get(li))
+        .map_or(0, |b| b.body.len());
+    let osr_isa = if body_instrs > LARGE_FUNC_FAST_OPT_INSTRS {
+        cached_fast_isa()?
+    } else {
+        isa
+    };
+    let osr_entry_off = pb.emit_clif_func_with_isa(osr_isa)?;
 
     let ft = validated.func_type(func_idx);
     pb.ctx.func = build_osr_bridge_ir(ft, &mut fb_ctx, frontend_config);

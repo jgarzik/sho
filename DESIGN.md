@@ -469,11 +469,15 @@ sharing wire contracts from a single source of truth:
   - **Value model, allocator, and GC (`gc/`, `runtime/gc_driver.rs`):** 64-bit
     NaN-boxed `JsValue` ABI (`f64`, `Int50`, WTF-16 strings, `BigInt`), dense
     typed GC arenas, hashed hidden-class shapes with dictionary-mode fallback,
-    dense unboxed `i32`/`f64` arrays, small-object slab allocator with 512 KiB
-    compiler scratch bump arena, RAII `ShadowScope` / `GcInhibitGuard` rooting,
-    and a two-generation Young/Old tracing GC with compiled inline write
-    barriers, remembered sets, and ephemeron `WeakMap`/`WeakSet`, `WeakRef`,
-    and `FinalizationRegistry`.
+    dense unboxed `i32`/`f64` arrays, unboxed inline `TypedArrayData` headers
+    with cached `(data_ptr, live_len)` synced on buffer detach/resize,
+    O(1) interned canonical array-index caching, small-object slab allocator
+    with 2 MiB compiler scratch bump arena, fallible `ArrayBuffer`/
+    `WebAssembly.Memory` allocation bounded by `Store::max_memory_pages`
+    (`shojs` default 1 GiB + `--max-memory-mb`), RAII `ShadowScope` /
+    `GcInhibitGuard` rooting, and a two-generation Young/Old tracing GC with
+    compiled inline write barriers, remembered sets, and ephemeron
+    `WeakMap`/`WeakSet`, `WeakRef`, and `FinalizationRegistry`.
   - **Host extension interface (`ext.rs`) and opt-in Node host (`node/`):**
     Core JS runtime and compiler hold zero `crate::node` references,
     communicating with optional host layers strictly through
@@ -482,20 +486,30 @@ sharing wire contracts from a single source of truth:
     (`AsyncContextSnapshot`, propagated across Promises, microtasks, timers,
     and host async continuations); Node globals, declarative `node/manifest.rs`
     bundles, and `node/*` modules remain inactive for pure ECMA-262 embedders.
-  - **Tier-0 bytecode VM and compiler (`vm/`, `compiler/`):** Selective Tier-0
-    stack bytecode VM for cold scripts, direct `eval`, and lazy functions with
-    automatic hotness promotion to compiled WASM; single-parser `PreParser`
-    lazy compilation, compile-time `RtFn` import table (`rt_abi.rs`), typed
-    `CompileError` (`error.rs`), flat-arena typed expression IR (`ir.rs`)
-    lowering every `ast::Expr` exhaustively into a single `ValRepr`-polymorphic
-    WASM emitter
-    (`ir_emit/{mod,assign,cold,class}.rs`, including direct `ValRepr::Slot`
-    destination mode, iterative postfix-chain flattening, and suspendable
-    generator/async CFG lowering), loop-invariant property-shape CSE,
-    monomorphic and unrolled out-of-line 4-way polymorphic property ICs,
-    stateless closure outer-env elision, outlined cold-path stubs, fast
-    register-ABI entry points, and background Tier-2 Cranelift + mid-loop OSR
-    promotion.
+  - **Parser, Tier-0 VM, and compiler (`parser/`, `vm/`, `compiler/`):**
+    Streaming on-demand lexer feeding an iterative Pratt/statement parser
+    (`parser/{mod,stmt,expr,validate}.rs`, `MAX_PARSE_DEPTH = 128` true-nesting
+    guard) with ESM top-level `await`; selective Tier-0 stack bytecode VM for
+    cold scripts, direct `eval`, and lazy functions with automatic hotness
+    promotion to compiled WASM; single-parser `PreParser` lazy compilation
+    (32 KiB / 48-token default), compile-time `RtFn` import table
+    (`rt_abi.rs`), typed `CompileError` (`error.rs`), flat-arena typed
+    expression IR (`ir.rs`) lowering every `ast::Expr` exhaustively into a
+    single `ValRepr`-polymorphic WASM emitter
+    (`ir_emit/{mod,assign,cold,class}.rs`), safe function-scoped `var` and
+    dynamic-bound loop numeric unboxing (`num_analysis.rs`), inline
+    `TypedArray` loads/stores (`elem_inline.rs`), inline `Math.*` / aliased
+    `Math.imul` / `~x` / `+x` (`math_inline.rs`), pre-built-shape inline pure
+    class field initializers and zero-copy constructors, loop-invariant
+    property-shape CSE, monomorphic and unrolled out-of-line 4-way polymorphic
+    property ICs (`ic_poly.rs`: own data, proto data, ES module namespace live
+    bindings, cross-script compiled getters, `TypedArray` prototypes, and
+    inline shape-transition SETs), per-script `script_fast_ok` cross-script
+    register-ABI `call_indirect`, per-function `FLAG_USES_NEW_TARGET`
+    tracking, outlined numeric/bitwise `$__binop_slow` stubs, and
+    cost-prioritized background Tier-2 Cranelift + mid-loop OSR promotion
+    (with `opt_level=none` fallback above 32,768 WASM instructions to prevent
+    monolithic-function worker starvation).
   - **Standard library and explicit boundaries:** Declarative domain builtin
     tables and modular realm installers (`builtins/*`), ES2025 built-ins plus
     foundational ECMA-402 `Intl` (`en`/`en-US`/`und`, UTC and fixed `±HH:MM`

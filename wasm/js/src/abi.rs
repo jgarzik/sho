@@ -16,9 +16,10 @@ pub use crate::gc::{js_rt_gc_barrier_env, js_rt_gc_barrier_obj};
 pub use crate::rt_abi::{
     BINOP_ADD, BINOP_BIT_AND, BINOP_BIT_OR, BINOP_BIT_XOR, BINOP_DIV, BINOP_EQ, BINOP_GE, BINOP_GT,
     BINOP_IN, BINOP_INSTANCEOF, BINOP_LE, BINOP_LT, BINOP_MOD, BINOP_MUL, BINOP_NEQ, BINOP_POW,
-    BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR, MATH_UNOP_ABS,
-    MATH_UNOP_CEIL, MATH_UNOP_FLOOR, MATH_UNOP_SQRT, MATH_UNOP_TRUNC, UNOP_BIT_NOT, UNOP_NEG,
-    UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
+    BINOP_SHL, BINOP_SHR, BINOP_STRICT_EQ, BINOP_STRICT_NEQ, BINOP_SUB, BINOP_USHR,
+    MATH_BINOP_IMUL, MATH_BINOP_MAX, MATH_BINOP_MIN, MATH_UNOP_ABS, MATH_UNOP_CEIL,
+    MATH_UNOP_CLZ32, MATH_UNOP_FLOOR, MATH_UNOP_FROUND, MATH_UNOP_SQRT, MATH_UNOP_TRUNC,
+    UNOP_BIT_NOT, UNOP_NEG, UNOP_NOT, UNOP_POS, UNOP_TYPEOF, UNOP_VOID,
 };
 
 /// Reborrows `&mut Runtime` from the `rt_ptr` passed through `invoke_compiled`
@@ -881,11 +882,12 @@ pub extern "C" fn js_rt_new_object_shape(
         let has_index_props = if cached != 0 {
             cached == 2
         } else {
-            let has = rt.shapes.get(shape).props.iter().any(|p| {
-                rt.interner
-                    .try_get(p.key)
-                    .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
-            });
+            let has = rt
+                .shapes
+                .get(shape)
+                .props
+                .iter()
+                .any(|p| rt.interner.array_index(p.key).is_some());
             rt.shapes.get_mut(shape).has_index_props = if has { 2 } else { 1 };
             has
         };
@@ -1378,122 +1380,7 @@ fn js_rt_get_prop_ic_slow(
         Ok(v) => {
             rt.shadow.set(dst as usize, v);
             if let Some(obj_ref) = obj_val.as_object_ref() {
-                let obj = rt.heap.get_object(obj_ref);
-                let shape_id = obj.shape.0;
-                if matches!(obj.kind, ObjectKind::Ordinary)
-                    && shape_id >= 2
-                    && let Some(prop) = rt.shapes.lookup(obj.shape, key)
-                {
-                    if !prop.attrs.is_accessor() {
-                        let entry = crate::runtime::PropIcEntry {
-                            shape_id,
-                            slot: prop.slot,
-                            holder_ref: crate::runtime::PROP_IC_NO_HOLDER,
-                            proto_ref: crate::runtime::PROP_IC_NO_PROTO,
-                            proto_epoch: 0,
-                        };
-                        let script = rt.scripts[script_id].as_mut().expect("script registered");
-                        script.prop_ics[ic_idx].insert(entry);
-                        script.fast_ics[ic_idx].insert_own(shape_id, prop.slot);
-                    }
-                    return 0;
-                }
-                let proto_cacheable_kind = matches!(obj.kind, ObjectKind::Ordinary)
-                    || (matches!(
-                        obj.kind,
-                        ObjectKind::Array(_)
-                            | ObjectKind::Map(_)
-                            | ObjectKind::Set(_)
-                            | ObjectKind::Promise(_)
-                            | ObjectKind::Function(_)
-                    ) && key != crate::intern::SYM_LENGTH
-                        && !rt
-                            .interner
-                            .try_get(key)
-                            .is_some_and(|s| crate::value::parse_array_index_str(s).is_some()));
-                if proto_cacheable_kind
-                    && !obj.is_dict()
-                    && obj.lookup_prop(&rt.shapes, key).is_none()
-                    && let Some(first_proto) = obj.proto()
-                {
-                    let mut cur = Some(first_proto);
-                    let mut hops = 0usize;
-                    while let Some(p_ref) = cur {
-                        if hops > 16 {
-                            break;
-                        }
-                        hops += 1;
-                        let pobj = rt.heap.get_object_mut(p_ref);
-                        if !pobj.is_proto {
-                            pobj.is_proto = true;
-                        }
-                        if !matches!(
-                            pobj.kind,
-                            ObjectKind::Ordinary | ObjectKind::Array(_) | ObjectKind::Function(_)
-                        ) {
-                            break;
-                        }
-                        if matches!(pobj.kind, ObjectKind::Array(_))
-                            && key == crate::intern::SYM_LENGTH
-                        {
-                            break;
-                        }
-                        if let Some(prop) = pobj.lookup_prop(&rt.shapes, key) {
-                            if !pobj.is_dict() {
-                                if !prop.attrs.is_accessor() {
-                                    let entry = crate::runtime::PropIcEntry {
-                                        shape_id,
-                                        slot: prop.slot,
-                                        holder_ref: p_ref.0,
-                                        proto_ref: first_proto.0,
-                                        proto_epoch: rt.proto_epoch,
-                                    };
-                                    let epoch = rt.proto_epoch;
-                                    let script =
-                                        rt.scripts[script_id].as_mut().expect("script registered");
-                                    script.prop_ics[ic_idx].insert(entry);
-                                    if prop.slot <= u16::MAX as u32 {
-                                        script.fast_ics[ic_idx].insert_proto(
-                                            epoch,
-                                            shape_id,
-                                            first_proto.0,
-                                            p_ref.0,
-                                            (crate::gc::FAST_IC_KIND_PROTO_DATA << 16) | prop.slot,
-                                        );
-                                    }
-                                } else {
-                                    let acc_opt = pobj.slots[prop.slot as usize].as_accessor_ref();
-                                    if let Some(acc_ref) = acc_opt {
-                                        let getter_val = rt.heap.get_accessor(acc_ref).0;
-                                        if let Some(getter_ref) = getter_val.as_object_ref()
-                                            && let ObjectKind::Function(JsFunction::Compiled(cf)) =
-                                                rt.heap.get_object(getter_ref).kind
-                                            && cf.script_id == script_id as u32
-                                            && (cf.flags
-                                                & crate::gc::CompiledFnData::FLAG_SLOW_CALL_MASK)
-                                                == 0
-                                        {
-                                            let epoch = rt.proto_epoch;
-                                            rt.scripts[script_id]
-                                                .as_mut()
-                                                .expect("script registered")
-                                                .fast_ics[ic_idx]
-                                                .insert_proto(
-                                                    epoch,
-                                                    shape_id,
-                                                    first_proto.0,
-                                                    getter_ref.0,
-                                                    crate::gc::FAST_IC_KIND_PROTO_GETTER << 16,
-                                                );
-                                        }
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        cur = pobj.proto();
-                    }
-                }
+                rt.populate_get_prop_ic(script_id, ic_idx, obj_ref, key);
             }
             0
         }
@@ -1554,6 +1441,7 @@ pub extern "C" fn js_rt_get_prop_ic(
                         | ObjectKind::Set(_)
                         | ObjectKind::Promise(_)
                         | ObjectKind::Function(_)
+                        | ObjectKind::TypedArray(_)
                 ) && let Some(proto_ref) = obj.proto()
                 {
                     let cur_epoch = rt.proto_epoch;
@@ -1629,10 +1517,7 @@ fn js_rt_set_prop_ic_slow(
                         script.fast_ics[ic_idx].insert_own(new_shape, prop.slot);
                     } else if extensible
                         && cur_proto.map_or(crate::runtime::PROP_IC_NO_PROTO, |p| p.0) == proto_raw
-                        && !rt
-                            .interner
-                            .try_get(key)
-                            .is_some_and(|s| crate::value::parse_array_index_str(s).is_some())
+                        && rt.interner.array_index(key).is_none()
                     {
                         // Validate that no prototype on the chain is exotic (e.g. Proxy /
                         // HostObject) or defines an accessor / non-writable property for `key`.
@@ -1673,18 +1558,25 @@ fn js_rt_set_prop_ic_slow(
                             cur = pobj.proto();
                         }
                         if chain_safe {
+                            let epoch = rt.proto_epoch;
                             let entry = crate::runtime::PropIcEntry {
                                 shape_id: old_shape,
                                 slot: prop.slot,
                                 holder_ref: new_shape,
                                 proto_ref: proto_raw,
-                                proto_epoch: rt.proto_epoch,
+                                proto_epoch: epoch,
                             };
-                            rt.scripts[script_id]
-                                .as_mut()
-                                .expect("script registered")
-                                .prop_ics[ic_idx]
-                                .insert(entry);
+                            let script = rt.scripts[script_id].as_mut().expect("script registered");
+                            script.prop_ics[ic_idx].insert(entry);
+                            if (prop.slot as usize) < crate::gc::INLINE_PROP_SLOTS {
+                                script.fast_ics[ic_idx].insert_proto(
+                                    epoch,
+                                    old_shape,
+                                    proto_raw,
+                                    new_shape,
+                                    (crate::gc::FAST_IC_KIND_SET_TRANSITION << 16) | prop.slot,
+                                );
+                            }
                         }
                     }
                 }
@@ -1814,25 +1706,25 @@ pub extern "C" fn js_rt_set_prop(
     })
 }
 
-/// Cold fallback for inline intrinsic `Math.{sqrt,abs,floor,ceil,trunc}(arg)`
-/// when `arg` is non-numeric (e.g. string, object with `valueOf`, or `Symbol`).
+/// Cold fallback for inline intrinsic unary `Math.*(arg)`.
 #[unsafe(no_mangle)]
 pub extern "C" fn js_rt_math_unary(rt_ptr: u32, op: u32, arg_slot: u32, dst: u32) -> i32 {
     with_rt(rt_ptr, |rt| {
-        let arg = rt.shadow.get(arg_slot as usize);
-        let Ok(n) = rt.to_number(arg) else {
-            return 1;
-        };
-        let out = match op {
-            MATH_UNOP_SQRT => n.sqrt(),
-            MATH_UNOP_ABS => n.abs(),
-            MATH_UNOP_FLOOR => n.floor(),
-            MATH_UNOP_CEIL => n.ceil(),
-            MATH_UNOP_TRUNC => n.trunc(),
-            _ => f64::NAN,
-        };
-        rt.shadow.set(dst as usize, JsValue::from_number(out));
-        0
+        crate::builtins::number_math::rt_math_unary(rt, op, arg_slot, dst)
+    })
+}
+
+/// Cold fallback for inline intrinsic binary `Math.{imul,min,max}(a, b)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_math_binary(
+    rt_ptr: u32,
+    op: u32,
+    lhs_slot: u32,
+    rhs_slot: u32,
+    dst: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        crate::builtins::number_math::rt_math_binary(rt, op, lhs_slot, rhs_slot, dst)
     })
 }
 
@@ -2202,6 +2094,19 @@ pub extern "C" fn js_rt_define_data_prop(
             Ok(()) => 0,
             Err(JsThrow) => 1,
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_init_fields_shape(
+    rt_ptr: u32,
+    this_slot: u32,
+    shape_id: u32,
+    vals_base: u32,
+    count: u32,
+) -> i32 {
+    with_rt(rt_ptr, |rt| {
+        rt.init_fields_shape(this_slot, shape_id, vals_base, count)
     })
 }
 
@@ -3066,6 +2971,39 @@ pub extern "C" fn js_rt_construct(
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let callee = rt.shadow.get(callee_slot as usize);
+        if let Some(fn_ref) = callee.as_object_ref() {
+            match rt.heap.get_object(fn_ref).kind {
+                ObjectKind::Function(JsFunction::Compiled(_)) => {
+                    return rt.construct_compiled_from_shadow(callee_slot, args_base, argc, dst);
+                }
+                ObjectKind::Function(JsFunction::Native {
+                    func: crate::gc::NativeFn::TypedArrayCtor(kind),
+                    ..
+                }) if argc <= 1 => {
+                    let arg0 = if argc == 1 {
+                        rt.shadow.get(args_base as usize)
+                    } else {
+                        JsValue::from_i32(0)
+                    };
+                    if let Some(len) = arg0.as_int()
+                        && (0..=1_048_576).contains(&len)
+                    {
+                        return match crate::typed_array::construct_typed_array_len(
+                            rt,
+                            kind,
+                            len as usize,
+                        ) {
+                            Ok(v) => {
+                                rt.shadow.set(dst as usize, v);
+                                0
+                            }
+                            Err(JsThrow) => 1,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
         let n = argc as usize;
         let res = if n <= 8 {
             let mut stack_args = [JsValue::UNDEFINED; 8];

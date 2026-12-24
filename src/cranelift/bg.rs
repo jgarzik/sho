@@ -4,10 +4,13 @@
 //! 8 MiB OS threads (`sho-cranelift-*`) so deep ISLE lowering frames never
 //! touch a fiber stack guard page. Synchronous callers (`run_on_compiler_stack`)
 //! always enqueue and await completion; asynchronous background tier-up/OSR
-//! callers (`submit_bg_compile`) enforce a strict pending queue bound so
-//! untrusted guests cannot flood memory or starve sync compiles.
+//! callers (`submit_bg_compile_prioritized`) order pending jobs by ascending
+//! compilation cost (`cost_instrs`, smallest/fastest hot modules first) under a
+//! strict pending queue bound so untrusted guests cannot flood memory or starve
+//! small hot kernels behind giant monolithic functions.
 
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::compile::CompileError;
@@ -19,11 +22,43 @@ const COMPILER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
+struct PrioritizedBgJob {
+    cost: usize,
+    seq: u64,
+    job: Job,
+}
+
+impl PartialEq for PrioritizedBgJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost == other.cost && self.seq == other.seq
+    }
+}
+
+impl Eq for PrioritizedBgJob {}
+
+impl PartialOrd for PrioritizedBgJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PrioritizedBgJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap on `(cost, seq)`: smallest compilation cost pops first,
+        // breaking ties in FIFO submission order.
+        other
+            .cost
+            .cmp(&self.cost)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
 struct PoolQueue {
     /// High-priority synchronous jobs (never rejected by async queue caps).
     sync_jobs: VecDeque<Job>,
-    /// Bounded best-effort background Tier-2 / OSR jobs.
-    bg_jobs: VecDeque<Job>,
+    /// Bounded best-effort background Tier-2 / OSR jobs ordered by ascending cost.
+    bg_jobs: BinaryHeap<PrioritizedBgJob>,
+    next_seq: u64,
 }
 
 struct CompilerPool {
@@ -41,7 +76,8 @@ impl CompilerPool {
             let pool: &'static CompilerPool = Box::leak(Box::new(CompilerPool {
                 state: Mutex::new(PoolQueue {
                     sync_jobs: VecDeque::new(),
-                    bg_jobs: VecDeque::new(),
+                    bg_jobs: BinaryHeap::new(),
+                    next_seq: 0,
                 }),
                 cv: Condvar::new(),
             }));
@@ -68,8 +104,8 @@ fn worker_main(pool: &'static CompilerPool) {
                 if let Some(j) = q.sync_jobs.pop_front() {
                     break j;
                 }
-                if let Some(j) = q.bg_jobs.pop_front() {
-                    break j;
+                if let Some(j) = q.bg_jobs.pop() {
+                    break j.job;
                 }
                 q = pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
@@ -106,9 +142,10 @@ where
 }
 
 /// Submits a non-blocking background compilation job to the Cranelift worker
-/// pool. Returns `false` if the bounded async queue is full or no worker
-/// thread could be spawned.
-pub(crate) fn submit_bg_compile<F>(f: F) -> bool
+/// pool prioritized by ascending `cost` (typically WASM instruction count).
+/// Returns `false` if the bounded async queue is full or no worker thread
+/// could be spawned.
+pub(crate) fn submit_bg_compile_prioritized<F>(cost: usize, f: F) -> bool
 where
     F: FnOnce() + Send + 'static,
 {
@@ -120,8 +157,48 @@ where
         if q.bg_jobs.len() >= MAX_BG_ASYNC_QUEUE {
             return false;
         }
-        q.bg_jobs.push_back(Box::new(f));
+        let seq = q.next_seq;
+        q.next_seq = q.next_seq.wrapping_add(1);
+        q.bg_jobs.push(PrioritizedBgJob {
+            cost,
+            seq,
+            job: Box::new(f),
+        });
     }
     pool.cv.notify_one();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bg_job_heap_pops_smallest_cost_first_and_preserves_fifo_ties() {
+        let mut heap = BinaryHeap::new();
+        let mk = |cost: usize, seq: u64| PrioritizedBgJob {
+            cost,
+            seq,
+            job: Box::new(|| {}),
+        };
+        heap.push(mk(700_000, 0));
+        heap.push(mk(12_000, 1));
+        heap.push(mk(12_000, 2));
+        heap.push(mk(4_000, 3));
+        heap.push(mk(50_000, 4));
+
+        let order: Vec<(usize, u64)> = std::iter::from_fn(|| heap.pop())
+            .map(|j| (j.cost, j.seq))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (4_000, 3),
+                (12_000, 1),
+                (12_000, 2),
+                (50_000, 4),
+                (700_000, 0),
+            ]
+        );
+    }
 }

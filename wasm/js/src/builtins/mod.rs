@@ -4,7 +4,7 @@ pub(crate) mod array;
 mod collections;
 mod function_symbol;
 mod iterators;
-mod number_math;
+pub(crate) mod number_math;
 mod object;
 mod promise;
 mod string;
@@ -90,11 +90,18 @@ pub fn install_realm_builtins(rt: &mut Runtime) {
     rt.heap.get_object_mut(rt.intrinsics.object_proto).is_proto = true;
     rt.heap.get_object_mut(rt.intrinsics.array_proto).is_proto = true;
     rt.heap.get_object_mut(rt.intrinsics.string_proto).is_proto = true;
+    rt.heap
+        .get_object_mut(rt.intrinsics.typed_array_proto)
+        .is_proto = true;
+    for p in rt.intrinsics.typed_array_protos {
+        rt.heap.get_object_mut(p).is_proto = true;
+    }
     rt.fast_array_proto = rt.intrinsics.array_proto.0;
     rt.fast_string_valid = 1;
     rt.fast_map_proto = rt.intrinsics.map_proto.0;
     rt.fast_set_proto = rt.intrinsics.set_proto.0;
     rt.fast_promise_proto = rt.intrinsics.promise_proto.0;
+    rt.fast_ta_valid = 1;
 }
 
 impl Runtime {

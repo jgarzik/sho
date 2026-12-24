@@ -17,9 +17,6 @@ use crate::value::{
     GcRef, JsResult, JsThrow, JsValue, to_int32, to_integer_or_infinity, to_uint32,
 };
 
-/// Upper bound on a single `ArrayBuffer` allocation (64 MiB) against guest OOM DoS.
-const MAX_ARRAY_BUFFER_BYTES: usize = 64 * 1024 * 1024;
-
 pub const ALL_TYPED_ARRAY_KINDS: [TypedArrayKind; 12] = [
     TypedArrayKind::Int8,
     TypedArrayKind::Uint8,
@@ -43,15 +40,11 @@ pub fn f64_to_f16_bits(val: f64) -> u16 {
     let sign = ((bits >> 63) as u16) << 15;
     let exp = ((bits >> 52) & 0x7FF) as i32;
     let mant = bits & 0x000F_FFFF_FFFF_FFFF;
-
     if exp == 0x7FF {
-        if mant != 0 {
-            return 0x7E00; // Canonical quiet NaN
-        }
-        return sign | 0x7C00; // +/- Infinity
+        return if mant != 0 { 0x7E00 } else { sign | 0x7C00 };
     }
     if exp == 0 {
-        return sign; // +/- 0.0 (and f64 subnormals underflow to +/- 0.0)
+        return sign;
     }
 
     let e = exp - 1023;
@@ -510,7 +503,7 @@ fn encode_num_to_bytes(kind: TypedArrayKind, n: f64) -> [u8; 8] {
 /// Reads element `index` of a `TypedArray` as a `JsValue` (returns `UNDEFINED` if OOB/detached).
 pub fn read_typed_array_elem(rt: &mut Runtime, ta_ref: GcRef, index: usize) -> JsValue {
     let ta = match &rt.heap.get_object(ta_ref).kind {
-        ObjectKind::TypedArray(d) => **d,
+        ObjectKind::TypedArray(d) => *d,
         _ => return JsValue::UNDEFINED,
     };
     let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
@@ -569,7 +562,7 @@ pub fn write_typed_array_elem(
     val: JsValue,
 ) -> JsResult<()> {
     let ta = match &rt.heap.get_object(ta_ref).kind {
-        ObjectKind::TypedArray(d) => **d,
+        ObjectKind::TypedArray(d) => *d,
         _ => return Ok(()),
     };
     let size = ta.kind.elem_size();
@@ -648,13 +641,59 @@ fn buffer_bytes_mut(rt: &mut Runtime, buf_ref: GcRef) -> Option<&mut [u8]> {
     }
 }
 
+fn try_alloc_buffer_bytes(
+    rt: &mut Runtime,
+    byte_len: usize,
+    max_byte_len: usize,
+) -> Option<Vec<u8>> {
+    if byte_len > isize::MAX as usize || max_byte_len > isize::MAX as usize {
+        return None;
+    }
+    rt.maybe_gc();
+    let mut data = Vec::new();
+    if data.try_reserve_exact(byte_len).is_err() {
+        rt.gc_collect();
+        data.try_reserve_exact(byte_len).ok()?;
+    }
+    data.resize(byte_len, 0);
+    Some(data)
+}
+
+fn try_resize_buf(rt: &mut Runtime, buf_ref: GcRef, target_len: usize, err: &str) -> JsResult<()> {
+    for pass in 0..2 {
+        if pass == 1 {
+            rt.gc_collect();
+        }
+        let data = match &mut rt.heap.get_object_mut(buf_ref).kind {
+            ObjectKind::ArrayBuffer(ab) if !ab.detached => &mut ab.data,
+            ObjectKind::SharedArrayBuffer(sab) => &mut sab.data,
+            _ => break,
+        };
+        if target_len <= isize::MAX as usize
+            && data
+                .try_reserve_exact(target_len.saturating_sub(data.len()))
+                .is_ok()
+        {
+            data.resize(target_len, 0);
+            rt.heap.sync_typed_array_views(buf_ref);
+            return Ok(());
+        }
+    }
+    rt.throw_range_error(err);
+    Err(JsThrow)
+}
+
 fn alloc_shared_array_buffer(
     rt: &mut Runtime,
     byte_len: usize,
     max_byte_len: usize,
     growable: bool,
 ) -> JsResult<GcRef> {
-    if byte_len > MAX_ARRAY_BUFFER_BYTES || max_byte_len > MAX_ARRAY_BUFFER_BYTES {
+    if byte_len > max_byte_len {
+        rt.throw_range_error("SharedArrayBuffer byteLength exceeds maxByteLength");
+        return Err(JsThrow);
+    }
+    let Some(data) = try_alloc_buffer_bytes(rt, byte_len, max_byte_len) else {
         if let Some(&nt) = rt.new_target_stack.last()
             && nt.is_object()
         {
@@ -662,21 +701,7 @@ fn alloc_shared_array_buffer(
         }
         rt.throw_range_error("SharedArrayBuffer allocation failed");
         return Err(JsThrow);
-    }
-    if byte_len > max_byte_len {
-        rt.throw_range_error("SharedArrayBuffer byteLength exceeds maxByteLength");
-        return Err(JsThrow);
-    }
-    rt.maybe_gc();
-    let mut data = Vec::new();
-    if data.try_reserve_exact(byte_len).is_err() {
-        rt.gc_collect();
-        if data.try_reserve_exact(byte_len).is_err() {
-            rt.throw_range_error("SharedArrayBuffer allocation failed");
-            return Err(JsThrow);
-        }
-    }
-    data.resize(byte_len, 0);
+    };
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.shared_array_buffer_proto));
     obj.kind = ObjectKind::SharedArrayBuffer(Box::new(SharedArrayBufferData {
         data,
@@ -692,24 +717,14 @@ fn alloc_array_buffer_with_max(
     max_byte_len: usize,
     resizable: bool,
 ) -> JsResult<GcRef> {
-    if byte_len > MAX_ARRAY_BUFFER_BYTES || max_byte_len > MAX_ARRAY_BUFFER_BYTES {
-        rt.throw_range_error("ArrayBuffer allocation failed");
-        return Err(JsThrow);
-    }
     if byte_len > max_byte_len {
         rt.throw_range_error("ArrayBuffer byteLength exceeds maxByteLength");
         return Err(JsThrow);
     }
-    rt.maybe_gc();
-    let mut data = Vec::new();
-    if data.try_reserve_exact(byte_len).is_err() {
-        rt.gc_collect();
-        if data.try_reserve_exact(byte_len).is_err() {
-            rt.throw_range_error("ArrayBuffer allocation failed");
-            return Err(JsThrow);
-        }
-    }
-    data.resize(byte_len, 0);
+    let Some(data) = try_alloc_buffer_bytes(rt, byte_len, max_byte_len) else {
+        rt.throw_range_error("ArrayBuffer allocation failed");
+        return Err(JsThrow);
+    };
     let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
     obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
         data,
@@ -735,13 +750,13 @@ fn alloc_typed_array_ex(
 ) -> GcRef {
     let proto = rt.intrinsics.typed_array_protos[kind.intrinsic_index()];
     let mut obj = JsObject::new_ordinary(Some(proto));
-    obj.kind = ObjectKind::TypedArray(Box::new(TypedArrayData {
+    obj.kind = ObjectKind::TypedArray(rt.heap.make_typed_array_data(
         buffer,
         kind,
         byte_offset,
         length,
         auto_length,
-    }));
+    ));
     rt.heap.alloc_object(obj)
 }
 
@@ -822,7 +837,7 @@ fn require_typed_array_raw(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef, Typ
     if let Some(r) = v.as_object_ref()
         && let ObjectKind::TypedArray(ta) = &rt.heap.get_object(r).kind
     {
-        return Ok((r, **ta));
+        return Ok((r, *ta));
     }
     rt.throw_type_error("this is not a TypedArray");
     Err(JsThrow)
@@ -900,6 +915,36 @@ fn dv_write_bytes(
     Ok(JsValue::UNDEFINED)
 }
 
+#[inline]
+fn to_slice_bound(rt: &mut Runtime, v: JsValue, default: isize) -> JsResult<isize> {
+    if v.is_undefined() {
+        Ok(default)
+    } else if let Some(i) = v.as_int() {
+        Ok(i.clamp(isize::MIN as i64, isize::MAX as i64) as isize)
+    } else {
+        Ok(to_integer_or_infinity(rt.to_number(v)?) as isize)
+    }
+}
+
+fn checked_ta_byte_len(rt: &mut Runtime, len: usize, elem_size: usize) -> JsResult<usize> {
+    len.checked_mul(elem_size).ok_or_else(|| {
+        rt.throw_range_error("Invalid typed array length");
+        JsThrow
+    })
+}
+
+pub(crate) fn construct_typed_array_len(
+    rt: &mut Runtime,
+    kind: TypedArrayKind,
+    len: usize,
+) -> JsResult<JsValue> {
+    let byte_len = checked_ta_byte_len(rt, len, kind.elem_size())?;
+    let ab = alloc_array_buffer(rt, byte_len)?;
+    Ok(JsValue::from_object(alloc_typed_array(
+        rt, kind, ab, 0, len,
+    )))
+}
+
 fn construct_typed_array(
     rt: &mut Runtime,
     kind: TypedArrayKind,
@@ -912,20 +957,12 @@ fn construct_typed_array(
     }
     let elem_size = kind.elem_size();
     if args.is_empty() {
-        let ab = alloc_array_buffer(rt, 0)?;
-        let ta = alloc_typed_array(rt, kind, ab, 0, 0);
-        return Ok(JsValue::from_object(ta));
+        return construct_typed_array_len(rt, kind, 0);
     }
     let first = args[0];
     if !first.is_object() {
         let len = to_index(rt, first)?;
-        let Some(byte_len) = len.checked_mul(elem_size) else {
-            rt.throw_range_error("Invalid typed array length");
-            return Err(JsThrow);
-        };
-        let ab = alloc_array_buffer(rt, byte_len)?;
-        let ta = alloc_typed_array(rt, kind, ab, 0, len);
-        return Ok(JsValue::from_object(ta));
+        return construct_typed_array_len(rt, kind, len);
     }
     let first_ref = first.as_object_ref().unwrap();
     // Case A: `new TypedArray(arrayBuffer | sharedArrayBuffer [, byteOffset [, length]])`
@@ -983,7 +1020,7 @@ fn construct_typed_array(
 
     // Case B: `new TypedArray(typedArray)`
     if let ObjectKind::TypedArray(src_ta_box) = &rt.heap.get_object(first_ref).kind {
-        let src_ta = **src_ta_box;
+        let src_ta = *src_ta_box;
         let Some(len) = typed_array_live_len(&rt.heap, src_ta) else {
             rt.throw_type_error("Source TypedArray is detached or out of bounds");
             return Err(JsThrow);
@@ -992,7 +1029,7 @@ fn construct_typed_array(
             rt.throw_type_error("Cannot mix BigInt and other types in TypedArray constructor");
             return Err(JsThrow);
         }
-        let byte_len = len * elem_size;
+        let byte_len = checked_ta_byte_len(rt, len, elem_size)?;
         let ab = alloc_array_buffer(rt, byte_len)?;
         let ta_ref = alloc_typed_array(rt, kind, ab, 0, len);
         let ta_val = JsValue::from_object(ta_ref);
@@ -1041,7 +1078,8 @@ fn construct_typed_array(
             ObjectKind::Array(e) => e.len(),
             _ => 0,
         };
-        let ab = alloc_array_buffer(rt, len * elem_size)?;
+        let byte_len = checked_ta_byte_len(rt, len, elem_size)?;
+        let ab = alloc_array_buffer(rt, byte_len)?;
         let ta_ref = alloc_typed_array(rt, kind, ab, 0, len);
         let ta_val = JsValue::from_object(ta_ref);
         rt.root_push(ta_val)?;
@@ -1165,77 +1203,61 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             }
             let new_len = to_index(rt, arg(0))?;
-            match &mut rt.heap.get_object_mut(ab_ref).kind {
-                ObjectKind::ArrayBuffer(ab) => {
-                    if ab.detached {
-                        rt.throw_type_error("Cannot resize a detached ArrayBuffer");
-                        return Err(JsThrow);
-                    }
-                    if new_len > ab.max_byte_length {
-                        rt.throw_range_error("ArrayBuffer.prototype.resize exceeds maxByteLength");
-                        return Err(JsThrow);
-                    }
-                    ab.data.resize(new_len, 0);
+            if let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(ab_ref).kind {
+                if ab.detached {
+                    rt.throw_type_error("Cannot resize a detached ArrayBuffer");
+                    return Err(JsThrow);
                 }
-                _ => unreachable!(),
+                if new_len > ab.max_byte_length {
+                    rt.throw_range_error("ArrayBuffer.prototype.resize exceeds maxByteLength");
+                    return Err(JsThrow);
+                }
             }
+            try_resize_buf(rt, ab_ref, new_len, "ArrayBuffer allocation failed")?;
             Ok(JsValue::UNDEFINED)
         }
         TypedArrayFn::ArrayBufferProtoTransfer
         | TypedArrayFn::ArrayBufferProtoTransferToFixedLength => {
             let preserve_resizability = matches!(func, TypedArrayFn::ArrayBufferProtoTransfer);
             let ab_ref = require_array_buffer(rt, this_arg)?;
-            let new_len_opt = if arg(0).is_undefined() {
-                None
-            } else {
-                Some(to_index(rt, arg(0))?)
-            };
-            let (mut data, new_len, new_max, new_resizable) =
-                match &mut rt.heap.get_object_mut(ab_ref).kind {
-                    ObjectKind::ArrayBuffer(ab) => {
-                        if ab.detached {
-                            rt.throw_type_error("Cannot transfer a detached ArrayBuffer");
-                            return Err(JsThrow);
-                        }
-                        if ab.wasm_memory.is_some() {
-                            rt.throw_type_error("Cannot transfer a WebAssembly.Memory ArrayBuffer");
-                            return Err(JsThrow);
-                        }
-                        let target_len = new_len_opt.unwrap_or(ab.data.len());
-                        if target_len > MAX_ARRAY_BUFFER_BYTES {
-                            rt.throw_range_error("ArrayBuffer allocation failed");
-                            return Err(JsThrow);
-                        }
-                        let (max_len, resizable) = if preserve_resizability && ab.resizable {
-                            if target_len > ab.max_byte_length {
-                                rt.throw_range_error("New length exceeds maxByteLength");
-                                return Err(JsThrow);
-                            }
-                            (ab.max_byte_length, true)
+            let new_len_opt = (!arg(0).is_undefined())
+                .then(|| to_index(rt, arg(0)))
+                .transpose()?;
+            let (target_len, max_len, resizable) = match &rt.heap.get_object(ab_ref).kind {
+                ObjectKind::ArrayBuffer(ab) => {
+                    if ab.detached || ab.wasm_memory.is_some() {
+                        rt.throw_type_error(if ab.detached {
+                            "Cannot transfer a detached ArrayBuffer"
                         } else {
-                            (target_len, false)
-                        };
-                        if target_len > ab.data.len()
-                            && ab
-                                .data
-                                .try_reserve_exact(target_len - ab.data.len())
-                                .is_err()
-                        {
-                            rt.throw_range_error("ArrayBuffer allocation failed");
+                            "Cannot transfer a WebAssembly.Memory ArrayBuffer"
+                        });
+                        return Err(JsThrow);
+                    }
+                    let target_len = new_len_opt.unwrap_or(ab.data.len());
+                    if preserve_resizability && ab.resizable {
+                        if target_len > ab.max_byte_length {
+                            rt.throw_range_error("New length exceeds maxByteLength");
                             return Err(JsThrow);
                         }
-                        let moved = std::mem::take(&mut ab.data);
-                        ab.detached = true;
-                        (moved, target_len, max_len, resizable)
+                        (target_len, ab.max_byte_length, true)
+                    } else {
+                        (target_len, target_len, false)
                     }
-                    _ => unreachable!(),
-                };
-            data.resize(new_len, 0);
+                }
+                _ => unreachable!(),
+            };
+            try_resize_buf(rt, ab_ref, target_len, "ArrayBuffer allocation failed")?;
+            let ObjectKind::ArrayBuffer(ab) = &mut rt.heap.get_object_mut(ab_ref).kind else {
+                unreachable!();
+            };
+            let data = std::mem::take(&mut ab.data);
+            ab.detached = true;
+            rt.heap.sync_typed_array_views(ab_ref);
             let mut obj = JsObject::new_ordinary(Some(rt.intrinsics.array_buffer_proto));
             obj.kind = ObjectKind::ArrayBuffer(Box::new(ArrayBufferData {
                 data,
-                max_byte_length: new_max,
-                resizable: new_resizable,
+                max_byte_length: max_len,
+                resizable,
                 detached: false,
                 wasm_memory: None,
             }));
@@ -1253,18 +1275,8 @@ pub fn call_typed_array_native(
                 }
                 _ => 0,
             };
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
-            let end = if arg(1).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let first = normalize_slice_idx(start, len);
-            let final_idx = normalize_slice_idx(end, len);
+            let first = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let final_idx = normalize_slice_idx(to_slice_bound(rt, arg(1), len)?, len);
             let new_len = final_idx.saturating_sub(first);
             // Re-check detached state and current byte length after `to_number`
             // coercions, because user `valueOf()` callbacks may detach the buffer.
@@ -1656,7 +1668,7 @@ pub fn call_typed_array_native(
             if let Some(src_ref) = src.as_object_ref()
                 && let ObjectKind::TypedArray(src_ta_box) = &rt.heap.get_object(src_ref).kind
             {
-                let mut src_ta = **src_ta_box;
+                let mut src_ta = *src_ta_box;
                 let Some(src_live) = typed_array_live_len(&rt.heap, src_ta) else {
                     rt.throw_type_error("Source ArrayBuffer is detached or out of bounds");
                     return Err(JsThrow);
@@ -1736,71 +1748,61 @@ pub fn call_typed_array_native(
         TypedArrayFn::ProtoSubarray => {
             let (_, ta) = require_typed_array_raw(rt, this_arg)?;
             let live_len = typed_array_effective_len(&rt.heap, ta) as isize;
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
+            let start = to_slice_bound(rt, arg(0), 0)?;
             let end_omitted = arg(1).is_undefined();
-            let end = if end_omitted {
-                live_len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
+            let end = to_slice_bound(rt, arg(1), live_len)?;
             let begin = normalize_slice_idx(start, live_len);
-            let final_idx = normalize_slice_idx(end, live_len);
-            let new_len = final_idx.saturating_sub(begin);
+            let new_len = normalize_slice_idx(end, live_len).saturating_sub(begin);
             let new_off = ta.byte_offset + begin * ta.kind.elem_size();
-            let auto_length = ta.auto_length && end_omitted;
-            let sub = alloc_typed_array_ex(rt, ta.kind, ta.buffer, new_off, new_len, auto_length);
+            let sub = alloc_typed_array_ex(
+                rt,
+                ta.kind,
+                ta.buffer,
+                new_off,
+                new_len,
+                ta.auto_length && end_omitted,
+            );
             Ok(JsValue::from_object(sub))
         }
         TypedArrayFn::ProtoSlice => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let len = ta.length as isize;
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
-            let end = if arg(1).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let begin = normalize_slice_idx(start, len);
-            let final_idx = normalize_slice_idx(end, len);
-            let count = final_idx.saturating_sub(begin);
+            let begin = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let count =
+                normalize_slice_idx(to_slice_bound(rt, arg(1), len)?, len).saturating_sub(begin);
             let elem_size = ta.kind.elem_size();
-            let ab = alloc_array_buffer(rt, count * elem_size)?;
+            let byte_count = count * elem_size;
+            let ab = alloc_array_buffer(rt, byte_count)?;
             let out_ref = alloc_typed_array(rt, ta.kind, ab, 0, count);
-            let out_val = JsValue::from_object(out_ref);
-            rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
-                rt.root_push(out_val)?;
-
-                for i in 0..count {
-                    let v = read_typed_array_elem(rt, ta_ref, begin + i);
-                    write_typed_array_elem(rt, out_ref, i, v)?;
+            if byte_count > 0 {
+                let src_start = ta.byte_offset + begin * elem_size;
+                if let Some(src_bytes) = buffer_bytes(rt, ta.buffer)
+                    && src_start + byte_count <= src_bytes.len()
+                {
+                    let copied = src_bytes[src_start..src_start + byte_count].to_vec();
+                    if let Some(dst_bytes) = buffer_bytes_mut(rt, ab) {
+                        dst_bytes[..byte_count].copy_from_slice(&copied);
+                    }
+                } else {
+                    let out_val = JsValue::from_object(out_ref);
+                    return rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
+                        rt.root_push(out_val)?;
+                        for i in 0..count {
+                            let v = read_typed_array_elem(rt, ta_ref, begin + i);
+                            write_typed_array_elem(rt, out_ref, i, v)?;
+                        }
+                        Ok(out_val)
+                    });
                 }
-                Ok(out_val)
-            })
+            }
+            Ok(JsValue::from_object(out_ref))
         }
         TypedArrayFn::ProtoFill => {
             let (ta_ref, ta) = require_typed_array(rt, this_arg)?;
             let len = ta.length as isize;
             let val = arg(0);
-            let start = if arg(1).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let end = if arg(2).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(2))?) as isize
-            };
-            let a = normalize_slice_idx(start, len);
-            let b = normalize_slice_idx(end, len);
+            let a = normalize_slice_idx(to_slice_bound(rt, arg(1), 0)?, len);
+            let b = normalize_slice_idx(to_slice_bound(rt, arg(2), len)?, len);
             for i in a..b {
                 write_typed_array_elem(rt, ta_ref, i, val)?;
             }
@@ -1813,15 +1815,9 @@ pub fn call_typed_array_native(
                 return Err(JsThrow);
             };
             let len = init_len as isize;
-            let target =
-                normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(0))?) as isize, len);
-            let start =
-                normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(1))?) as isize, len);
-            let end = if arg(2).is_undefined() {
-                init_len
-            } else {
-                normalize_slice_idx(to_integer_or_infinity(rt.to_number(arg(2))?) as isize, len)
-            };
+            let target = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let start = normalize_slice_idx(to_slice_bound(rt, arg(1), 0)?, len);
+            let end = normalize_slice_idx(to_slice_bound(rt, arg(2), len)?, len);
             // Re-validate live length after `to_number` coercions in case user
             // `valueOf()` callbacks shrunk or detached the underlying buffer.
             let Some(live_len) = typed_array_live_len(&rt.heap, ta) else {
@@ -2409,9 +2405,7 @@ pub fn call_typed_array_native(
                 rt.throw_range_error("Invalid SharedArrayBuffer grow length");
                 return Err(JsThrow);
             }
-            if let ObjectKind::SharedArrayBuffer(sab) = &mut rt.heap.get_object_mut(sab_ref).kind {
-                sab.data.resize(new_len, 0);
-            }
+            try_resize_buf(rt, sab_ref, new_len, "SharedArrayBuffer allocation failed")?;
             Ok(JsValue::UNDEFINED)
         }
         TypedArrayFn::SharedArrayBufferProtoSlice => {
@@ -2420,18 +2414,8 @@ pub fn call_typed_array_native(
                 ObjectKind::SharedArrayBuffer(sab) => sab.data.len() as isize,
                 _ => 0,
             };
-            let start = if arg(0).is_undefined() {
-                0
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(0))?) as isize
-            };
-            let end = if arg(1).is_undefined() {
-                len
-            } else {
-                to_integer_or_infinity(rt.to_number(arg(1))?) as isize
-            };
-            let first = normalize_slice_idx(start, len);
-            let final_idx = normalize_slice_idx(end, len);
+            let first = normalize_slice_idx(to_slice_bound(rt, arg(0), 0)?, len);
+            let final_idx = normalize_slice_idx(to_slice_bound(rt, arg(1), len)?, len);
             let new_len = final_idx.saturating_sub(first);
             // ECMA-262 SpeciesConstructor(O, %SharedArrayBuffer%)
             let ctor = rt.get_property_sym(this_arg, crate::intern::SYM_CONSTRUCTOR)?;
@@ -2761,7 +2745,7 @@ fn validate_waitable_typed_array(
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
     };
-    let ta = **ta;
+    let ta = *ta;
     if !matches!(ta.kind, TypedArrayKind::Int32 | TypedArrayKind::BigInt64) {
         rt.throw_type_error("Atomics wait/notify requires Int32Array or BigInt64Array");
         return Err(JsThrow);
@@ -2791,7 +2775,7 @@ fn validate_integer_typed_array(rt: &mut Runtime, v: JsValue) -> JsResult<(GcRef
         rt.throw_type_error("Atomics argument must be an integer TypedArray");
         return Err(JsThrow);
     };
-    let ta = **ta;
+    let ta = *ta;
     if matches!(
         ta.kind,
         TypedArrayKind::Uint8Clamped
@@ -2944,4 +2928,23 @@ fn atomics_compare_exchange(
         write_atomic_bits(rt, &ta, idx, replacement)?;
     }
     Ok(bits_to_atomic_jsval(rt, ta.kind, old))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_ta_byte_len;
+    use crate::runtime::Runtime;
+
+    #[test]
+    fn checked_ta_byte_len_rejects_multiplication_overflow_with_range_error() {
+        let mut rt = Runtime::new();
+        assert_eq!(checked_ta_byte_len(&mut rt, 16, 8).unwrap(), 128);
+        let overflow_len = (usize::MAX / 8) + 1;
+        assert!(checked_ta_byte_len(&mut rt, overflow_len, 8).is_err());
+        let msg = rt.format_display(rt.pending_exception);
+        assert!(
+            msg.contains("RangeError") && msg.contains("Invalid typed array length"),
+            "unexpected error: {msg}"
+        );
+    }
 }

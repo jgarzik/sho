@@ -41,6 +41,7 @@ pub(crate) fn run_script_tier0(
     script_id: u32,
     src: &str,
     compiled: CompiledBytecode,
+    module_specifier: Option<String>,
 ) -> JsResult<JsValue> {
     let has_lazy = !compiled.lazy_entries.is_empty();
     if has_lazy {
@@ -62,7 +63,7 @@ pub(crate) fn run_script_tier0(
                 import_namespaces: Vec::new(),
                 import_ns_names: Vec::new(),
                 module_meta: None,
-                module_specifier: None,
+                module_specifier,
                 hotness: u32::MAX,
                 tier_up_threshold: u32::MAX,
                 wasm_bytes: 0,
@@ -71,14 +72,14 @@ pub(crate) fn run_script_tier0(
                 is_delazified: false,
             },
         );
-        rt.active_scripts.push(script_id);
+        rt.push_active_script(script_id);
     }
 
     let global_this = JsValue::from_object(rt.global_obj);
     let res = exec::exec_bytecode(rt, &compiled.module, 0, global_this, &[], None);
 
     if has_lazy {
-        rt.active_scripts.pop();
+        rt.pop_active_script();
     }
     res
 }
@@ -144,12 +145,12 @@ pub(crate) fn run_direct_tier0(
                 is_delazified: false,
             },
         );
-        rt.active_scripts.push(script_id);
+        rt.push_active_script(script_id);
     }
 
     let res = exec::exec_bytecode(rt, &compiled.module, 0, this_val, &[], cur_env);
     if has_lazy {
-        rt.active_scripts.pop();
+        rt.pop_active_script();
     }
     res
 }
@@ -320,7 +321,7 @@ mod tests {
         let prog = parse_program_with_lazy(src, false, LazyParseConfig::DEFAULT)
             .unwrap_or_else(|e| panic!("parse failed: {e}"));
         let bc = compile_script_tier0(rt, 0, &prog).expect("expected Tier-0 bytecode compilation");
-        run_script_tier0(rt, 0, src, bc).expect("Tier-0 execution failed")
+        run_script_tier0(rt, 0, src, bc, None).expect("Tier-0 execution failed")
     }
 
     #[test]
@@ -345,7 +346,7 @@ mod tests {
         )
         .expect("parse");
         let bc = compile_script_tier0(&mut rt, 1, &prog).expect("tier0");
-        assert!(run_script_tier0(&mut rt, 1, "typeof late; const late = 1;", bc).is_err());
+        assert!(run_script_tier0(&mut rt, 1, "typeof late; const late = 1;", bc, None).is_err());
 
         // Direct eval reading an outer closure `JsEnv` variable.
         let mut env = crate::gc::JsEnv::new(None, vec![JsValue::from_i32(41)]);
@@ -427,21 +428,16 @@ mod tests {
         assert!(compile_direct_tier0(&mut rt, 0, &cap_eval, None).is_none());
 
         // Lazy child with direct `eval` inside a function bails the parent out of Tier-0.
-        let pad = " ".repeat(9000);
-        let lazy_eval_src = format!(
-            "{pad}(function () {{ var secret = 1; function peek() {{ let a=1,b=2,c=3,d=4; return eval('secret'); }} return peek(); }})()"
-        );
+        let lazy_eval_src = "(function () { var secret = 1; function peek() { let a=1,b=2,c=3,d=4; return eval('secret'); } return peek(); })()";
         let lazy_eval_prog =
-            parse_program_with_lazy(&lazy_eval_src, false, LazyParseConfig::DEFAULT)
+            parse_program_with_lazy(lazy_eval_src, false, LazyParseConfig::FORCE_ALL)
                 .expect("parse");
         assert!(compile_script_tier0(&mut rt, 0, &lazy_eval_prog).is_none());
 
         // Lazy arrow using `arguments` inside a function bails out of Tier-0.
-        let lazy_args_src = format!(
-            "{pad}(function () {{ const g = () => {{ let a=1,b=2,c=3,d=4; return arguments[0]; }}; return g(); }})(9)"
-        );
+        let lazy_args_src = "(function () { const g = () => { let a=1,b=2,c=3,d=4; return arguments[0]; }; return g(); })(9)";
         let lazy_args_prog =
-            parse_program_with_lazy(&lazy_args_src, false, LazyParseConfig::DEFAULT)
+            parse_program_with_lazy(lazy_args_src, false, LazyParseConfig::FORCE_ALL)
                 .expect("parse");
         assert!(compile_script_tier0(&mut rt, 0, &lazy_args_prog).is_none());
     }
@@ -488,7 +484,7 @@ mod tests {
         );
         assert!(fib_bc.module.funcs[1].parent_lazy.is_some());
         assert_eq!(
-            run_script_tier0(&mut rt, 10, fib_src, fib_bc)
+            run_script_tier0(&mut rt, 10, fib_src, fib_bc, None)
                 .unwrap()
                 .as_int(),
             Some(8)
@@ -534,10 +530,27 @@ mod tests {
         );
 
         // Lazy function `.length` stops at the first default parameter per ECMA-262 15.2.4.
-        let pad = " ".repeat(9000);
-        let def_src = format!(
-            "{pad}function withDefaults(a, b = 1, c) {{ let x = 1; let y = 2; let z = 3; return a + b + x + y + z; }} withDefaults.length;"
+        let def_src = "function withDefaults(a, b = 1, c) { let x = 1; let y = 2; let z = 3; return a + b + x + y + z; } withDefaults.length;";
+        let def_prog =
+            parse_program_with_lazy(def_src, false, LazyParseConfig::FORCE_ALL).expect("parse");
+        let def_bc = compile_script_tier0(&mut rt, 13, &def_prog).expect("tier0");
+        assert_eq!(
+            run_script_tier0(
+                &mut rt,
+                13,
+                def_src,
+                def_bc,
+                Some("/tmp/lib/big.cjs".to_owned()),
+            )
+            .unwrap()
+            .as_int(),
+            Some(1)
         );
-        assert_eq!(eval_tier0(&mut rt, &def_src).as_int(), Some(1));
+        assert_eq!(
+            rt.scripts[13]
+                .as_ref()
+                .and_then(|s| s.module_specifier.as_deref()),
+            Some("/tmp/lib/big.cjs")
+        );
     }
 }

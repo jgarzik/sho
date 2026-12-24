@@ -5,7 +5,7 @@ use std::any::Any;
 use crate::browser::bridge::{DocEngine, GetKey, NodeKind};
 use crate::ext::{HostState, HostTracer};
 use crate::fxhash::FxHashMap;
-use crate::host::{host_clock_now_ms, host_ipc_call};
+use crate::host::{CLOCK_MONOTONIC_NS, host_clock_now_ms, host_clock_read_u64, host_ipc_call};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsValue};
 
@@ -63,6 +63,7 @@ pub struct BrowserState {
     /// Named JS roots (`controller`, `document`, `flushMutations`, etc.).
     pub roots: FxHashMap<String, JsValue>,
     pub boot_ms: f64,
+    pub boot_mono_ns: u64,
     pub console_logs: Vec<(String, String)>,
     /// Number of host-bundled fonts already opened into `shomado_font`.
     pub booted_fonts: u8,
@@ -71,12 +72,16 @@ pub struct BrowserState {
 impl BrowserState {
     /// Creates a fresh [`BrowserState`] from `boot`.
     pub fn from_boot(boot: BrowserBootConfig) -> Self {
+        let boot_ms = host_clock_now_ms();
+        let boot_mono_ns = host_clock_read_u64(CLOCK_MONOTONIC_NS)
+            .unwrap_or_else(|| (boot_ms.max(0) as u64).saturating_mul(1_000_000));
         Self {
             boot,
             doc_engine: DocEngine::new(),
             wrappers: FxHashMap::default(),
             roots: FxHashMap::default(),
-            boot_ms: host_clock_now_ms() as f64,
+            boot_ms: boot_ms as f64,
+            boot_mono_ns,
             console_logs: Vec::new(),
             booted_fonts: 0,
         }
