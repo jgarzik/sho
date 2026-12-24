@@ -14,7 +14,7 @@
     "wasm/js/src/runtime/property.rs": 2806,
     "wasm/js/src/temporal.rs": 4829,
     "wasm/js/src/typed_array.rs": 2932,
-    "wasm/js/src/wasm_api.rs": 2858,
+    "wasm/js/src/wasm_api.rs": 2848,
     "wasm/regexp/src/parser.rs": 2109,
     "wasm/wasi/src/canon.rs": 2405,
     "wasm/wasi/src/component.rs": 2667

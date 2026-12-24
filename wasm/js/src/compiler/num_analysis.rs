@@ -1038,22 +1038,25 @@ fn expr_is_definitely_number(
 }
 
 /// Returns `true` when `expr` is guaranteed to evaluate to an `i32` or `u32`
-/// integer in `[-2^31, 2^32 - 1]` (always safely within `[-2^48, 2^48]`).
-fn expr_has_i32_or_u32_bound(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Unary(UnaryOp::BitNot, _)
-            | Expr::Binary(
-                BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::BitXor
-                    | BinOp::Shl
-                    | BinOp::Shr
-                    | BinOp::UShr,
-                _,
-                _
-            )
-    )
+/// JS Number in `[-2^31, 2^32 - 1]` (never an arbitrary-precision `BigInt`).
+fn expr_has_i32_or_u32_bound(
+    expr: &Expr,
+    ident_res: &HashMap<usize, usize>,
+    kinds: &HashMap<usize, LocalNumKind>,
+) -> bool {
+    match expr {
+        Expr::Binary(BinOp::UShr, _, _) => true,
+        Expr::Unary(UnaryOp::BitNot, inner) => expr_is_definitely_number(inner, ident_res, kinds),
+        Expr::Binary(
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            l,
+            r,
+        ) => {
+            expr_is_definitely_number(l, ident_res, kinds)
+                || expr_is_definitely_number(r, ident_res, kinds)
+        }
+        _ => false,
+    }
 }
 
 fn is_bounded_for_int(
@@ -1061,6 +1064,7 @@ fn is_bounded_for_int(
     info: &VarInfo<'_>,
     ident_res: &HashMap<usize, usize>,
     const_ints: &HashMap<usize, i64>,
+    kinds: &HashMap<usize, LocalNumKind>,
     bounded_small_ints: &HashSet<usize>,
 ) -> bool {
     if info.writes.len() != 1 || info.for_update_writes != 1 {
@@ -1117,7 +1121,7 @@ fn is_bounded_for_int(
             // (e.g. parameters, `.length`, `Infinity`) fall through to exact
             // IEEE-754 `LocalNumKind::F64`.
             let safe_upper_bound = static_bound
-                || expr_has_i32_or_u32_bound(r)
+                || expr_has_i32_or_u32_bound(r, ident_res, kinds)
                 || (matches!(r.as_ref(), Expr::Ident(_))
                     && ident_res
                         .get(&(r.as_ref() as *const Expr as usize))
@@ -1286,6 +1290,7 @@ pub(super) fn infer_local_numeric_kinds(
                 info,
                 &collector.ident_res,
                 &const_ints,
+                &kinds,
                 &bounded_small_ints,
             ) {
                 kinds.insert(id, LocalNumKind::Int);
@@ -1450,6 +1455,25 @@ mod tests {
         assert_eq!(
             bit_b.locals.values().copied().collect::<Vec<_>>(),
             vec![LocalNumKind::Int]
+        );
+
+        let ushr_b = analyze_fn("function f(a, b) { for (let i = 0; i < (a >>> b); i++) {} }");
+        assert_eq!(
+            ushr_b.locals.values().copied().collect::<Vec<_>>(),
+            vec![LocalNumKind::Int]
+        );
+
+        let bigint_shift =
+            analyze_fn("function f() { for (let i = 0; i < (1n << 60n); i += 1024) {} }");
+        assert_eq!(
+            bigint_shift.locals.values().copied().collect::<Vec<_>>(),
+            vec![LocalNumKind::F64]
+        );
+
+        let dyn_bit = analyze_fn("function f(a, b) { for (let i = 0; i < (a | b); i++) {} }");
+        assert_eq!(
+            dyn_bit.locals.values().copied().collect::<Vec<_>>(),
+            vec![LocalNumKind::F64]
         );
 
         let lit_b = analyze_fn("function f() { for (let i = 0; i < 1000; i++) {} }");

@@ -1042,19 +1042,21 @@ fn alloc_wasm_mem_bytes(
     rt: &mut Runtime,
     byte_len: usize,
     root_mem: Option<GcRef>,
-    err_msg: &str,
 ) -> JsResult<Vec<u8>> {
     if let Some(d) = try_alloc_zeroed_bytes(byte_len) {
         return Ok(d);
     }
-    let saved = rt.shadow.sp();
-    let rooted = root_mem.is_some_and(|r| rt.try_root_push(JsValue::from_object(r)).is_some());
-    rt.gc_collect();
-    if rooted {
-        rt.shadow.pop_to(saved);
+    if let Some(r) = root_mem {
+        let saved = rt.shadow.sp();
+        if rt.try_root_push(JsValue::from_object(r)).is_some() {
+            rt.gc_collect();
+            rt.shadow.pop_to(saved);
+        }
+    } else {
+        rt.gc_collect();
     }
     try_alloc_zeroed_bytes(byte_len).ok_or_else(|| {
-        rt.throw_range_error(err_msg);
+        rt.throw_range_error("WebAssembly.Memory buffer allocation failed");
         JsThrow
     })
 }
@@ -1081,24 +1083,22 @@ fn read_host_mem_checked(rt: &mut Runtime, host_id: u32, dst: &mut [u8]) -> JsRe
 }
 
 fn sync_single_memory_to_host_raw(rt: &Runtime, mem_ref: GcRef) -> Result<(), i32> {
-    let ObjectKind::WasmMemory(m) = &rt.heap.get_object(mem_ref).kind else {
-        return Ok(());
-    };
-    let Some(hid) = m.host_id else { return Ok(()) };
-    match &rt.heap.get_object(m.buffer).kind {
-        ObjectKind::ArrayBuffer(ab) if !ab.detached && !ab.data.is_empty() => {
-            host_wasm_mem_write(hid, 0, &ab.data)
-        }
-        _ => Ok(()),
+    if let ObjectKind::WasmMemory(m) = &rt.heap.get_object(mem_ref).kind
+        && let Some(hid) = m.host_id
+        && let ObjectKind::ArrayBuffer(ab) = &rt.heap.get_object(m.buffer).kind
+        && !ab.detached
+        && !ab.data.is_empty()
+    {
+        return host_wasm_mem_write(hid, 0, &ab.data);
     }
+    Ok(())
 }
 
 fn sync_single_memory_to_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()> {
-    if sync_single_memory_to_host_raw(rt, mem_ref).is_err() {
+    sync_single_memory_to_host_raw(rt, mem_ref).map_err(|_| {
         rt.throw_range_error("WebAssembly.Memory host write sync failed");
-        return Err(JsThrow);
-    }
-    Ok(())
+        JsThrow
+    })
 }
 
 fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()> {
@@ -1117,12 +1117,7 @@ fn sync_single_memory_from_host(rt: &mut Runtime, mem_ref: GcRef) -> JsResult<()
             (ab.detached, ab.wasm_memory, ab.data) = (true, None, Vec::new());
         }
         rt.heap.sync_typed_array_views(old_buf);
-        let mut data = alloc_wasm_mem_bytes(
-            rt,
-            byte_len,
-            Some(mem_ref),
-            "WebAssembly.Memory buffer allocation failed",
-        )?;
+        let mut data = alloc_wasm_mem_bytes(rt, byte_len, Some(mem_ref))?;
         read_host_mem_checked(rt, hid, &mut data)?;
         let new_buf = alloc_wasm_ab(rt, data, Some(mem_ref));
         if let ObjectKind::WasmMemory(m) = &mut rt.heap.get_object_mut(mem_ref).kind {
@@ -1177,12 +1172,7 @@ fn wrap_host_memory(rt: &mut Runtime, host_id: u32, maximum: Option<u32>) -> JsR
     }
     let pages = host_wasm_mem_size(host_id).unwrap_or(0);
     let byte_len = (pages as usize).saturating_mul(65536);
-    let mut data = alloc_wasm_mem_bytes(
-        rt,
-        byte_len,
-        None,
-        "WebAssembly.Memory buffer allocation failed",
-    )?;
+    let mut data = alloc_wasm_mem_bytes(rt, byte_len, None)?;
     read_host_mem_checked(rt, host_id, &mut data)?;
     let buf_ref = alloc_wasm_ab(rt, data, None);
     let mut mem = JsObject::new_ordinary(Some(rt.intrinsics.wasm_memory_proto));
@@ -2066,7 +2056,7 @@ pub fn wasm_memory_ctor(rt: &mut Runtime, is_construct: bool, desc: JsValue) -> 
         return Err(JsThrow);
     }
     rt.maybe_gc();
-    let data = alloc_wasm_mem_bytes(rt, byte_len, None, "Failed to allocate WebAssembly.Memory")?;
+    let data = alloc_wasm_mem_bytes(rt, byte_len, None)?;
     let host_res = match host_wasm_mem_new(pages, maximum) {
         Err(-4) => {
             rt.gc_collect();
