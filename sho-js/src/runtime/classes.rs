@@ -497,6 +497,36 @@ impl Runtime {
         };
         script.hotness = script.hotness.saturating_add(weight);
         if script.hotness >= script.tier_up_threshold {
+            // Snapshot live `PropIc` monomorphic shapes into `ScriptFeedback`
+            // before launching background Tier-2 optimization.
+            script.feedback.prop_ic_snapshot = script
+                .prop_ics
+                .iter()
+                .map(|ic| {
+                    let mut ps = crate::feedback::PropSiteFeedback::Uninit;
+                    for e in &ic.entries {
+                        if e.shape_id == crate::runtime::PROP_IC_EMPTY_SHAPE {
+                            continue;
+                        }
+                        let is_inline = (e.slot as usize) < crate::gc::INLINE_PROP_SLOTS;
+                        if e.holder_ref == crate::runtime::PROP_IC_NO_HOLDER {
+                            ps.observe_own(
+                                crate::value::ShapeId(e.shape_id),
+                                e.slot as u16,
+                                is_inline,
+                            );
+                        } else {
+                            ps.observe_proto(
+                                crate::value::ShapeId(e.shape_id),
+                                crate::value::ShapeId(e.holder_ref),
+                                e.slot as u16,
+                                is_inline,
+                            );
+                        }
+                    }
+                    ps
+                })
+                .collect();
             let cost = if !script.is_delazified
                 && script.funcs.len() <= 8
                 && script.wasm_bytes <= 64 * 1024
@@ -556,6 +586,9 @@ impl Runtime {
             self.poll_pending_tier2();
         }
         if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
+            self.record_compiled_entry_feedback_rooted(
+                script_id, table_slot, this_slot, args_base, argc,
+            );
             self.maybe_tier_up_script(script_id, false, 1);
         }
         let saved_sp = self.shadow.sp();
@@ -967,6 +1000,7 @@ impl Runtime {
             self.poll_pending_tier2();
         }
         if self.unoptimized_scripts != 0 && script_id >= self.reserved_aot_scripts {
+            self.record_compiled_entry_feedback(script_id, table_slot, this_arg, args);
             self.maybe_tier_up_script(script_id, false, 1);
         }
         let saved_sp = self.shadow.sp();
@@ -1258,6 +1292,99 @@ impl Runtime {
             self.heap.get_object(obj_ref).kind,
             ObjectKind::RegExp(_)
         ))
+    }
+
+    /// Samples parameter types and receiver shape for a Tier-1 compiled function
+    /// during its warmup profiling window (`call_count <= PROFILE_CALL_LIMIT`).
+    fn record_compiled_entry_feedback(
+        &mut self,
+        script_id: u32,
+        table_slot: u32,
+        this_arg: JsValue,
+        args: &[JsValue],
+    ) {
+        let Some((func_idx, param_count)) = self
+            .scripts
+            .get(script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| {
+                let fidx = s.funcs.iter().position(|f| f.table_slot == table_slot)?;
+                let fb = s.feedback.funcs.get(fidx)?;
+                (fb.call_count < crate::feedback::PROFILE_CALL_LIMIT)
+                    .then_some((fidx, fb.param_types.len()))
+            })
+        else {
+            return;
+        };
+        let this_shape = this_arg
+            .as_object_ref()
+            .map(|r| self.heap.get_object(r).shape);
+        let mut types = [crate::feedback::TypeFeedback::NONE; 8];
+        let mut ta_kinds = [None; 8];
+        let n = param_count.min(8);
+        for i in 0..n {
+            let v = args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
+            types[i] = crate::feedback::TypeFeedback::classify(self, v);
+            if let Some(oref) = v.as_object_ref()
+                && let ObjectKind::TypedArray(ta) = &self.heap.get_object(oref).kind
+            {
+                ta_kinds[i] = Some(ta.kind);
+            }
+        }
+        if let Some(Some(script)) = self.scripts.get_mut(script_id as usize)
+            && let Some(fb) = script.feedback.funcs.get_mut(func_idx)
+        {
+            fb.call_count = fb.call_count.saturating_add(1);
+            if let Some(sid) = this_shape {
+                match fb.this_shape {
+                    None => fb.this_shape = Some(sid),
+                    Some(prev) if prev == sid => {}
+                    Some(_) => fb.this_shape = Some(crate::value::ShapeId(u32::MAX)),
+                }
+            }
+            for i in 0..n {
+                fb.param_types[i].merge(types[i]);
+                if let Some(k) = ta_kinds[i] {
+                    if fb.param_ta_kinds[i].is_none() {
+                        fb.param_ta_kinds[i] = Some(k);
+                    } else if fb.param_ta_kinds[i] != Some(k) {
+                        fb.param_types[i].merge(crate::feedback::TypeFeedback::OBJECT);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rooted-stack variant of [`Self::record_compiled_entry_feedback`].
+    fn record_compiled_entry_feedback_rooted(
+        &mut self,
+        script_id: u32,
+        table_slot: u32,
+        this_slot: u32,
+        args_base: u32,
+        argc: u32,
+    ) {
+        let should_sample = self
+            .scripts
+            .get(script_id as usize)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|s| {
+                s.funcs
+                    .iter()
+                    .position(|f| f.table_slot == table_slot)
+                    .and_then(|fidx| s.feedback.funcs.get(fidx))
+                    .is_some_and(|fb| fb.call_count < crate::feedback::PROFILE_CALL_LIMIT)
+            });
+        if !should_sample {
+            return;
+        }
+        let this_arg = self.shadow.get(this_slot as usize);
+        let n = (argc as usize).min(8);
+        let mut stack_args = [JsValue::UNDEFINED; 8];
+        for (i, dst) in stack_args[..n].iter_mut().enumerate() {
+            *dst = self.shadow.get(args_base as usize + i);
+        }
+        self.record_compiled_entry_feedback(script_id, table_slot, this_arg, &stack_args[..n]);
     }
 
     /// Cooperative periodic check invoked from Tier-0 and compiled JS loop

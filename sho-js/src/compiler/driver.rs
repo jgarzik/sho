@@ -227,6 +227,8 @@ fn instantiate_and_run_compiled(
     };
     let entry_slot = funcs[0].table_slot;
     let ic_count = compiled.prop_ic_count as usize;
+    let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
+    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
     rt.register_script(
         script_id,
         CompiledScript {
@@ -257,6 +259,7 @@ fn instantiate_and_run_compiled(
             clif_module: inst.clif_module,
             export_slots: table_slots,
             tier2_pending: None,
+            feedback,
         },
     );
 
@@ -540,6 +543,8 @@ pub fn delazify_function(
     let tier_up_threshold = compute_tier_up_threshold(funcs.len(), code_size);
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
+    let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
+    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
     rt.register_script(
         child_script_id,
         CompiledScript {
@@ -570,6 +575,7 @@ pub fn delazify_function(
             clif_module: inst.clif_module,
             export_slots: table_slots,
             tier2_pending: None,
+            feedback,
         },
     );
 
@@ -823,6 +829,8 @@ pub fn compile_and_instantiate_module(
     let tier_up_threshold = compute_tier_up_threshold(funcs.len(), code_size);
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
+    let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
+    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
     rt.register_script(
         script_id,
         CompiledScript {
@@ -860,6 +868,7 @@ pub fn compile_and_instantiate_module(
             clif_module: inst.clif_module,
             export_slots: table_slots,
             tier2_pending: None,
+            feedback,
         },
     );
     Ok((script_id, init_slot, entry_slot))

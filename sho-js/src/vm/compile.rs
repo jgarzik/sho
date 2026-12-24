@@ -1230,6 +1230,7 @@ impl<'a, 'b> FnCompiler<'a, 'b> {
             parent_lazy: None,
             hotness: Cell::new(0),
             promotion_failed: Cell::new(false),
+            feedback: std::cell::RefCell::new(crate::feedback::FunctionFeedback::default()),
         });
         let mut compiled_fn =
             compile_func_node(self.mb, f, self.is_strict, self.allow_loops, child_outer)?;
@@ -1456,6 +1457,7 @@ fn compile_func_node(
         parent_lazy: None,
         hotness: Cell::new(0),
         promotion_failed: Cell::new(false),
+        feedback: std::cell::RefCell::new(crate::feedback::FunctionFeedback::new(arity as usize)),
     })
 }
 
@@ -1627,6 +1629,7 @@ pub(crate) fn try_compile_program(
         parent_lazy: None,
         hotness: Cell::new(0),
         promotion_failed: Cell::new(false),
+        feedback: std::cell::RefCell::new(crate::feedback::FunctionFeedback::default()),
     });
 
     let outer_envs: Vec<Vec<OuterEnvEntry>> = outer_env_specs
@@ -1777,6 +1780,7 @@ pub(crate) fn try_compile_lazy_func(
         parent_lazy: None,
         hotness: Cell::new(0),
         promotion_failed: Cell::new(false),
+        feedback: std::cell::RefCell::new(crate::feedback::FunctionFeedback::default()),
     });
     let compiled = compile_func_node(&mut mb, f, parent_strict, true, outer_envs)?;
     mb.funcs[0] = compiled;

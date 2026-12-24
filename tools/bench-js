@@ -407,8 +407,6 @@ def bench_warm_or_steady(
                     str(runs),
                     "--warmup",
                     str(warmup),
-                    "--wasm-path",
-                    str(SHOMADO_JS_WASM),
                     "--json",
                 ],
             )
@@ -441,13 +439,13 @@ def bench_warm_or_steady(
                     "sho": {
                         **s_sum,
                         "samples_ms": sho_data["samples_ms"],
-                        "fuel_consumed": sho_data["fuel_consumed"],
-                        "dynamic_compiles": sho_data["dynamic_compiles"],
-                        "dynamic_wasm_bytes": sho_data["dynamic_wasm_bytes"],
-                        "dynamic_x64_bytes": sho_data["dynamic_x64_bytes"],
-                        "dynamic_compile_ns": sho_data["dynamic_compile_ns"],
-                        "dynamic_instantiate_ns": sho_data["dynamic_instantiate_ns"],
-                        "dynamic_unload_ns": sho_data["dynamic_unload_ns"],
+                        "fuel_consumed": sho_data.get("fuel_consumed", 0),
+                        "dynamic_compiles": sho_data.get("dynamic_compiles", 0),
+                        "dynamic_wasm_bytes": sho_data.get("dynamic_wasm_bytes", 0),
+                        "dynamic_x64_bytes": sho_data.get("dynamic_x64_bytes", 0),
+                        "dynamic_compile_ns": sho_data.get("dynamic_compile_ns", 0),
+                        "dynamic_instantiate_ns": sho_data.get("dynamic_instantiate_ns", 0),
+                        "dynamic_unload_ns": sho_data.get("dynamic_unload_ns", 0),
                     },
                     "node": {
                         **n_sum,
@@ -685,8 +683,6 @@ def run_perf_profile(
                     "1",
                     "--iters",
                     str(sho_iters),
-                    "--wasm-path",
-                    str(SHOMADO_JS_WASM),
                     "--json",
                 ]
                 node_cmd = [

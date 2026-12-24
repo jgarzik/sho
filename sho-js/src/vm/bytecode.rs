@@ -98,6 +98,8 @@ pub struct BytecodeFn {
     /// or exhausted dynamic-code quota) so calls keep executing in Tier-0
     /// without throwing or retrying compilation.
     pub promotion_failed: Cell<bool>,
+    /// Per-function runtime type/call/property/element feedback collected in Tier-0.
+    pub feedback: std::cell::RefCell<crate::feedback::FunctionFeedback>,
 }
 
 /// Compact stack-machine Tier-0 bytecode opcode.

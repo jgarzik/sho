@@ -1,15 +1,4 @@
-//! Direct JS-to-WASM compiler.
-//!
-//! Compiles parsed ES6+ ASTs directly into validated WebAssembly modules
-//! targeting `shoken`'s x86-64-v3 backend, with:
-//! - Compile-time lexical scope and closure capture resolution.
-//! - Direct inline WASM fast paths over 8-byte NaN-boxed `ShadowStack` slots for
-//!   50-bit integer and `f64` arithmetic, comparisons, bitwise ops, literal stores,
-//!   slot copies, and truthiness.
-//! - Structured `try` / `catch` / `finally` / `return` / `break` / `continue`
-//!   unwinding that preserves GC rooting and shadow-stack invariants on every path.
-//! - Dynamic module compilation, linking, and automatic unloading over
-//!   `sho.ring_enter`.
+//! Direct JS-to-Cranelift compiler for `sho-js`.
 
 mod builtins_inline;
 mod capture;
@@ -108,6 +97,7 @@ pub struct PendingFuncMeta {
 pub struct CompiledProgram {
     pub clif: std::sync::Arc<crate::wasm_emit::ClifModule>,
     pub funcs: Vec<PendingFuncMeta>,
+    pub func_asts: Vec<Option<std::sync::Arc<FuncNode>>>,
     pub lazy_funcs: Vec<LazyFuncEntry>,
     pub num_exports: u32,
     pub const_strings: Vec<JsString>,
@@ -169,6 +159,7 @@ pub(super) struct ModuleCompiler<'a> {
     /// WASM type indices for fast register-ABI functions `(rt, env, this, a0..a_{k-1}) -> i64`.
     fast_reg_types: [u32; 4],
     pub(super) funcs: Vec<PendingFuncMeta>,
+    pub(super) func_asts: Vec<Option<std::sync::Arc<FuncNode>>>,
     pub(super) lazy_funcs: Vec<LazyFuncEntry>,
     /// Optional `(defined_func_idx, fast_arity)` per `fn_idx` for direct static calls.
     pub(super) fast_wasm_fns: Vec<Option<(usize, u8)>>,
@@ -232,6 +223,7 @@ impl<'a> ModuleCompiler<'a> {
             js_fn_type,
             fast_reg_types,
             funcs: Vec::new(),
+            func_asts: Vec::new(),
             lazy_funcs: Vec::new(),
             fast_wasm_fns: Vec::new(),
             const_strings: Vec::new(),
@@ -273,6 +265,7 @@ impl<'a> ModuleCompiler<'a> {
         CompiledProgram {
             clif,
             funcs: self.funcs.clone(),
+            func_asts: self.func_asts,
             lazy_funcs: self.lazy_funcs.clone(),
             num_exports,
             const_strings: self.const_strings.clone(),
@@ -589,6 +582,7 @@ impl<'a> ModuleCompiler<'a> {
     fn reserve_func(&mut self, meta: PendingFuncMeta) -> u32 {
         let idx = self.funcs.len() as u32;
         self.funcs.push(meta);
+        self.func_asts.push(None);
         self.fast_wasm_fns.push(None);
         idx
     }
@@ -892,6 +886,9 @@ impl<'a> ModuleCompiler<'a> {
             };
             (fn_idx, abi_slot_idx, fast_info)
         };
+        if !func.is_generator && !func.is_async && func.body.len() <= 256 {
+            self.func_asts[fn_idx as usize] = Some(std::sync::Arc::new(func.clone()));
+        }
 
         if let Some((fast_slot_idx, fast_arity, analysis)) = fast_info {
             let is_leaf = !analysis.has_calls && inline_pure_fields.is_none();

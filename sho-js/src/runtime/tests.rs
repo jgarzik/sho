@@ -700,6 +700,7 @@ fn delazified_script_uses_library_tier_up_weight() {
         clif_module: None,
         export_slots: Vec::new(),
         tier2_pending: None,
+        feedback: crate::feedback::ScriptFeedback::default(),
     };
     rt.register_script(10, make_script(false));
     rt.register_script(11, make_script(true));

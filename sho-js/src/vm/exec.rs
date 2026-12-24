@@ -128,6 +128,14 @@ fn run_frame(
         rt.vm_stack[locals_base + lslot as usize] = v;
     }
 
+    // Sample parameter types into Tier-0 feedback during warmup profiling.
+    let profile_active = {
+        let mut fb = func.feedback.borrow_mut();
+        let slice = &rt.vm_stack[args_root_start..args_root_start + argc];
+        fb.observe_entry(rt, rt.vm_stack[this_slot], slice);
+        fb.call_count <= crate::feedback::PROFILE_CALL_LIMIT
+    };
+
     // Pop temporary argument roots; operand stack starts right after locals.
     rt.vm_stack.truncate(args_root_start);
 
@@ -382,33 +390,81 @@ fn run_frame(
                 rt.vm_stack.push(arr_val);
             }
             Op::GetProp(sym_idx) => {
+                let site_pc = (pc - 1) as u32;
                 let sym = module.const_syms[sym_idx as usize];
                 let obj = *rt.vm_stack.last().unwrap();
+                if profile_active && let Some(oref) = obj.as_object_ref() {
+                    let o = rt.heap.get_object(oref);
+                    if let Some(p) = o.lookup_prop(&rt.shapes, sym)
+                        && !p.attrs.is_accessor()
+                    {
+                        let is_inline = (p.slot as usize) < crate::gc::INLINE_PROP_SLOTS;
+                        func.feedback
+                            .borrow_mut()
+                            .prop_sites
+                            .entry(site_pc)
+                            .or_default()
+                            .observe_own(o.shape, p.slot as u16, is_inline);
+                    }
+                }
                 let val = fast_get_prop_sym(rt, obj, sym)?;
                 *rt.vm_stack.last_mut().unwrap() = val;
             }
             Op::SetProp(sym_idx) => {
+                let site_pc = (pc - 1) as u32;
                 let sym = module.const_syms[sym_idx as usize];
                 let len = rt.vm_stack.len();
                 let obj = rt.vm_stack[len - 2];
                 let val = rt.vm_stack[len - 1];
                 fast_set_prop_sym(rt, obj, sym, val, strict)?;
+                if profile_active && let Some(oref) = obj.as_object_ref() {
+                    let o = rt.heap.get_object(oref);
+                    if let Some(p) = o.lookup_prop(&rt.shapes, sym)
+                        && !p.attrs.is_accessor()
+                    {
+                        let is_inline = (p.slot as usize) < crate::gc::INLINE_PROP_SLOTS;
+                        func.feedback
+                            .borrow_mut()
+                            .prop_sites
+                            .entry(site_pc)
+                            .or_default()
+                            .observe_own(o.shape, p.slot as u16, is_inline);
+                    }
+                }
                 rt.vm_stack.pop();
                 *rt.vm_stack.last_mut().unwrap() = val;
             }
             Op::GetElem => {
+                let site_pc = (pc - 1) as u32;
                 let len = rt.vm_stack.len();
                 let obj = rt.vm_stack[len - 2];
                 let key = rt.vm_stack[len - 1];
+                if profile_active && let Some(oref) = obj.as_object_ref() {
+                    func.feedback
+                        .borrow_mut()
+                        .elem_sites
+                        .entry(site_pc)
+                        .or_default()
+                        .observe_obj(rt, oref, false);
+                }
                 let val = fast_get_elem(rt, obj, key)?;
                 rt.vm_stack.pop();
                 *rt.vm_stack.last_mut().unwrap() = val;
             }
             Op::SetElem => {
+                let site_pc = (pc - 1) as u32;
                 let len = rt.vm_stack.len();
                 let obj = rt.vm_stack[len - 3];
                 let key = rt.vm_stack[len - 2];
                 let val = rt.vm_stack[len - 1];
+                if profile_active && let Some(oref) = obj.as_object_ref() {
+                    func.feedback
+                        .borrow_mut()
+                        .elem_sites
+                        .entry(site_pc)
+                        .or_default()
+                        .observe_obj(rt, oref, false);
+                }
                 rt.set_property_val(obj, key, val, strict)?;
                 rt.vm_stack.truncate(len - 2);
                 *rt.vm_stack.last_mut().unwrap() = val;
@@ -740,6 +796,10 @@ fn run_frame(
             }
             Op::Backedge(target) => {
                 func.hotness.set(func.hotness.get().saturating_add(1));
+                if profile_active {
+                    let mut fb = func.feedback.borrow_mut();
+                    fb.loop_backedges = fb.loop_backedges.saturating_add(1);
+                }
                 rt.check_loop_interrupt(1)?;
                 pc = target as usize;
             }
@@ -749,19 +809,27 @@ fn run_frame(
 
             // --- Calls ---
             Op::Call(argc_u16) => {
+                let site_pc = (pc - 1) as u32;
                 let argc = argc_u16 as usize;
                 let callee_idx = rt.vm_stack.len() - 1 - argc;
                 let callee = rt.vm_stack[callee_idx];
+                if profile_active {
+                    record_call_site_feedback(rt, &func.feedback, site_pc, callee);
+                }
                 let call_args: Vec<JsValue> = rt.vm_stack[callee_idx + 1..].to_vec();
                 let ret = rt.call_value(callee, JsValue::UNDEFINED, &call_args)?;
                 rt.vm_stack.truncate(callee_idx);
                 rt.vm_stack.push(ret);
             }
             Op::CallWithThis(argc_u16) => {
+                let site_pc = (pc - 1) as u32;
                 let n = argc_u16 as usize;
                 let recv_idx = rt.vm_stack.len() - 2 - n;
                 let recv = rt.vm_stack[recv_idx];
                 let callee = rt.vm_stack[recv_idx + 1];
+                if profile_active {
+                    record_call_site_feedback(rt, &func.feedback, site_pc, callee);
+                }
                 let call_args: Vec<JsValue> = rt.vm_stack[recv_idx + 2..].to_vec();
                 let ret = rt.call_value(callee, recv, &call_args)?;
                 rt.vm_stack.truncate(recv_idx);
@@ -981,4 +1049,27 @@ fn env_or_global_typeof(rt: &mut Runtime, cur_env: Option<GcRef>, sym: SymId) ->
     };
     let ty = rt.typeof_str(v);
     Ok(rt.alloc_string(ty))
+}
+
+fn record_call_site_feedback(
+    rt: &Runtime,
+    fb_cell: &std::cell::RefCell<crate::feedback::FunctionFeedback>,
+    site_pc: u32,
+    callee: JsValue,
+) {
+    let mut fb = fb_cell.borrow_mut();
+    let entry = fb.call_sites.entry(site_pc).or_default();
+    if let Some(oref) = callee.as_object_ref()
+        && let ObjectKind::Function(JsFunction::Compiled(cf)) = &rt.heap.get_object(oref).kind
+    {
+        let func_idx = rt
+            .scripts
+            .get(cf.script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.funcs.iter().position(|f| f.table_slot == cf.table_slot))
+            .map_or(u32::MAX, |i| i as u32);
+        entry.observe_compiled(cf.script_id, func_idx, cf.table_slot, cf.fast_table_slot);
+    } else {
+        entry.observe_non_compiled();
+    }
 }

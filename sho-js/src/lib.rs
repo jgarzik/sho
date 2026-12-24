@@ -18,6 +18,7 @@ pub mod compiler;
 pub mod date;
 pub mod error;
 pub mod ext;
+pub mod feedback;
 pub mod fxhash;
 pub mod gc;
 pub mod host;

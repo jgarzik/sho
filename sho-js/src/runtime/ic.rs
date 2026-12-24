@@ -333,6 +333,8 @@ pub struct CompiledScript {
     /// Completion slot for in-flight background Cranelift Tier-2 compilation.
     pub tier2_pending:
         Option<std::sync::Arc<std::sync::OnceLock<Option<crate::clif_emit::NativeCompiledModule>>>>,
+    /// Per-function feedback vectors and retained ASTs for Rank-2 JS-SSA Tier-2.
+    pub feedback: crate::feedback::ScriptFeedback,
 }
 
 /// Target of an ES module export entry.
@@ -648,6 +650,7 @@ impl super::Runtime {
             if let Some(Some(script)) = self.scripts.get_mut(sid as usize) {
                 script.tier2_pending = None;
                 script.clif_module = None;
+                script.feedback.release_asts();
                 if let Some((arena, offsets)) = outcome
                     && offsets.len() == script.export_slots.len()
                 {

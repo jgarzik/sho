@@ -75,6 +75,7 @@ pub(crate) fn run_script_tier0(
                 clif_module: None,
                 export_slots: Vec::new(),
                 tier2_pending: None,
+                feedback: crate::feedback::ScriptFeedback::default(),
             },
         );
         rt.push_active_script(script_id);
@@ -153,6 +154,7 @@ pub(crate) fn run_direct_tier0(
                 clif_module: None,
                 export_slots: Vec::new(),
                 tier2_pending: None,
+                feedback: crate::feedback::ScriptFeedback::default(),
             },
         );
         rt.push_active_script(script_id);
