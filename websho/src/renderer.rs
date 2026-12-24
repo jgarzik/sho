@@ -120,20 +120,58 @@ fn resolve_renderer_exe() -> Result<PathBuf, String> {
     ))
 }
 
-fn send_all_nosig(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        // SAFETY: `fd` is a valid open `AF_UNIX` stream socket and `buf` is valid for reads.
-        let rc = unsafe {
-            libc::send(
-                fd,
-                buf.as_ptr().cast::<libc::c_void>(),
-                buf.len(),
-                libc::MSG_NOSIGNAL,
-            )
+fn poll_fd_event(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io::Result<bool> {
+    loop {
+        let timeout_ms: libc::c_int = match deadline {
+            None => -1,
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return Ok(false);
+                }
+                let rem = dl.duration_since(now).as_millis();
+                rem.clamp(1, i32::MAX as u128) as libc::c_int
+            }
         };
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to 1 initialized `pollfd` struct.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(rc > 0);
+    }
+}
+
+fn send_all_nosig(fd: RawFd, mut buf: &[u8], deadline: Option<Instant>) -> io::Result<()> {
+    let flags = if deadline.is_some() {
+        libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT
+    } else {
+        libc::MSG_NOSIGNAL
+    };
+    while !buf.is_empty() {
+        // SAFETY: `fd` is a valid open `AF_UNIX` stream socket and `buf` is valid for reads.
+        let rc = unsafe { libc::send(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len(), flags) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if deadline.is_some() && err.kind() == io::ErrorKind::WouldBlock {
+                if !poll_fd_event(fd, libc::POLLOUT, deadline)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "renderer IPC send timed out",
+                    ));
+                }
                 continue;
             }
             return Err(err);
@@ -150,6 +188,15 @@ fn send_all_nosig(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
 }
 
 fn write_frame(fd: RawFd, tag: u8, payload: &[u8]) -> io::Result<()> {
+    write_frame_deadline(fd, tag, payload, None)
+}
+
+fn write_frame_deadline(
+    fd: RawFd,
+    tag: u8,
+    payload: &[u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -159,39 +206,12 @@ fn write_frame(fd: RawFd, tag: u8, payload: &[u8]) -> io::Result<()> {
     let mut hdr = [0u8; 5];
     hdr[0] = tag;
     hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    send_all_nosig(fd, &hdr)?;
-    send_all_nosig(fd, payload)
+    send_all_nosig(fd, &hdr, deadline)?;
+    send_all_nosig(fd, payload, deadline)
 }
 
 fn poll_readable(fd: RawFd, deadline: Option<Instant>) -> io::Result<bool> {
-    loop {
-        let timeout_ms: libc::c_int = match deadline {
-            None => -1,
-            Some(dl) => {
-                let now = Instant::now();
-                if now >= dl {
-                    return Ok(false);
-                }
-                let rem = dl.duration_since(now).as_millis();
-                rem.clamp(1, i32::MAX as u128) as libc::c_int
-            }
-        };
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to 1 initialized `pollfd` struct.
-        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        return Ok(rc > 0);
-    }
+    poll_fd_event(fd, libc::POLLIN, deadline)
 }
 
 fn read_exact_deadline(fd: RawFd, mut dst: &mut [u8], deadline: Option<Instant>) -> io::Result<()> {
@@ -266,7 +286,21 @@ impl RendererProcess {
         // SAFETY: `socketpair` succeeded and returned two owned fds.
         let parent_sock = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         // SAFETY: `socketpair` succeeded and returned two owned fds.
-        let child_sock = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let mut child_sock = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        // Ensure `child_sock` is >= 3 so `Command`'s `Stdio::null()` dup2 onto
+        // fds 0..=2 cannot clobber it before `pre_exec` runs.
+        if child_sock.as_raw_fd() < 3 {
+            // SAFETY: `child_sock` is a valid open fd; `F_DUPFD_CLOEXEC` returns a new fd >= 3.
+            let dup = unsafe { libc::fcntl(child_sock.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+            if dup < 0 {
+                return Err(format!(
+                    "fcntl(F_DUPFD_CLOEXEC) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `dup` is a freshly duplicated owned fd >= 3.
+            child_sock = unsafe { OwnedFd::from_raw_fd(dup) };
+        }
         let child_raw = child_sock.as_raw_fd();
 
         let mut cmd = Command::new(&exe);
@@ -363,7 +397,14 @@ impl RendererProcess {
     ) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
         let fd = self.sock.as_raw_fd();
-        if let Err(e) = write_frame(fd, tag, payload) {
+        if let Err(e) = write_frame_deadline(fd, tag, payload, Some(deadline)) {
+            if e.kind() == io::ErrorKind::TimedOut {
+                self.kill_and_reap();
+                return Err(format!(
+                    "browser script timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
             return Err(self.format_termination(&format!("send failed: {e}")));
         }
 
@@ -373,7 +414,16 @@ impl RendererProcess {
                 Ok((TAG_SVC_CALL, req)) => {
                     svc_resp.clear();
                     broker.call(&req, &mut svc_resp);
-                    if let Err(e) = write_frame(fd, TAG_SVC_REPLY, &svc_resp) {
+                    if let Err(e) =
+                        write_frame_deadline(fd, TAG_SVC_REPLY, &svc_resp, Some(deadline))
+                    {
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            self.kill_and_reap();
+                            return Err(format!(
+                                "browser script timed out after {} ms",
+                                timeout.as_millis()
+                            ));
+                        }
                         return Err(self.format_termination(&format!("broker reply failed: {e}")));
                     }
                 }
@@ -402,7 +452,17 @@ impl RendererProcess {
     }
 
     fn format_termination(&mut self, cause: &str) -> String {
-        let status_desc = match self.child.wait() {
+        // Check whether the child has already exited (e.g. `SIGXCPU` or crash)
+        // before sending `SIGKILL` so we preserve its true termination signal
+        // while guaranteeing `wait()` never deadlocks on a live/malicious child.
+        let status = match self.child.try_wait() {
+            Ok(Some(st)) => Ok(st),
+            _ => {
+                let _ = self.child.kill();
+                self.child.wait()
+            }
+        };
+        let status_desc = match status {
             Ok(st) => {
                 if st.signal() == Some(libc::SIGXCPU) {
                     "OutOfFuel (SIGXCPU)".to_owned()
@@ -512,9 +572,12 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 /// `io_uring`, and `ptrace` with `EPERM`.
 fn install_renderer_seccomp(fuel_secs: u64) -> Result<(), String> {
     if fuel_secs > 0 {
+        // Soft limit triggers catchable/observable `SIGXCPU` cleanly at `fuel_secs`,
+        // while hard limit enforces uncatchable `SIGKILL` 1s later even if compromised
+        // code installs a `SIGXCPU` handler via `rt_sigaction`.
         let lim = libc::rlimit {
             rlim_cur: fuel_secs,
-            rlim_max: fuel_secs,
+            rlim_max: fuel_secs.saturating_add(1),
         };
         // SAFETY: Valid `rlimit` struct for `RLIMIT_CPU`.
         if unsafe { libc::setrlimit(libc::RLIMIT_CPU, &raw const lim) } != 0 {
@@ -606,11 +669,12 @@ fn install_renderer_seccomp(fuel_secs: u64) -> Result<(), String> {
     ));
 
     // 4. For `clone`, allow ONLY if `flags & CLONE_THREAD != 0`, else EPERM.
+    let clone_check_idx = prog.len();
     prog.push(bpf_jump(
         BPF_JMP | BPF_JEQ | BPF_K,
         libc::SYS_clone as u32,
         0,
-        3,
+        0, // patched below to jump past the clone check block
     ));
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARG0_LO_OFF));
     prog.push(bpf_jump(
@@ -620,18 +684,13 @@ fn install_renderer_seccomp(fuel_secs: u64) -> Result<(), String> {
         1,
     ));
     prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-    // Re-load nr for the EPERM fallthrough (Wait: only reached if clone lacked CLONE_THREAD).
     prog.push(bpf_stmt(
         BPF_RET | BPF_K,
         SECCOMP_RET_ERRNO | (libc::EPERM as u32),
     ));
-
-    // Wait: fix jump offset when `nr != SYS_clone`!
-    // Index 6: JEQ SYS_clone -> jt=0 (idx 7), jf=4 (skip idx 7,8,9,10 -> land on idx 11)!
-    prog[6].jf = 4;
+    prog[clone_check_idx].jf = (prog.len() - clone_check_idx - 1) as u8;
 
     // 5. Unconditional allowlist checks.
-    let allow_jump_base = prog.len();
     for (idx, &nr) in ALLOWED_SYSCALLS.iter().enumerate() {
         let remaining = (ALLOWED_SYSCALLS.len() - 1 - idx) as u8;
         // On match: jump to the shared `RET_ALLOW` right after the default `RET_ERRNO`.
@@ -643,7 +702,6 @@ fn install_renderer_seccomp(fuel_secs: u64) -> Result<(), String> {
             0,
         ));
     }
-    let _ = allow_jump_base;
 
     // 6. Default deny with EPERM; shared ALLOW right after.
     prog.push(bpf_stmt(

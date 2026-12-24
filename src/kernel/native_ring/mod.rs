@@ -432,6 +432,11 @@ impl NativeRing {
                     ch.remove_waiter(self.waiter_id);
                     self.ready.push_back(GuestCqe::err(ud, RING_ECANCELED));
                 }
+                // Cancel and reap all in-flight kernel `io_uring` ops (especially
+                // caller-DMA reads/writes/sends/recvs) BEFORE returning to the
+                // caller so synchronous callers cannot drop DMA buffers while the
+                // kernel still references them.
+                self.cancel_and_reap_pending_io();
                 break;
             }
             match self.ring.submit_and_wait(1) {
@@ -1078,6 +1083,36 @@ impl NativeRing {
         };
         self.ready.push_back(out);
     }
+    /// Cancels all in-flight `io_uring` operations and drains completions until
+    /// every `uses_caller_dma` op (and any other quickly-cancelling op) has been
+    /// reaped by the kernel, preventing DMA use-after-free on cancellation/drop.
+    fn cancel_and_reap_pending_io(&mut self) {
+        if self.pending_io.is_empty() {
+            return;
+        }
+        let _ = self.ring.push_async_cancel_all(NATIVE_CANCEL_TAG);
+        let _ = self.ring.submit();
+        let mut non_dma_spins = 0usize;
+        while !self.pending_io.is_empty() {
+            self.reap_uring_cqes();
+            if self.pending_io.is_empty() {
+                break;
+            }
+            let has_dma = self.pending_io.values().any(|op| op.uses_caller_dma);
+            if !has_dma {
+                non_dma_spins += 1;
+                if non_dma_spins > 64 {
+                    break;
+                }
+            }
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(_) => break,
+            }
+            self.reap_uring_cqes();
+        }
+    }
 }
 
 impl Drop for NativeRing {
@@ -1090,18 +1125,7 @@ impl Drop for NativeRing {
             };
             ch.remove_waiter(self.waiter_id);
         }
-        if !self.pending_io.is_empty() {
-            let _ = self.ring.push_async_cancel_all(NATIVE_CANCEL_TAG);
-            let _ = self.ring.submit();
-            let mut spins = 0;
-            while !self.pending_io.is_empty() && spins < 64 {
-                spins += 1;
-                if self.ring.submit_and_wait(1).is_err() {
-                    break;
-                }
-                self.reap_uring_cqes();
-            }
-        }
+        self.cancel_and_reap_pending_io();
     }
 }
 

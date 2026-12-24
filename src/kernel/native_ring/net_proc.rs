@@ -463,6 +463,11 @@ impl NativeRing {
     }
 
     pub(super) fn op_net_send(&mut self, sqe: &NativeSqe) {
+        if (sqe.flags & !(NET_MSG_ADDR | NET_SEND_NONBLOCK)) != 0 {
+            self.ready
+                .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
+            return;
+        }
         let handle = CapHandle::from_raw(sqe.handle);
         let with_addr = (sqe.flags & NET_MSG_ADDR) != 0;
         let nonblock = (sqe.flags & NET_SEND_NONBLOCK) != 0;
@@ -1051,7 +1056,9 @@ impl NativeRing {
                 if sqe.len != 4 {
                     return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
                 }
-                let bytes = read_native_slice(sqe.ptr, 4)?;
+                let Some(bytes) = read_native_slice(sqe.ptr, 4) else {
+                    return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
+                };
                 let addr = libc::in_addr {
                     s_addr: u32::from_ne_bytes(bytes.try_into().unwrap()),
                 };
@@ -1075,7 +1082,9 @@ impl NativeRing {
                 if sqe.len != 8 {
                     return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
                 }
-                let bytes = read_native_slice(sqe.ptr, 8)?;
+                let Some(bytes) = read_native_slice(sqe.ptr, 8) else {
+                    return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
+                };
                 let mcast = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
                 if sqe.arg == NET_OPT_IP_ADD_MEMBERSHIP
                     && !check_multicast_policy(
@@ -1118,7 +1127,9 @@ impl NativeRing {
                 if sqe.len != 20 {
                     return Some(GuestCqe::err(sqe.user_data, RING_EINVAL));
                 }
-                let bytes = read_native_slice(sqe.ptr, 20)?;
+                let Some(bytes) = read_native_slice(sqe.ptr, 20) else {
+                    return Some(GuestCqe::err(sqe.user_data, RING_EFAULT));
+                };
                 let octets: [u8; 16] = bytes[0..16].try_into().unwrap();
                 let mcast = Ipv6Addr::from(octets);
                 if sqe.arg == NET_OPT_IPV6_ADD_MEMBERSHIP
@@ -1184,14 +1195,19 @@ impl NativeRing {
                 .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
             return;
         };
+        const MAX_CONCURRENT_BLOCKING_OPS: usize = 16;
+        if self.blocking_in_flight >= MAX_CONCURRENT_BLOCKING_OPS {
+            self.ready
+                .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+            return;
+        }
         let host = host_str.to_owned();
         let port = sqe.arg as u16;
         let family = sqe.flags;
         let ud = sqe.user_data;
         let done_q = Arc::clone(&self.blocking_done);
         let ring_fd = self.ring.fd_handle();
-        self.blocking_in_flight += 1;
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("sho-dns".to_owned())
             .spawn(move || {
                 let item = match resolve_dns_blocking(&host, port, family, out_cap) {
@@ -1223,6 +1239,14 @@ impl NativeRing {
                 lock_unpoisoned(&done_q).push_back(item);
                 let _ = send_msg_ring_wakeup(ring_fd.as_raw_fd(), 0, NATIVE_WAKE_TAG);
             });
+        match spawn_res {
+            Ok(_) => {
+                self.blocking_in_flight += 1;
+            }
+            Err(_) => {
+                self.ready.push_back(GuestCqe::err(ud, RING_ELIMIT));
+            }
+        }
     }
 
     pub(super) fn op_proc_info(&mut self, sqe: &NativeSqe) {
@@ -1694,12 +1718,12 @@ impl NativeRing {
     }
 
     pub(super) fn op_proc_kill(&mut self, sqe: &NativeSqe) {
-        let sig = sqe.arg as i32;
-        if !(0..=64).contains(&sig) {
+        if sqe.arg > 64 {
             self.ready
                 .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
             return;
         }
+        let sig = sqe.arg as i32;
         let (fd, _, _) = match lock_unpoisoned(&self.caps)
             .get_process(CapHandle::from_raw(sqe.handle), Rights::PROC_KILL)
         {

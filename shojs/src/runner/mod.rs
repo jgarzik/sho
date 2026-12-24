@@ -473,11 +473,13 @@ impl NativeNodeSession {
 
 impl Drop for NativeNodeSession {
     fn drop(&mut self) {
-        // Drop JS runtime and native ring (closing `evt_rx` and all IPC endpoints)
-        // BEFORE shutting down the broker so any child worker threads trying to
-        // deliver final events unblock immediately.
-        self.rt.take();
+        // 1. Drop `io_guard` (`NativeRing`) FIRST so all in-flight kernel
+        //    `io_uring` DMA SQEs are cancelled and reaped BEFORE `Runtime`
+        //    frees `NodeState`'s `PendingAsyncOp.buf` heap buffers.
+        // 2. Drop `rt` (`Runtime`) next so all JS IPC handles are released.
+        // 3. Shut down `broker` last so child worker threads unblock immediately.
         self.io_guard.take();
+        self.rt.take();
         if let Some(broker) = self.broker.take() {
             broker.shutdown();
         }

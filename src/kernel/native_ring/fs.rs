@@ -100,7 +100,20 @@ impl NativeRing {
     }
 
     pub(super) fn op_fs_openat(&mut self, sqe: &NativeSqe) {
+        const KNOWN_OPEN_FLAGS: u16 = FS_OPEN_READ
+            | FS_OPEN_WRITE
+            | FS_OPEN_CREATE
+            | FS_OPEN_TRUNC
+            | FS_OPEN_APPEND
+            | FS_OPEN_EXCL
+            | FS_OPEN_DIRECTORY
+            | FS_OPEN_NOFOLLOW;
         let flags = sqe.flags;
+        if (flags & !KNOWN_OPEN_FLAGS) != 0 {
+            self.ready
+                .push_back(GuestCqe::err(sqe.user_data, RING_EINVAL));
+            return;
+        }
         let want_read = (flags & FS_OPEN_READ) != 0;
         let want_write = (flags & FS_OPEN_WRITE) != 0;
         let want_create = (flags & FS_OPEN_CREATE) != 0;
@@ -357,6 +370,7 @@ impl NativeRing {
         let offset = if !is_reg || append { u64::MAX } else { sqe.arg };
 
         if (sync_direct && is_reg) || nonblock {
+            let mut write_len = len;
             if nonblock && !is_reg {
                 // SAFETY: Valid stream fd; probe writable without blocking via `poll`.
                 let mut pfd = libc::pollfd {
@@ -371,17 +385,20 @@ impl NativeRing {
                         .push_back(os_errno_to_cqe(sqe.user_data, libc::EAGAIN));
                     return;
                 }
+                // Cap single non-blocking stream/pipe write to `PIPE_BUF` (4096)
+                // so a blocking fd cannot stall after `POLLOUT` readiness.
+                write_len = write_len.min(4096);
             }
             let rc = if offset == u64::MAX {
-                // SAFETY: Valid fd and readable native slice `[sqe.ptr, sqe.ptr + len)`.
-                unsafe { libc::write(raw_fd, sqe.ptr as *const libc::c_void, len) }
+                // SAFETY: Valid fd and readable native slice `[sqe.ptr, sqe.ptr + write_len)`.
+                unsafe { libc::write(raw_fd, sqe.ptr as *const libc::c_void, write_len) }
             } else {
-                // SAFETY: Valid fd and readable native slice `[sqe.ptr, sqe.ptr + len)`.
+                // SAFETY: Valid fd and readable native slice `[sqe.ptr, sqe.ptr + write_len)`.
                 unsafe {
                     libc::pwrite(
                         raw_fd,
                         sqe.ptr as *const libc::c_void,
-                        len,
+                        write_len,
                         offset as libc::off_t,
                     )
                 }
