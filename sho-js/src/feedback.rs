@@ -451,6 +451,8 @@ pub struct FunctionFeedback {
     pub param_types: Vec<TypeFeedback>,
     /// Observed concrete `TypedArrayKind` for parameters that are typed arrays.
     pub param_ta_kinds: Vec<Option<TypedArrayKind>>,
+    /// Observed concrete dense `JsArray::elem_kind` for parameters that are arrays.
+    pub param_arr_elem_kinds: Vec<Option<u8>>,
     /// Observed receiver `ShapeId` for `this` (`None` = uninit, `Some(ShapeId(u32::MAX))` = poly).
     pub this_shape: Option<ShapeId>,
     /// Call-site callee feedback keyed by bytecode PC (Tier-0) or site id (Tier-1).
@@ -470,6 +472,7 @@ impl FunctionFeedback {
         Self {
             param_types: vec![TypeFeedback::NONE; param_count],
             param_ta_kinds: vec![None; param_count],
+            param_arr_elem_kinds: vec![None; param_count],
             ..Self::default()
         }
     }
@@ -494,14 +497,28 @@ impl FunctionFeedback {
         for i in 0..n {
             let v = args.get(i).copied().unwrap_or(JsValue::UNDEFINED);
             self.param_types[i].observe(rt, v);
-            if let Some(obj_ref) = v.as_object_ref()
-                && let ObjectKind::TypedArray(ta) = &rt.heap.get_object(obj_ref).kind
-            {
-                if self.param_ta_kinds[i].is_none() {
-                    self.param_ta_kinds[i] = Some(ta.kind);
-                } else if self.param_ta_kinds[i] != Some(ta.kind) {
-                    // Polymorphic TypedArray kind: widen param type to generic OBJECT.
-                    self.param_types[i].merge(TypeFeedback::OBJECT);
+            if let Some(obj_ref) = v.as_object_ref() {
+                match &rt.heap.get_object(obj_ref).kind {
+                    ObjectKind::TypedArray(ta) => {
+                        if self.param_ta_kinds[i].is_none() {
+                            self.param_ta_kinds[i] = Some(ta.kind);
+                        } else if self.param_ta_kinds[i] != Some(ta.kind) {
+                            // Polymorphic TypedArray kind: widen param type to generic OBJECT.
+                            self.param_types[i].merge(TypeFeedback::OBJECT);
+                        }
+                    }
+                    ObjectKind::Array(arr) => {
+                        let ek = arr.elem_kind();
+                        if self.param_arr_elem_kinds.len() <= i {
+                            self.param_arr_elem_kinds.resize(n, None);
+                        }
+                        if self.param_arr_elem_kinds[i].is_none() {
+                            self.param_arr_elem_kinds[i] = Some(ek);
+                        } else if self.param_arr_elem_kinds[i] != Some(ek) {
+                            self.param_types[i].merge(TypeFeedback::OBJECT);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -522,6 +539,8 @@ impl FunctionFeedback {
             self.param_types
                 .resize(other.param_types.len(), TypeFeedback::NONE);
             self.param_ta_kinds.resize(other.param_ta_kinds.len(), None);
+            self.param_arr_elem_kinds
+                .resize(other.param_arr_elem_kinds.len(), None);
         }
         for (dst, &src) in self.param_types.iter_mut().zip(other.param_types.iter()) {
             dst.merge(src);
@@ -530,6 +549,15 @@ impl FunctionFeedback {
             .param_ta_kinds
             .iter_mut()
             .zip(other.param_ta_kinds.iter())
+        {
+            if dst.is_none() {
+                *dst = src;
+            }
+        }
+        for (dst, &src) in self
+            .param_arr_elem_kinds
+            .iter_mut()
+            .zip(other.param_arr_elem_kinds.iter())
         {
             if dst.is_none() {
                 *dst = src;
