@@ -137,9 +137,26 @@ pub fn compile_clif_module_with_slot_overrides(
     cache: Option<&dyn CodeCache>,
     slot_overrides: &crate::fxhash::FxHashMap<u32, u32>,
 ) -> Result<NativeCompiledModule, String> {
-    let cache_key = if opt_speed && slot_overrides.is_empty() {
+    let has_active_override = !slot_overrides.is_empty()
+        && module.funcs.iter().any(|f| {
+            f.ops
+                .iter()
+                .any(|op| matches!(op, ClifOp::CallDefined(d) if slot_overrides.contains_key(d)))
+        });
+    let cache_key = if opt_speed {
         cache.map(|c| {
-            let fp = module.encode_fingerprint();
+            let mut fp = module.encode_fingerprint();
+            if has_active_override {
+                let mut pairs: Vec<(u32, u32)> =
+                    slot_overrides.iter().map(|(&d, &s)| (d, s)).collect();
+                pairs.sort_unstable();
+                fp.extend_from_slice(b"SSAO");
+                fp.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+                for (d, s) in pairs {
+                    fp.extend_from_slice(&d.to_le_bytes());
+                    fp.extend_from_slice(&s.to_le_bytes());
+                }
+            }
             let hash = c.hash_wasm(&fp);
             CodeCacheKey::for_cranelift(hash, CompileConfig::default())
         })
