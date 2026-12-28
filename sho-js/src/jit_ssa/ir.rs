@@ -70,6 +70,13 @@ pub enum AliasClass {
     ArrayData,
     /// Dense JS `Array` header (`ptr`, `len`, `elem_kind`; mutated by push/pop/resize/calls).
     ArrayHeader,
+    /// Runtime global validity flags (`fast_math_valid`, `fast_ta_valid`),
+    /// mutated only by generic heap/prototype effects (`HeapAny`), never by
+    /// element or own-property stores.
+    RuntimeFlags,
+    /// Specific slot on `globalThis` (used by `GuardGlobalCallee`), disjoint
+    /// from TypedArray/Array data and headers.
+    GlobalSlot { slot: u16 },
     /// Arbitrary JS heap effect (calls, unknown stores); aliases all classes.
     HeapAny,
 }
@@ -91,11 +98,17 @@ impl AliasClass {
                     slot: k2,
                 },
             ) => s1.0 == s2.0 && k1 == k2,
+            (Self::GlobalSlot { slot: k1 }, Self::GlobalSlot { slot: k2 })
+            | (Self::GlobalSlot { slot: k1 }, Self::ObjProp { slot: k2, .. })
+            | (Self::ObjProp { slot: k1, .. }, Self::GlobalSlot { slot: k2 }) => k1 == k2,
+            (Self::GlobalSlot { .. }, Self::ObjShape)
+            | (Self::ObjShape, Self::GlobalSlot { .. }) => true,
             (Self::ObjShape, Self::ObjShape)
             | (Self::TypedArrayData, Self::TypedArrayData)
             | (Self::TypedArrayHeader, Self::TypedArrayHeader)
             | (Self::ArrayData, Self::ArrayData)
-            | (Self::ArrayHeader, Self::ArrayHeader) => true,
+            | (Self::ArrayHeader, Self::ArrayHeader)
+            | (Self::RuntimeFlags, Self::RuntimeFlags) => true,
             _ => false,
         }
     }
@@ -379,10 +392,11 @@ impl SsaOp {
             }
             Self::LoadArrElem { .. } => AliasClass::ArrayData,
             Self::GuardShape { .. } => AliasClass::ObjShape,
-            Self::GuardGlobalCallee { .. }
-            | Self::GuardFastMathValid { .. }
-            | Self::GuardFastTaValid { .. }
-            | Self::CallSelfFast { .. } => AliasClass::HeapAny,
+            Self::GuardFastMathValid { .. } | Self::GuardFastTaValid { .. } => {
+                AliasClass::RuntimeFlags
+            }
+            Self::GuardGlobalCallee { slot, .. } => AliasClass::GlobalSlot { slot },
+            Self::CallSelfFast { .. } => AliasClass::HeapAny,
             _ => AliasClass::None,
         }
     }

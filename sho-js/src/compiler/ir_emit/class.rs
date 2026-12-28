@@ -340,22 +340,7 @@ impl<'a> ModuleCompiler<'a> {
         outer_envs: &[Vec<EnvVarInfo>],
     ) -> CompileResult<u32> {
         let export_idx = self.wasm.export_count();
-        let fn_idx = self.reserve_func(PendingFuncMeta {
-            arity: 0,
-            is_arrow: false,
-            is_constructor: false,
-            is_strict: true,
-            is_generator: false,
-            is_async: false,
-            has_direct_eval: false,
-            uses_new_target: false,
-            needs_outer_env: true,
-            fast_arity: 0xFF,
-            export_idx,
-            fast_export_idx: u32::MAX,
-            lazy_idx: u32::MAX,
-            name: String::new(),
-        });
+        let fn_idx = self.reserve_func(PendingFuncMeta::script_entry(true, false, export_idx));
         let slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);

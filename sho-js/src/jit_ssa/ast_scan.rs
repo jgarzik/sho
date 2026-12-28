@@ -409,6 +409,13 @@ fn expr_contains_f64(expr: &Expr) -> bool {
             let i = *n as i32;
             f64::from(i) != *n
         }
+        // Bitwise operations always truncate their result to a signed 32-bit int.
+        Expr::Binary(
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            _,
+            _,
+        )
+        | Expr::Unary(UnaryOp::BitNot, _) => false,
         Expr::Binary(BinOp::Div, _, _) => true,
         Expr::Binary(_, left, right) => expr_contains_f64(left) || expr_contains_f64(right),
         Expr::Unary(UnaryOp::Pos, _) => true,

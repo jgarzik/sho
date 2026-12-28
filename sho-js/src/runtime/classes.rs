@@ -548,20 +548,31 @@ impl Runtime {
             };
             if let Some(clif) = clif_opt {
                 let export_slots = script.export_slots.clone();
-                // Eagerly delazify cold global helper callees only when NOT
-                // inside `js_rt_loop_check` (where `gc_inhibit > 0` forbids GC
-                // allocation because hoisted raw `LoadTaPtr`/`LoadArrPtr`
-                // pointers may be live in registers).
-                if !gc_inhibited {
-                    let mut referenced_callees = crate::fxhash::FxHashSet::default();
-                    for ast in script.feedback.func_asts.iter().flatten() {
-                        for stmt in &ast.body {
-                            crate::jit_ssa::collect_direct_callees_in_stmt(
-                                stmt,
-                                &mut referenced_callees,
-                            );
-                        }
+                let mut referenced_callees = crate::fxhash::FxHashSet::default();
+                for ast in script.feedback.func_asts.iter().flatten() {
+                    for stmt in &ast.body {
+                        crate::jit_ssa::collect_direct_callees_in_stmt(
+                            stmt,
+                            &mut referenced_callees,
+                        );
                     }
+                }
+                // Eagerly delazify cold global helper callees only when NOT
+                // inside `js_rt_loop_check` (`gc_inhibited`). If a referenced
+                // global callee is still lazy while GC is inhibited, defer
+                // Tier-2 submission until the next non-GC-inhibited entry so
+                // the helper is delazified and available for SSA inlining.
+                if gc_inhibited {
+                    if referenced_callees
+                        .iter()
+                        .any(|cname| self.has_lazy_global_callee(cname))
+                    {
+                        if let Some(Some(s)) = self.scripts.get_mut(script_id as usize) {
+                            s.hotness = s.tier_up_threshold.saturating_sub(1);
+                        }
+                        return;
+                    }
+                } else {
                     for cname in referenced_callees {
                         self.eagerly_delazify_global_callee(&cname);
                     }
@@ -780,11 +791,12 @@ impl Runtime {
             } else {
                 None
             };
-            // A non-global nested `FuncDecl` compiled with `needs_outer_env == false`
-            // was proven immutable in its enclosing scope by Tier-1's `outer_direct_fns`
-            // analysis; allow unguarded direct self-recursion ONLY (never cross-fn inlining).
-            let self_immutable =
-                !fname.is_empty() && global_slot.is_none() && !meta.needs_outer_env;
+            // A non-global nested `FuncDecl` proven immutable in its enclosing
+            // scope by Tier-1's `pre_reserve_fast_nested_function` analysis may
+            // use unguarded direct self-recursion ONLY (never cross-fn inlining).
+            let self_immutable = !fname.is_empty()
+                && global_slot.is_none()
+                && (meta.is_immutable_self_fn || !meta.needs_outer_env);
             let target = crate::jit_ssa::CalleeTarget {
                 script_id,
                 func_idx: fidx as u32,

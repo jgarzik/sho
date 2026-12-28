@@ -769,7 +769,60 @@ pub fn opt_licm(func: &mut SsaFunc) {
         }
     }
 
-    for lp in loops {
+    // Collect defining ops once so `opt_licm` can detect provably non-empty
+    // counted loops (`init_const < limit_const`), where hoisting an unconditional
+    // body guard into a post-effect preheader is 100% sound (iteration 0 always runs).
+    let mut licm_defs: HashMap<ValId, &SsaOp> = HashMap::default();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            licm_defs.insert(inst.id, &inst.op);
+        }
+    }
+    let loop_guaranteed_non_empty = |lp: &NaturalLoop| -> bool {
+        let header_blk = &func.blocks[lp.header.0 as usize];
+        let SsaTerm::Branch {
+            cond,
+            then_bb,
+            else_bb,
+            ..
+        } = header_blk.term
+        else {
+            return false;
+        };
+        if !lp.blocks.contains(&then_bb) || lp.blocks.contains(&else_bb) {
+            return false;
+        }
+        let Some(SsaOp::I32Cmp {
+            cc: CmpOp::Lt,
+            lhs: iv_val,
+            rhs: limit_val,
+        }) = licm_defs.get(&cond).copied()
+        else {
+            return false;
+        };
+        let Some(p_idx) = header_blk
+            .params
+            .iter()
+            .position(|&(pid, ty)| pid == *iv_val && ty == SsaType::Int32)
+        else {
+            return false;
+        };
+        let init_val = match &func.blocks[lp.preheader.0 as usize].term {
+            SsaTerm::Jump { args, .. } => args.get(p_idx).copied(),
+            _ => None,
+        };
+        let Some(init_val) = init_val else {
+            return false;
+        };
+        matches!(
+            (licm_defs.get(&init_val), licm_defs.get(limit_val)),
+            (Some(SsaOp::ConstI32(init_c)), Some(SsaOp::ConstI32(lim_c))) if init_c < lim_c
+        )
+    };
+    let non_empty_flags: Vec<bool> = loops.iter().map(loop_guaranteed_non_empty).collect();
+    drop(licm_defs);
+
+    for (lp, is_non_empty) in loops.into_iter().zip(non_empty_flags) {
         let mut loop_writes: Vec<AliasClass> = Vec::new();
         let mut defined_in_loop: HashSet<ValId> = HashSet::default();
         let mut sorted_blocks: Vec<BlockId> = lp.blocks.iter().copied().collect();
@@ -812,7 +865,8 @@ pub fn opt_licm(func: &mut SsaFunc) {
                         let reads_mem = inst.op.read_alias() != AliasClass::None;
                         if (is_guard || reads_mem) && !always_execs_in_loop {
                             all_invariant = false;
-                        } else if is_guard && bb != lp.header && !preheader_is_pure {
+                        } else if is_guard && bb != lp.header && !preheader_is_pure && !is_non_empty
+                        {
                             // Do not speculatively hoist trapping guards out of a possibly
                             // 0-trip loop body into a post-effect preheader.
                             all_invariant = false;
@@ -930,6 +984,7 @@ pub fn opt_bce(func: &mut SsaFunc) {
         // Verify every back-edge into `header` passes `iv_val + 1` (possibly via
         // a trivial forwarding block param in `cont_bb`!).
         let mut checked_inc_id: Option<ValId> = None;
+        let mut step_inc_id: Option<ValId> = None;
         let mut step_ok = !lp.tails.is_empty();
         for &tail in &lp.tails {
             let back_val = match &func.blocks[tail.0 as usize].term {
@@ -1000,12 +1055,16 @@ pub fn opt_bce(func: &mut SsaFunc) {
             let is_one = |v: ValId| matches!(defs.get(&v), Some(SsaOp::ConstI32(1)));
             match defs.get(&bv) {
                 Some(SsaOp::I32Add(a, b)) | Some(SsaOp::I32AddNoOvf(a, b))
-                    if (is_iv_alias(*a) && is_one(*b)) || (is_iv_alias(*b) && is_one(*a)) => {}
+                    if (is_iv_alias(*a) && is_one(*b)) || (is_iv_alias(*b) && is_one(*a)) =>
+                {
+                    step_inc_id = Some(bv);
+                }
                 Some(SsaOp::I32AddChecked { lhs, rhs, .. })
                     if (is_iv_alias(*lhs) && is_one(*rhs))
                         || (is_iv_alias(*rhs) && is_one(*lhs)) =>
                 {
                     checked_inc_id = Some(bv);
+                    step_inc_id = Some(bv);
                 }
                 _ => {
                     step_ok = false;
@@ -1020,7 +1079,10 @@ pub fn opt_bce(func: &mut SsaFunc) {
         // Proved `0 <= iv_val < limit_val` throughout `body_bb`-dominated loop blocks!
         // 1. Downgrade `I32AddChecked(iv, 1)` to `I32AddNoOvf(iv, 1)` (unchecked in
         //    Cranelift, exact `op_add` in mid-function deopt), and replace stack-counter
-        //    `LoopTickCheck` with register-only `LoopTickCheckIv(iv)`.
+        //    `LoopTickCheck` with register-only `LoopTickCheckIv(next_iv)` (so `iv == 0`
+        //    does not spuriously trigger `js_rt_loop_check` on iteration 0!). If the
+        //    loop is provably bounded to `< 4096` iterations (`0 <= init < limit <= 4095`),
+        //    `(next_iv & 4095) == 0` can never fire, so elide the check entirely.
         if let Some(inc_id) = checked_inc_id {
             for &bb in &lp.blocks {
                 for inst in &mut func.blocks[bb.0 as usize].insts {
@@ -1033,10 +1095,21 @@ pub fn opt_bce(func: &mut SsaFunc) {
                 }
             }
         }
+        let short_const_loop = matches!(
+            defs.get(&limit_val),
+            Some(SsaOp::ConstI32(lim)) if *lim > init_const && *lim < 4096
+        );
+        let check_iv = step_inc_id.unwrap_or(iv_val);
         for &tail in &lp.tails {
-            for inst in &mut func.blocks[tail.0 as usize].insts {
-                if matches!(inst.op, SsaOp::LoopTickCheck) {
-                    inst.op = SsaOp::LoopTickCheckIv(iv_val);
+            if short_const_loop {
+                func.blocks[tail.0 as usize].insts.retain(|inst| {
+                    !matches!(inst.op, SsaOp::LoopTickCheck | SsaOp::LoopTickCheckIv(_))
+                });
+            } else {
+                for inst in &mut func.blocks[tail.0 as usize].insts {
+                    if matches!(inst.op, SsaOp::LoopTickCheck) {
+                        inst.op = SsaOp::LoopTickCheckIv(check_iv);
+                    }
                 }
             }
         }
@@ -1132,7 +1205,15 @@ pub fn opt_bce(func: &mut SsaFunc) {
             }
             let insts = std::mem::take(&mut func.blocks[bb.0 as usize].insts);
             let mut kept = Vec::with_capacity(insts.len());
-            for inst in insts {
+            for mut inst in insts {
+                if proven_nonneg_sums.contains(&inst.id)
+                    && let SsaOp::I32AddChecked { lhs, rhs, .. } = inst.op
+                {
+                    // Preheader proved `0 <= base` and `base + limit` fits in `i32`,
+                    // so `base + iv` (`0 <= iv < limit`) cannot overflow `i32`.
+                    inst.op = SsaOp::I32AddNoOvf(lhs, rhs);
+                    defs.insert(inst.id, inst.op.clone());
+                }
                 match inst.op {
                     SsaOp::GuardGeZeroI32 { val, .. }
                         if val == iv_val || proven_nonneg_sums.contains(&val) =>

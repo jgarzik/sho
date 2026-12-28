@@ -52,6 +52,7 @@ pub struct CompiledFuncMeta {
     pub has_direct_eval: bool,
     pub uses_new_target: bool,
     pub needs_outer_env: bool,
+    pub is_immutable_self_fn: bool,
     /// Index into `CompiledScript::lazy_funcs`, or `u32::MAX` if eagerly compiled.
     pub lazy_idx: u32,
     pub name_sym: SymId,

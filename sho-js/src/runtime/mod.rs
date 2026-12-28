@@ -1778,6 +1778,7 @@ impl Runtime {
             has_direct_eval: false,
             uses_new_target: false,
             needs_outer_env: env.is_some(),
+            is_immutable_self_fn: false,
             lazy_idx: u32::MAX,
             name_sym,
             name_str,

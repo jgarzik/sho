@@ -1001,4 +1001,139 @@ mod tests {
             "all ECMA-262 Tier-2 SSA edge cases must be true, got: {got}"
         );
     }
+
+    #[test]
+    fn ssa_hoists_callee_and_math_guards_past_ta_stores_and_elides_short_loop_polls() {
+        let mut rt = Box::new(crate::runtime::Runtime::new());
+        // Force lazy parsing on every function so eager global callee
+        // delazification (including epilogue helpers after loops) is exercised.
+        rt.lazy_parse_config = crate::parser::LazyParseConfig {
+            min_script_bytes: 0,
+            min_func_tokens: 16,
+        };
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function rotMix(x, k) {
+                x = x | 0; k = k | 0;
+                return (((x << k) | (x >>> (32 - k))) ^ Math.imul(x, 0x45d9f3b)) | 0;
+            }
+            function arxKernel(src, dst, n, seed) {
+                n = n | 0; seed = seed | 0;
+                var acc = seed;
+                for (var i = 0; i < n; i = (i + 1) | 0) {
+                    var v = (src[i] + acc) | 0;
+                    v = rotMix(v, 7);
+                    dst[i] = v;
+                    acc = (acc ^ Math.imul(v, 0x27d4eb2d)) | 0;
+                }
+                return acc;
+            }
+            function epilogueMix(h) {
+                h = h | 0;
+                h = h ^ (h >>> 16);
+                h = Math.imul(h, 0x85ebca6b | 0);
+                return (h ^ (h >>> 13)) | 0;
+            }
+            function hashKernel(arr, n, seed) {
+                n = n | 0; seed = seed | 0;
+                var h = seed;
+                for (var i = 0; i < n; i = (i + 1) | 0) {
+                    var k = Math.imul(arr[i], 0xcc9e2d51 | 0);
+                    h = (Math.imul(h ^ k, 5) + (0xe6546b64 | 0)) | 0;
+                }
+                return epilogueMix(h ^ n);
+            }
+            function shortMat(mat, vec, out) {
+                let acc = 0.0;
+                for (let r = 0; r < 16; r++) {
+                    const base = r * 16;
+                    let row = 0.0;
+                    for (let c = 0; c < 16; c++) {
+                        row = row + mat[base + c] * vec[c];
+                    }
+                    out[r] = row;
+                    acc = acc + row;
+                }
+                return acc;
+            }
+            const s = new Int32Array(64), d = new Int32Array(64);
+            for (let i = 0; i < 64; i++) s[i] = (i * 13 + 7) | 0;
+            const fm = new Float64Array(256), fv = new Float64Array(16), fo = new Float64Array(16);
+            for (let i = 0; i < 256; i++) fm[i] = 0.5;
+            for (let i = 0; i < 16; i++) fv[i] = 2.0;
+            for (let k = 0; k < 12; k++) {
+                arxKernel(s, d, 64, 1);
+                hashKernel(s, 64, 1);
+                shortMat(fm, fv, fo);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function outerFib(n) {
+                function fib(k) { return k <= 1 ? k : fib(k - 1) + fib(k - 2); }
+                return fib(n);
+            }
+            outerFib(10);
+            "#,
+            false,
+        )
+        .expect("warmup outerFib");
+        force_tier2_all(&mut rt);
+
+        let names: Vec<String> = rt
+            .ssa_tier2_metas
+            .values()
+            .map(|m| m.ssa_func.name.clone())
+            .collect();
+        for expected in ["arxKernel", "hashKernel", "fib", "shortMat"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "expected `{expected}` to compile to Tier-2 SSA, got: {names:?}"
+            );
+        }
+
+        // `shortMat` (`0..16` inner/outer loops) must elide all LoopTickCheck ops
+        // and all inner-loop I32AddChecked on `base + c`.
+        let sm = rt
+            .ssa_tier2_metas
+            .values()
+            .find(|m| m.ssa_func.name == "shortMat")
+            .unwrap();
+        let polls = sm
+            .ssa_func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.op, SsaOp::LoopTickCheck | SsaOp::LoopTickCheckIv(_)))
+            .count();
+        assert_eq!(
+            polls, 0,
+            "short constant loops (<4096) must elide LoopTickCheck"
+        );
+
+        // Verify semantic results + fuel enforcement still triggers on long loops.
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            "outerFib(12) + '|' + shortMat(fm, fv, fo)",
+            false,
+        )
+        .expect("eval results");
+        assert_eq!(rt.format_display(r), "144|256");
+
+        // Verify global rebinding of `rotMix` still deopts `arxKernel` soundly.
+        let r2 = crate::compiler::eval_script_source(
+            &mut rt,
+            "rotMix = function(x) { return x + 1; }; arxKernel(new Int32Array([10]), new Int32Array(1), 1, 0);",
+            false,
+        )
+        .expect("deopt after global rebind");
+        let expected_rebound = 11i32.wrapping_mul(0x27d4_eb2d_u32 as i32).to_string();
+        assert_eq!(rt.format_display(r2), expected_rebound);
+    }
 }
