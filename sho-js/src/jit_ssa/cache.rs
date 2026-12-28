@@ -23,12 +23,18 @@ use crate::gc::{
 };
 use crate::jit_ssa::deopt::SsaStackMapEntry;
 use crate::jit_ssa::ir::{CmpOp, SsaFunc, SsaOp, SsaTerm, SsaType};
-use crate::jit_ssa::lower::{LoweredSsaArtifact, SsaCompiledFunc, lower_ssa_func_unpatched};
+use crate::jit_ssa::lower::{
+    GOT_SLOT_COMPILE_ID, LoweredSsaArtifact, SsaCompiledFunc, lower_ssa_func_unpatched,
+};
 use crate::rt_abi::RtFn;
 use crate::value::JsValue;
 
 const SSA_CACHE_MAGIC: &[u8; 4] = b"SJSS";
-const SSA_CACHE_VERSION: u32 = 1;
+const SSA_CACHE_VERSION: u32 = 2;
+/// Minimum optimized SSA instruction count required before storing a kernel in
+/// the disk code cache, preventing trivial one-line helpers from churning out
+/// large built-in bundle artifacts.
+pub const MIN_SSA_CACHE_INSTS: usize = 16;
 const MAX_SSA_CACHED_CODE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSA_CACHED_GOT_ENTRIES: usize = 64;
 const MAX_SSA_CACHED_STACK_MAPS: usize = 65_536;
@@ -72,11 +78,21 @@ const fn js_ssa_abi_fingerprint() -> u64 {
     h
 }
 
-/// Returns `true` iff `func` contains ZERO process-specific live heap, shape,
-/// prototype-epoch, global-slot, closure-env, or function-table constants,
-/// making its lowered x86-64-v3 machine code safe to cache across runs and
-/// processes.
+/// Returns the total optimized SSA instruction count across all blocks.
+#[inline]
+pub fn ssa_func_inst_count(func: &SsaFunc) -> usize {
+    func.blocks.iter().map(|b| b.insts.len()).sum()
+}
+
+/// Returns `true` iff `func` exceeds the minimum compile-cost threshold
+/// ([`MIN_SSA_CACHE_INSTS`]) and contains ZERO process-specific live heap,
+/// shape, prototype-epoch, global-slot, closure-env, or function-table
+/// constants, making its lowered x86-64-v3 machine code worthwhile and safe to
+/// cache across runs and processes.
 pub fn is_ssa_func_pic_cacheable(func: &SsaFunc) -> bool {
+    if ssa_func_inst_count(func) < MIN_SSA_CACHE_INSTS {
+        return false;
+    }
     for bb in &func.blocks {
         for inst in &bb.insts {
             let ok = match &inst.op {
@@ -702,23 +718,19 @@ fn encode_ssa_op_canonical(op: &SsaOp, out: &mut Vec<u8>) {
     }
 }
 
-/// Computes the deterministic [`CodeCacheKey`] and deterministic non-zero
-/// `compile_id` (with bit 63 set so it never aliases monotonic
-/// [`crate::jit_ssa::next_ssa_compile_id`]) for a PIC-eligible [`SsaFunc`].
-pub fn ssa_cache_key_and_compile_id(func: &SsaFunc, cache: &dyn CodeCache) -> (CodeCacheKey, u64) {
+/// Computes the deterministic [`CodeCacheKey`] for a PIC-eligible [`SsaFunc`].
+pub fn ssa_cache_key(func: &SsaFunc, cache: &dyn CodeCache) -> CodeCacheKey {
     let canonical = encode_pic_ssa_canonical(func);
     let hash = cache.hash_wasm(&canonical);
-    let key = CodeCacheKey::for_js_ssa(hash, js_ssa_abi_fingerprint());
-    let lo = u64::from_le_bytes(hash[0..8].try_into().unwrap());
-    let compile_id = (1u64 << 63) | (lo & ((1u64 << 63) - 1)).max(1);
-    (key, compile_id)
+    CodeCacheKey::for_js_ssa(hash, js_ssa_abi_fingerprint())
 }
 
-/// Patches current-process `RtFn` addresses into the local GOT of `artifact`,
-/// publishes W^X machine code into a [`CodeArena`], and computes absolute
-/// `SsaStackMapEntry` PCs.
+/// Patches current-process `RtFn` addresses and the unique per-install
+/// `compile_id` into the local GOT of `artifact`, publishes W^X machine code
+/// into a [`CodeArena`], and computes absolute `SsaStackMapEntry` PCs.
 pub(crate) fn materialize_ssa_artifact(
     mut artifact: LoweredSsaArtifact,
+    compile_id: u64,
 ) -> Result<SsaCompiledFunc, String> {
     if !artifact.got_rt_fns.is_empty() {
         let got_bytes = artifact
@@ -734,11 +746,15 @@ pub(crate) fn materialize_ssa_artifact(
             return Err("SSA GOT out of code bounds".to_owned());
         }
         for (i, &rt_id) in artifact.got_rt_fns.iter().enumerate() {
-            let rt_fn = RtFn::from_index(rt_id as usize)
-                .ok_or_else(|| format!("invalid RtFn index {rt_id}"))?;
-            let addr = rt_fn.native_ptr() as usize as u64;
+            let val = if rt_id == GOT_SLOT_COMPILE_ID {
+                compile_id
+            } else {
+                let rt_fn = RtFn::from_index(rt_id as usize)
+                    .ok_or_else(|| format!("invalid RtFn index {rt_id}"))?;
+                rt_fn.native_ptr() as usize as u64
+            };
             let off = artifact.got_base + i * 8;
-            artifact.code[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+            artifact.code[off..off + 8].copy_from_slice(&val.to_le_bytes());
         }
     }
 
@@ -766,7 +782,7 @@ pub(crate) fn materialize_ssa_artifact(
     })
 }
 
-fn encode_ssa_artifact(compile_id: u64, art: &LoweredSsaArtifact) -> Option<Vec<u8>> {
+fn encode_ssa_artifact(art: &LoweredSsaArtifact) -> Option<Vec<u8>> {
     let code_len = u32::try_from(art.code.len()).ok()?;
     let std_off = u32::try_from(art.std_offset).ok()?;
     let fast_off = match art.fast_offset {
@@ -777,10 +793,9 @@ fn encode_ssa_artifact(compile_id: u64, art: &LoweredSsaArtifact) -> Option<Vec<
     let got_len = u32::try_from(art.got_rt_fns.len()).ok()?;
     let maps_len = u32::try_from(art.raw_stack_maps.len()).ok()?;
 
-    let mut out = Vec::with_capacity(40 + art.code.len() + art.got_rt_fns.len() * 2);
+    let mut out = Vec::with_capacity(32 + art.code.len() + art.got_rt_fns.len() * 2);
     out.extend_from_slice(SSA_CACHE_MAGIC);
     out.extend_from_slice(&SSA_CACHE_VERSION.to_le_bytes());
-    out.extend_from_slice(&compile_id.to_le_bytes());
     out.extend_from_slice(&std_off.to_le_bytes());
     out.extend_from_slice(&fast_off.to_le_bytes());
     out.extend_from_slice(&got_base.to_le_bytes());
@@ -808,19 +823,14 @@ fn encode_ssa_artifact(compile_id: u64, art: &LoweredSsaArtifact) -> Option<Vec<
     Some(out)
 }
 
-fn decode_ssa_artifact(bytes: &[u8], expected_compile_id: u64) -> Option<LoweredSsaArtifact> {
-    if bytes.len() < 40 || &bytes[0..4] != SSA_CACHE_MAGIC {
+fn decode_ssa_artifact(bytes: &[u8]) -> Option<LoweredSsaArtifact> {
+    if bytes.len() < 32 || &bytes[0..4] != SSA_CACHE_MAGIC {
         return None;
     }
     let read_u32 = |pos: &mut usize| -> Option<u32> {
         let slice = bytes.get(*pos..*pos + 4)?;
         *pos += 4;
         Some(u32::from_le_bytes(slice.try_into().unwrap()))
-    };
-    let read_u64 = |pos: &mut usize| -> Option<u64> {
-        let slice = bytes.get(*pos..*pos + 8)?;
-        *pos += 8;
-        Some(u64::from_le_bytes(slice.try_into().unwrap()))
     };
     let read_u16 = |pos: &mut usize| -> Option<u16> {
         let slice = bytes.get(*pos..*pos + 2)?;
@@ -830,9 +840,6 @@ fn decode_ssa_artifact(bytes: &[u8], expected_compile_id: u64) -> Option<Lowered
 
     let mut pos = 4usize;
     if read_u32(&mut pos)? != SSA_CACHE_VERSION {
-        return None;
-    }
-    if read_u64(&mut pos)? != expected_compile_id {
         return None;
     }
     let std_offset = read_u32(&mut pos)? as usize;
@@ -870,7 +877,9 @@ fn decode_ssa_artifact(bytes: &[u8], expected_compile_id: u64) -> Option<Lowered
     let mut got_rt_fns = Vec::with_capacity(got_len);
     for _ in 0..got_len {
         let rt_id = read_u16(&mut pos)?;
-        RtFn::from_index(rt_id as usize)?;
+        if rt_id != GOT_SLOT_COMPILE_ID {
+            RtFn::from_index(rt_id as usize)?;
+        }
         got_rt_fns.push(rt_id);
     }
 
@@ -911,8 +920,9 @@ fn decode_ssa_artifact(bytes: &[u8], expected_compile_id: u64) -> Option<Lowered
 }
 
 /// Lowers `func` via `cache` when a valid cached artifact exists (skipping
-/// Cranelift compilation), otherwise compiles via [`lower_ssa_func_unpatched`]
-/// and stores the ASLR-neutral artifact fail-open.
+/// Cranelift compilation and patching the fresh per-install `compile_id` into
+/// its local GOT slot), otherwise compiles via [`lower_ssa_func_unpatched`]
+/// and stores the ASLR-neutral, `compile_id`-independent artifact fail-open.
 ///
 /// Returns `(compiled, cache_hit)`.
 pub fn lower_ssa_func_cached(
@@ -922,16 +932,16 @@ pub fn lower_ssa_func_cached(
     cache: &dyn CodeCache,
 ) -> Result<(SsaCompiledFunc, bool), String> {
     if let Some(raw) = cache.load(key)
-        && let Some(decoded) = decode_ssa_artifact(&raw, compile_id)
-        && let Ok(compiled) = materialize_ssa_artifact(decoded)
+        && let Some(decoded) = decode_ssa_artifact(&raw)
+        && let Ok(compiled) = materialize_ssa_artifact(decoded, compile_id)
     {
         return Ok((compiled, true));
     }
-    let unpatched = lower_ssa_func_unpatched(func, compile_id)?;
-    if let Some(encoded) = encode_ssa_artifact(compile_id, &unpatched) {
+    let unpatched = lower_ssa_func_unpatched(func)?;
+    if let Some(encoded) = encode_ssa_artifact(&unpatched) {
         cache.store(key, &encoded);
     }
-    let compiled = materialize_ssa_artifact(unpatched)?;
+    let compiled = materialize_ssa_artifact(unpatched, compile_id)?;
     Ok((compiled, false))
 }
 
@@ -1040,9 +1050,35 @@ mod tests {
     }
 
     #[test]
-    fn pic_eligibility_filters_live_heap_and_shape_ops() {
+    fn pic_eligibility_filters_tiny_helpers_and_live_heap_ops() {
         let mut ssa = build_numeric_ssa();
         assert!(is_ssa_func_pic_cacheable(&ssa));
+
+        // Tiny one-line helper below `MIN_SSA_CACHE_INSTS` must not churn disk cache.
+        let tiny_prog = parse_program("function inc(x) { return (x + 1) | 0; }", false).unwrap();
+        let Stmt::FuncDecl(tiny_fn) = &tiny_prog.body[0] else {
+            panic!("expected func");
+        };
+        let mut fb = FunctionFeedback::new(1);
+        fb.param_types = vec![TypeFeedback::INT32];
+        let ctx = BuildContext {
+            script_id: 2,
+            func_idx: 0,
+            feedback: &fb,
+            callees_by_name: &crate::fxhash::FxHashMap::default(),
+            callees_by_id: &crate::fxhash::FxHashMap::default(),
+            mono_props: &crate::fxhash::FxHashMap::default(),
+            poly_props: &crate::fxhash::FxHashMap::default(),
+            shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &crate::fxhash::FxHashMap::default(),
+            global_lex_slots: &crate::fxhash::FxHashMap::default(),
+            hot_closures: &[],
+            outer_envs: &[],
+        };
+        let mut tiny_ssa = build_ssa_func(tiny_fn, &ctx).expect("build tiny");
+        optimize_ssa_func(&mut tiny_ssa);
+        assert!(ssa_func_inst_count(&tiny_ssa) < MIN_SSA_CACHE_INSTS);
+        assert!(!is_ssa_func_pic_cacheable(&tiny_ssa));
 
         // Adding a process-specific `GuardShape` immediately marks it non-cacheable.
         let p0 = ssa.blocks[0].insts[0].id;
@@ -1060,18 +1096,22 @@ mod tests {
     }
 
     #[test]
-    fn ssa_cache_roundtrip_hits_and_rejects_corrupt_bytes() {
+    fn ssa_cache_roundtrip_hits_with_distinct_compile_ids_and_rejects_corrupt_bytes() {
         let ssa = build_numeric_ssa();
         let cache = TestSsaCache::new();
-        let (key, compile_id) = ssa_cache_key_and_compile_id(&ssa, &cache);
+        let key = ssa_cache_key(&ssa, &cache);
         assert_eq!(key.tier, shoken::CACHE_TIER_JS_SSA);
-        assert_ne!(compile_id & (1u64 << 63), 0);
 
-        let (c1, hit1) = lower_ssa_func_cached(&ssa, compile_id, &key, &cache).expect("miss");
+        let id1 = crate::jit_ssa::next_ssa_compile_id();
+        let id2 = crate::jit_ssa::next_ssa_compile_id();
+        assert_ne!(id1, id2);
+
+        let (c1, hit1) = lower_ssa_func_cached(&ssa, id1, &key, &cache).expect("miss");
         assert!(!hit1);
         assert_eq!(cache.stores.load(Ordering::Relaxed), 1);
 
-        let (c2, hit2) = lower_ssa_func_cached(&ssa, compile_id, &key, &cache).expect("hit");
+        // Second materialization with a DIFFERENT compile_id still hits the exact same cache entry!
+        let (c2, hit2) = lower_ssa_func_cached(&ssa, id2, &key, &cache).expect("hit");
         assert!(hit2);
         assert_eq!(cache.stores.load(Ordering::Relaxed), 1);
         assert_eq!(c1.std_offset, c2.std_offset);
@@ -1083,9 +1123,78 @@ mod tests {
             let entry = m.get_mut(&key.to_key_bytes()).unwrap();
             entry[0] ^= 0xff;
         }
-        let (_c3, hit3) = lower_ssa_func_cached(&ssa, compile_id, &key, &cache).expect("recomp");
+        let id3 = crate::jit_ssa::next_ssa_compile_id();
+        let (_c3, hit3) = lower_ssa_func_cached(&ssa, id3, &key, &cache).expect("recomp");
         assert!(!hit3);
         assert_eq!(cache.stores.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn identical_hot_functions_in_two_scripts_both_hit_cache_and_install_independently() {
+        let cache = Arc::new(TestSsaCache::new());
+        let make_script = |name: &str| {
+            format!(
+                r#"
+                function {name}(a, b, n) {{
+                    var acc = 0;
+                    for (var i = 0; i < n; i++) {{
+                        acc = acc + a + b;
+                    }}
+                    return acc;
+                }}
+                var out = 0;
+                for (var r = 0; r < 600; r++) {{
+                    out = {name}(3, 4, 200);
+                }}
+                out;
+                "#
+            )
+        };
+        let mut rt = Box::new(Runtime::new());
+        rt.code_cache = Some(cache.clone());
+        let v1 = crate::compiler::eval_script_source(&mut rt, &make_script("kernA"), false)
+            .expect("eval A");
+        let v2 = crate::compiler::eval_script_source(&mut rt, &make_script("kernB"), false)
+            .expect("eval B");
+        assert_eq!(v1.as_number(), Some(1400.0));
+        assert_eq!(v2.as_number(), Some(1400.0));
+        // Submit both scripts concurrently so both Tier-2 jobs are pending at once
+        // (the exact race that previously dropped the second script on compile_id collision).
+        let sids: Vec<u32> = rt
+            .scripts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|_| i as u32))
+            .collect();
+        for sid in sids {
+            for _ in 0..8 {
+                rt.maybe_tier_up_script(sid, false, 65_536);
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !rt.pending_tier2_scripts.is_empty() {
+            rt.poll_pending_tier2();
+            if !rt.pending_tier2_scripts.is_empty() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for Tier-2 JS-SSA background compile"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(
+            rt.ssa_tier2_metas.len() >= 2,
+            "both scripts with identical kernels must install under distinct compile_ids, got {}",
+            rt.ssa_tier2_metas.len()
+        );
+        // Both kernels must execute AND deopt independently via their patched GOT compile_ids.
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            "kernA(3, 4, 200) + kernB(3, 4, 200) + kernA(1.5, 2.5, 4) + kernB(2.5, 3.5, 4)",
+            false,
+        )
+        .expect("eval both + deopt");
+        assert_eq!(r.as_number(), Some(2840.0));
     }
 
     #[test]
