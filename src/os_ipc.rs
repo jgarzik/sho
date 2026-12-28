@@ -81,17 +81,37 @@ pub struct OsProcessChannel {
     memfd: OwnedFd,
     data_efd: OwnedFd,
     space_efd: OwnedFd,
+    /// Optional peer-crash liveness fd and `poll(2)` events mask (`POLLIN | POLLHUP | POLLERR`
+    /// for a `pidfd`, or `POLLHUP | POLLERR | POLLRDHUP` for a socket/pipe).
+    peer_liveness: Option<(OwnedFd, i16)>,
     mapping: MmapRegion,
     capacity: usize,
     mask: usize,
     max_msg_bytes: usize,
     open_senders: AtomicUsize,
     open_receivers: AtomicUsize,
+    local_send_waiters: AtomicUsize,
+    local_recv_waiters: AtomicUsize,
     /// Local producer serializer making `Sync` sound when `ChannelEndpoint::try_clone`
     /// shares one endpoint across multiple threads/domains in the same process.
     send_lock: Mutex<()>,
     /// Local consumer serializer making `Sync` sound across cloned endpoints.
     recv_lock: Mutex<()>,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // SAFETY: `OsProcessChannel` accesses shared ring memory solely through atomic
@@ -154,12 +174,15 @@ impl OsProcessChannel {
             memfd,
             data_efd,
             space_efd,
+            peer_liveness: None,
             mapping,
             capacity: cap,
             mask: cap - 1,
             max_msg_bytes: max_msg,
             open_senders: AtomicUsize::new(0),
             open_receivers: AtomicUsize::new(0),
+            local_send_waiters: AtomicUsize::new(0),
+            local_recv_waiters: AtomicUsize::new(0),
             send_lock: Mutex::new(()),
             recv_lock: Mutex::new(()),
         })
@@ -167,7 +190,8 @@ impl OsProcessChannel {
 
     /// Attaches to an existing peer-created `OsProcessChannel` from transferred
     /// fds after strictly verifying `memfd` size seals (`F_SEAL_SHRINK |
-    /// F_SEAL_GROW | F_SEAL_SEAL`), exact backing size, and header invariants.
+    /// F_SEAL_GROW | F_SEAL_SEAL`), exact backing size, eventfd descriptor types,
+    /// and header invariants.
     pub fn from_fds(fds: OsChannelFds) -> io::Result<Self> {
         let required_seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
         let seals = get_memfd_seals(fds.memfd.as_raw_fd())?;
@@ -177,6 +201,8 @@ impl OsProcessChannel {
                 "ring memfd missing required shrink/grow/seal seals",
             ));
         }
+        validate_eventfd(fds.data_efd.as_raw_fd())?;
+        validate_eventfd(fds.space_efd.as_raw_fd())?;
 
         let file_len = stat_fd_size(fds.memfd.as_raw_fd())?;
         if !(RING_HEADER_BYTES + MIN_RING_CAPACITY..=RING_HEADER_BYTES + MAX_RING_CAPACITY)
@@ -224,25 +250,57 @@ impl OsProcessChannel {
             memfd: fds.memfd,
             data_efd: fds.data_efd,
             space_efd: fds.space_efd,
+            peer_liveness: None,
             mapping,
             capacity: expected_cap,
             mask: expected_cap - 1,
             max_msg_bytes: hdr_max_msg,
             open_senders: AtomicUsize::new(0),
             open_receivers: AtomicUsize::new(0),
+            local_send_waiters: AtomicUsize::new(0),
+            local_recv_waiters: AtomicUsize::new(0),
             send_lock: Mutex::new(()),
             recv_lock: Mutex::new(()),
         })
     }
 
-    /// Duplicates the 3 underlying fds (`O_CLOEXEC`) for passing to a peer
-    /// process via [`send_with_fds`].
-    pub fn duplicate_fds(&self) -> io::Result<OsChannelFds> {
-        Ok(OsChannelFds {
-            memfd: dup_cloexec(self.memfd.as_raw_fd())?,
-            data_efd: dup_cloexec(self.data_efd.as_raw_fd())?,
-            space_efd: dup_cloexec(self.space_efd.as_raw_fd())?,
-        })
+    /// Attaches a Linux `pidfd` monitoring the remote peer process so blocked
+    /// waiters wake immediately with [`ChannelError::Closed`] if the peer dies
+    /// abruptly (`SIGKILL`, OOM, crash) without closing the shared ring.
+    pub fn with_peer_pidfd(mut self, pidfd: OwnedFd) -> Self {
+        self.peer_liveness = Some((pidfd, libc::POLLIN | libc::POLLHUP | libc::POLLERR));
+        self
+    }
+
+    /// Attaches a hangup-monitored fd (such as an `AF_UNIX` control socket or
+    /// dedicated pipe) whose `POLLHUP`/`POLLERR`/`POLLRDHUP` indicates peer crash,
+    /// waking all blocked waiters immediately with [`ChannelError::Closed`].
+    pub fn with_peer_hangup_fd(mut self, fd: OwnedFd) -> Self {
+        self.peer_liveness = Some((fd, libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP));
+        self
+    }
+
+    /// Returns `(fd, poll_events)` if a peer-crash liveness fd is attached.
+    #[inline]
+    pub fn peer_liveness_poll(&self) -> Option<(RawFd, u32)> {
+        self.peer_liveness
+            .as_ref()
+            .map(|(fd, ev)| (fd.as_raw_fd(), (*ev as u16) as u32))
+    }
+
+    /// Returns `true` if an attached peer liveness fd indicates the peer has died.
+    pub fn is_peer_dead(&self) -> bool {
+        let Some((ref fd, events)) = self.peer_liveness else {
+            return false;
+        };
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to 1 initialized `pollfd`.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & (events | libc::POLLNVAL)) != 0
     }
 
     /// Sends this channel's descriptors across an `AF_UNIX` socket via `SCM_RIGHTS`.
@@ -328,16 +386,48 @@ impl OsProcessChannel {
         self.header().consumer_waiting.store(1, Ordering::SeqCst);
     }
 
-    /// Drains any pending counter from `data_efd` (non-blocking).
-    #[inline]
+    /// Drains any pending counter from `data_efd` (non-blocking), while keeping
+    /// the doorbell permanently readable once closed/peer-dead and re-arming
+    /// `consumer_waiting` when multiple local receivers share this channel.
     pub fn drain_data_efd(&self) {
+        let hdr = self.header();
+        if hdr.sender_closed.load(Ordering::Acquire) != 0 || self.is_peer_dead() {
+            return;
+        }
         drain_eventfd(self.data_efd.as_raw_fd());
+        if self.open_receivers.load(Ordering::Acquire) > 1
+            || self.local_recv_waiters.load(Ordering::Acquire) > 0
+        {
+            hdr.consumer_waiting.store(1, Ordering::SeqCst);
+            let w = hdr.write_pos.load(Ordering::SeqCst);
+            let r = hdr.read_pos.load(Ordering::SeqCst);
+            if w != r || hdr.sender_closed.load(Ordering::SeqCst) != 0 {
+                let _ = signal_eventfd(self.data_efd.as_raw_fd());
+            }
+        }
     }
 
-    /// Drains any pending counter from `space_efd` (non-blocking).
-    #[inline]
+    /// Drains any pending counter from `space_efd` (non-blocking), while keeping
+    /// the doorbell permanently readable once closed/peer-dead and re-arming
+    /// `producer_waiting` when multiple local senders share this channel.
     pub fn drain_space_efd(&self) {
+        let hdr = self.header();
+        if hdr.receiver_closed.load(Ordering::Acquire) != 0 || self.is_peer_dead() {
+            return;
+        }
         drain_eventfd(self.space_efd.as_raw_fd());
+        if self.open_senders.load(Ordering::Acquire) > 1
+            || self.local_send_waiters.load(Ordering::Acquire) > 0
+        {
+            hdr.producer_waiting.store(1, Ordering::SeqCst);
+            let w = hdr.write_pos.load(Ordering::SeqCst);
+            let r = hdr.read_pos.load(Ordering::SeqCst);
+            if (w.wrapping_sub(r) as usize) < self.capacity
+                || hdr.receiver_closed.load(Ordering::SeqCst) != 0
+            {
+                let _ = signal_eventfd(self.space_efd.as_raw_fd());
+            }
+        }
     }
 
     /// Increments local handle reference counts for `rights` when wrapping or
@@ -348,6 +438,17 @@ impl OsProcessChannel {
         }
         if rights.contains(Rights::RECV) {
             self.open_receivers.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Decrements local handle reference counts for an endpoint handed off to a
+    /// peer process without marking the shared ring direction closed.
+    pub(crate) fn release_handed_off_counts(&self, rights: Rights) {
+        if rights.contains(Rights::SEND) {
+            self.open_senders.fetch_sub(1, Ordering::AcqRel);
+        }
+        if rights.contains(Rights::RECV) {
+            self.open_receivers.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -387,7 +488,7 @@ impl OsProcessChannel {
             return Err((ChannelError::MessageTooLarge, msg));
         }
         let hdr = self.header();
-        if hdr.receiver_closed.load(Ordering::Acquire) != 0 {
+        if hdr.receiver_closed.load(Ordering::Acquire) != 0 || self.is_peer_dead() {
             return Err((ChannelError::Closed, msg));
         }
 
@@ -420,10 +521,16 @@ impl OsProcessChannel {
             );
         }
 
-        hdr.write_pos
-            .store(w.wrapping_add(frame_bytes as u64), Ordering::SeqCst);
+        let new_w = w.wrapping_add(frame_bytes as u64);
+        hdr.write_pos.store(new_w, Ordering::SeqCst);
         if hdr.consumer_waiting.swap(0, Ordering::SeqCst) != 0 {
             let _ = signal_eventfd(self.data_efd.as_raw_fd());
+        }
+        if (self.open_senders.load(Ordering::Acquire) > 1
+            || self.local_send_waiters.load(Ordering::Acquire) > 0)
+            && (new_w.wrapping_sub(hdr.read_pos.load(Ordering::Acquire)) as usize) < self.capacity
+        {
+            let _ = signal_eventfd(self.space_efd.as_raw_fd());
         }
         Ok(())
     }
@@ -443,9 +550,9 @@ impl OsProcessChannel {
             return Err(ChannelError::Closed);
         }
         if used == 0 {
-            if hdr.sender_closed.load(Ordering::Acquire) != 0 {
-                // Re-check `write_pos` after observing `sender_closed` so no final
-                // message written right before close is ever dropped.
+            if hdr.sender_closed.load(Ordering::Acquire) != 0 || self.is_peer_dead() {
+                // Re-check `write_pos` after observing `sender_closed` or peer death so
+                // no final message written right before close is ever dropped.
                 let w2 = hdr.write_pos.load(Ordering::Acquire);
                 if w2 == r {
                     return Err(ChannelError::Closed);
@@ -483,10 +590,16 @@ impl OsProcessChannel {
             self.read_ring_bytes(r_idx.wrapping_add(4) & self.mask, &mut out);
         }
 
-        hdr.read_pos
-            .store(r.wrapping_add(frame_bytes as u64), Ordering::SeqCst);
+        let new_r = r.wrapping_add(frame_bytes as u64);
+        hdr.read_pos.store(new_r, Ordering::SeqCst);
         if hdr.producer_waiting.swap(0, Ordering::SeqCst) != 0 {
             let _ = signal_eventfd(self.space_efd.as_raw_fd());
+        }
+        if (self.open_receivers.load(Ordering::Acquire) > 1
+            || self.local_recv_waiters.load(Ordering::Acquire) > 0)
+            && hdr.write_pos.load(Ordering::Acquire) != new_r
+        {
+            let _ = signal_eventfd(self.data_efd.as_raw_fd());
         }
         Ok(out)
     }
@@ -498,14 +611,24 @@ impl OsProcessChannel {
                 Ok(()) => return Ok(()),
                 Err((ChannelError::Full, returned)) => {
                     msg = returned;
+                    let _waiter = WaiterGuard::enter(&self.local_send_waiters);
                     self.arm_send_wait();
                     // Re-check after arming to close Dekker race window.
                     match self.try_send(msg) {
                         Ok(()) => return Ok(()),
                         Err((ChannelError::Full, returned)) => {
                             msg = returned;
-                            let _ = poll_readable_fd(self.space_efd.as_raw_fd(), -1);
-                            self.drain_space_efd();
+                            match poll_readable_with_liveness(
+                                self.space_efd.as_raw_fd(),
+                                self.peer_liveness.as_ref(),
+                                -1,
+                            ) {
+                                Ok(PollOutcome::Doorbell) => self.drain_space_efd(),
+                                Ok(PollOutcome::PeerDead) | Err(_) => {
+                                    return Err(ChannelError::Closed);
+                                }
+                                Ok(PollOutcome::Timeout) => {}
+                            }
                         }
                         Err((e, _)) => return Err(e),
                     }
@@ -529,6 +652,7 @@ impl OsProcessChannel {
             match self.try_recv_bounded(self.max_msg_bytes) {
                 Ok(msg) => return Ok(msg),
                 Err(ChannelError::Empty) => {
+                    let _waiter = WaiterGuard::enter(&self.local_recv_waiters);
                     self.arm_recv_wait();
                     match self.try_recv_bounded(self.max_msg_bytes) {
                         Ok(msg) => return Ok(msg),
@@ -546,9 +670,16 @@ impl OsProcessChannel {
                                         as i32
                                 }
                             };
-                            match poll_readable_fd(self.data_efd.as_raw_fd(), rem_ms) {
-                                Ok(true) => self.drain_data_efd(),
-                                Ok(false) => return Err(ChannelError::Empty),
+                            match poll_readable_with_liveness(
+                                self.data_efd.as_raw_fd(),
+                                self.peer_liveness.as_ref(),
+                                rem_ms,
+                            ) {
+                                Ok(PollOutcome::Doorbell) => self.drain_data_efd(),
+                                Ok(PollOutcome::Timeout) => return Err(ChannelError::Empty),
+                                Ok(PollOutcome::PeerDead) => {
+                                    // Loop once more to drain any final message buffered before crash.
+                                }
                                 Err(_) => return Err(ChannelError::Closed),
                             }
                         }
@@ -833,16 +964,44 @@ pub fn get_memfd_seals(fd: RawFd) -> io::Result<libc::c_int> {
     Ok(seals)
 }
 
-/// Returns the byte length of `fd` via `fstat`.
+/// Returns the byte length of `fd` via direct `SYS_fstat` (avoiding glibc
+/// 2.33–2.38 translating `libc::fstat` into `newfstatat`, which seccomp jails block).
 pub fn stat_fd_size(fd: RawFd) -> io::Result<usize> {
-    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat`.
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `SYS_fstat`.
     let mut st: libc::stat = unsafe { zeroed() };
-    // SAFETY: `fd` is open and `&mut st` points to valid writable storage.
-    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+    // SAFETY: `fd` is open and `&mut st` points to valid writable storage; on x86-64
+    // Linux `SYS_fstat` writes the exact `libc::stat` layout.
+    if unsafe { libc::syscall(libc::SYS_fstat, fd, &raw mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }
     usize::try_from(st.st_size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative fd size"))
+}
+
+/// Verifies `fd` is an anonymous-inode `eventfd` rather than a peer-substituted
+/// regular file, pipe, or socket.
+fn validate_eventfd(fd: RawFd) -> io::Result<()> {
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `SYS_fstat`.
+    let mut st: libc::stat = unsafe { zeroed() };
+    // SAFETY: `fd` is open and `&mut st` points to valid writable storage.
+    if unsafe { libc::syscall(libc::SYS_fstat, fd, &raw mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "doorbell fd is not an anonymous-inode eventfd",
+        ));
+    }
+    if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        && target.as_os_str() != "anon_inode:[eventfd]"
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "doorbell fd is not an eventfd",
+        ));
+    }
+    Ok(())
 }
 
 /// Creates a non-blocking, close-on-exec Linux `eventfd`.
@@ -856,10 +1015,27 @@ pub fn create_eventfd() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// Increments an `eventfd` counter by 1 (ignoring `EAGAIN` if already saturated).
+/// Increments an `eventfd` counter by 1 without blocking even if a hostile peer
+/// cleared `O_NONBLOCK` on the shared open file description.
 pub fn signal_eventfd(fd: RawFd) -> io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to 1 initialized `pollfd`.
+    let prc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    if prc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // On Linux `eventfd`, `POLLOUT` is set whenever `counter < u64::MAX - 1`.
+    // If `!POLLOUT`, the counter is already saturated/readable; skip `write` to
+    // guarantee this call never blocks even without `O_NONBLOCK`.
+    if prc == 0 || (pfd.revents & libc::POLLOUT) == 0 {
+        return Ok(());
+    }
     let val: u64 = 1;
-    // SAFETY: `fd` is an open `eventfd` and `&val` points to 8 readable bytes.
+    // SAFETY: `fd` is an open `eventfd` with `POLLOUT` ready and `&val` is 8 readable bytes.
     let rc = unsafe { libc::write(fd, (&raw const val).cast::<libc::c_void>(), 8) };
     if rc < 0 {
         let err = io::Error::last_os_error();
@@ -871,11 +1047,28 @@ pub fn signal_eventfd(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Drains an `eventfd` counter without blocking.
+/// Drains an `eventfd` counter without blocking, using `preadv2(..., RWF_NOWAIT)`
+/// so a hostile peer clearing `O_NONBLOCK` on the shared fd cannot freeze callers.
 pub fn drain_eventfd(fd: RawFd) {
+    const RWF_NOWAIT: libc::c_int = 0x0000_0008;
     let mut val: u64 = 0;
-    // SAFETY: `fd` is an open non-blocking `eventfd` and `&mut val` is 8 writable bytes.
-    let _ = unsafe { libc::read(fd, (&raw mut val).cast::<libc::c_void>(), 8) };
+    let iov = libc::iovec {
+        iov_base: (&raw mut val).cast::<libc::c_void>(),
+        iov_len: size_of::<u64>(),
+    };
+    // SAFETY: `fd` is an open descriptor, `iov` points to 8 writable bytes, and
+    // `offset = -1` uses the descriptor's current position with `RWF_NOWAIT`.
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_preadv2,
+            fd,
+            &raw const iov,
+            1usize,
+            -1isize,
+            -1isize,
+            RWF_NOWAIT,
+        )
+    };
 }
 
 /// Duplicates `fd` with `F_DUPFD_CLOEXEC`.
@@ -889,15 +1082,34 @@ pub fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-fn poll_readable_fd(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PollOutcome {
+    Doorbell,
+    PeerDead,
+    Timeout,
+}
+
+fn poll_readable_with_liveness(
+    efd: RawFd,
+    liveness: Option<&(OwnedFd, i16)>,
+    timeout_ms: i32,
+) -> io::Result<PollOutcome> {
     loop {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to 1 initialized `pollfd`.
-        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        let mut pfds = [
+            libc::pollfd {
+                fd: efd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: liveness.map_or(-1, |(f, _)| f.as_raw_fd()),
+                events: liveness.map_or(0, |(_, ev)| *ev),
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if liveness.is_some() { 2 } else { 1 };
+        // SAFETY: `pfds` points to `nfds` initialized `pollfd` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -905,7 +1117,15 @@ fn poll_readable_fd(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
             }
             return Err(err);
         }
-        return Ok(rc > 0);
+        if rc == 0 {
+            return Ok(PollOutcome::Timeout);
+        }
+        if pfds[0].revents != 0 {
+            return Ok(PollOutcome::Doorbell);
+        }
+        if liveness.is_some() && pfds[1].revents != 0 {
+            return Ok(PollOutcome::PeerDead);
+        }
     }
 }
 
@@ -1129,6 +1349,9 @@ impl ChannelTransport {
 impl ChannelEndpoint {
     /// Creates a connected cross-process `(sender, receiver)` pair backed by a
     /// sealed `memfd` ring buffer and non-blocking `eventfd` doorbells.
+    ///
+    /// To hand one side off to a remote OS process without closing that
+    /// direction in the shared ring, consume it with [`Self::into_peer_handoff`].
     pub fn os_process_pair(
         capacity_bytes: usize,
         max_msg_bytes: usize,
@@ -1147,6 +1370,28 @@ impl ChannelEndpoint {
             rights,
             closed: false,
         }
+    }
+
+    /// Sends this `OsProcess` endpoint's descriptors to a peer process over an
+    /// `AF_UNIX` socket via `SCM_RIGHTS` and consumes this local handle WITHOUT
+    /// marking the shared ring side closed (since ownership moved to the peer).
+    pub fn into_peer_handoff(mut self, sock: RawFd) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "cannot hand off a closed ChannelEndpoint",
+            ));
+        }
+        let Some(os_ch) = self.transport.os_channel() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "into_peer_handoff requires an OsProcess ChannelEndpoint",
+            ));
+        };
+        os_ch.send_to_peer(sock)?;
+        os_ch.release_handed_off_counts(self.rights);
+        self.closed = true;
+        Ok(())
     }
 
     /// Sends a message from host code, blocking until queue space is available
@@ -1361,5 +1606,95 @@ mod tests {
             .expect("size-only sealed memfd");
         assert!(CodeArena::from_shared_memfd(writable_sealed.as_raw_fd(), 6).is_err());
         assert!(SharedCodeMemfd::from_fd(writable_sealed, 6).is_err());
+    }
+
+    #[test]
+    fn cloned_os_receivers_both_wake_for_messages_and_close() {
+        let (tx, rx1) = ChannelEndpoint::os_process_pair(4096, 256).expect("pair");
+        let rx2 = rx1.try_clone().expect("clone rx");
+        let rx1_t = std::thread::spawn(move || {
+            let m = rx1.recv_blocking().expect("rx1 msg");
+            let end = rx1.recv_blocking();
+            (m, end)
+        });
+        let rx2_t = std::thread::spawn(move || {
+            let m = rx2.recv_blocking().expect("rx2 msg");
+            let end = rx2.recv_blocking();
+            (m, end)
+        });
+        // Give both threads time to park on `data_efd`.
+        std::thread::sleep(Duration::from_millis(20));
+        tx.send_blocking(b"msg-1".to_vec()).expect("send 1");
+        std::thread::sleep(Duration::from_millis(10));
+        tx.send_blocking(b"msg-2".to_vec()).expect("send 2");
+        std::thread::sleep(Duration::from_millis(10));
+        drop(tx);
+
+        let (m1, e1) = rx1_t.join().expect("join rx1");
+        let (m2, e2) = rx2_t.join().expect("join rx2");
+        let mut msgs = [m1, m2];
+        msgs.sort();
+        assert_eq!(msgs, [b"msg-1".to_vec(), b"msg-2".to_vec()]);
+        assert_eq!(e1, Err(ChannelError::Closed));
+        assert_eq!(e2, Err(ChannelError::Closed));
+    }
+
+    #[test]
+    fn peer_liveness_hangup_wakes_blocked_os_channel_waiter() {
+        let (peer_end, local_end) = unix_pair();
+        let ch = Arc::new(
+            OsProcessChannel::create(4096, 256)
+                .expect("create")
+                .with_peer_hangup_fd(local_end),
+        );
+        let ch_bg = Arc::clone(&ch);
+        let t = std::thread::spawn(move || ch_bg.recv_blocking());
+        std::thread::sleep(Duration::from_millis(20));
+        // Simulate abrupt peer death (socket closes without calling `close_sender`).
+        drop(peer_end);
+        let res = t.join().expect("join");
+        assert_eq!(res, Err(ChannelError::Closed));
+    }
+
+    #[test]
+    fn doorbell_drain_and_signal_never_block_without_o_nonblock_and_validate_fd_type() {
+        let efd = create_eventfd().expect("eventfd");
+        // Hostile peer clears `O_NONBLOCK` on the shared open file description.
+        // SAFETY: `efd` is a valid open descriptor.
+        let flags = unsafe { libc::fcntl(efd.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // SAFETY: Clearing `O_NONBLOCK` on our test eventfd to simulate peer attack.
+        let rc = unsafe { libc::fcntl(efd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+        assert_eq!(rc, 0);
+        // Draining an empty blocking eventfd MUST return immediately via `preadv2(RWF_NOWAIT)`.
+        drain_eventfd(efd.as_raw_fd());
+        signal_eventfd(efd.as_raw_fd()).expect("signal_eventfd");
+        drain_eventfd(efd.as_raw_fd());
+        drain_eventfd(efd.as_raw_fd());
+
+        // Passing a non-eventfd (socket) as `data_efd` MUST be rejected by `from_fds`.
+        let (sock, _peer) = unix_pair();
+        let ring_fd = create_sealed_memfd(c"test-ring", RING_HEADER_BYTES + 4096, false).unwrap();
+        assert!(
+            OsProcessChannel::from_fds(OsChannelFds {
+                memfd: ring_fd,
+                data_efd: sock,
+                space_efd: create_eventfd().unwrap(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn into_peer_handoff_transfers_endpoint_without_closing_channel() {
+        let (a, b) = unix_pair();
+        let (tx, rx) = ChannelEndpoint::os_process_pair(4096, 256).expect("pair");
+        rx.into_peer_handoff(a.as_raw_fd()).expect("handoff rx");
+        // Local `rx` was consumed without setting `receiver_closed`, so `tx` remains open!
+        let peer_ch = Arc::new(OsProcessChannel::recv_from_peer(b.as_raw_fd()).expect("recv"));
+        let peer_rx = ChannelEndpoint::from_os_channel(peer_ch, Rights::RECV);
+        tx.send_blocking(b"after-handoff".to_vec())
+            .expect("tx still open after handoff");
+        assert_eq!(peer_rx.recv_blocking().unwrap(), b"after-handoff");
     }
 }

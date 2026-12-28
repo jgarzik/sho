@@ -672,6 +672,33 @@ fn os_process_channel_host_ring_and_native_ring_io_uring_wakeup() {
     assert_eq!(n, 2);
     // Subsequent blocking enter with zero remaining user ops must return 0 immediately.
     assert_eq!(ring2.ring_enter(&[], &mut cqes, 1), 0);
+
+    // 4. Abrupt peer death (hangup on peer liveness fd without calling `close_sender`)
+    //    must immediately wake parked `CompletionRing` and `NativeRing` receivers with `Closed`.
+    let (peer_sock, local_sock) = UnixStream::pair().expect("liveness socketpair");
+    let ch_live = Arc::new(
+        OsProcessChannel::create(4096, 256)
+            .expect("live ch")
+            .with_peer_hangup_fd(local_sock.into()),
+    );
+    let live_rx = ChannelEndpoint::from_os_channel(Arc::clone(&ch_live), Rights::RECV);
+    let killer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        drop(peer_sock);
+    });
+    let mut live_ring = CompletionRing::new().expect("CompletionRing live");
+    live_ring
+        .submit(Sqe::RecvChannel {
+            user_data: 500,
+            endpoint: live_rx,
+        })
+        .expect("submit live recv");
+    let live_cqes = live_ring.submit_and_wait(1).expect("wait live death");
+    assert!(matches!(
+        live_cqes[0].result,
+        CqeResult::Received(Err(shoken::ChannelError::Closed))
+    ));
+    killer.join().expect("killer join");
 }
 
 #[test]

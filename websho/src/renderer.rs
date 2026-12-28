@@ -1141,6 +1141,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
         libc::SYS_ppoll,
         libc::SYS_readv,
         libc::SYS_writev,
+        libc::SYS_preadv2,
         libc::SYS_sendto,
         libc::SYS_recvfrom,
         libc::SYS_sendmsg,

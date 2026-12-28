@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 /// cleanly releases the `in_flight` slot.
 pub(super) struct OsWakeHandle {
     pub(super) io_id: u64,
+    pub(super) liveness_io_id: Option<u64>,
     pub(super) owner_worker: usize,
     pub(super) active: Arc<AtomicBool>,
 }
@@ -550,6 +551,7 @@ pub(super) enum IoOpResources {
     OsChannelWake {
         channel: Arc<crate::os_ipc::OsProcessChannel>,
         is_send: bool,
+        is_liveness: bool,
         active: Arc<AtomicBool>,
     },
 }
@@ -865,11 +867,12 @@ impl WorkerIoCtx {
         if let IoOpResources::OsChannelWake {
             channel,
             is_send,
+            is_liveness,
             active,
         } = entry.resources
         {
             let was_active = active.swap(false, Ordering::AcqRel);
-            if cqe.res != -libc::ECANCELED {
+            if !is_liveness && cqe.res != -libc::ECANCELED {
                 if is_send {
                     channel.drain_space_efd();
                 } else {
@@ -1476,20 +1479,20 @@ impl BlockingPool {
     }
 }
 
-/// Arms a one-shot `IORING_OP_POLL_ADD` on `channel`'s `eventfd` doorbell on
-/// the current worker thread's `io_uring`, waking the active WASM domain when
 /// Cancels an armed [`OsWakeHandle`] if its `POLL_ADD` has not yet fired.
 pub(super) fn cancel_os_wake(os_wake: Option<OsWakeHandle>) {
     if let Some(w) = os_wake
         && w.active.swap(false, Ordering::AcqRel)
     {
         cancel_worker_io(w.owner_worker, w.io_id);
+        if let Some(lid) = w.liveness_io_id {
+            cancel_worker_io(w.owner_worker, lid);
+        }
     }
 }
 
 /// Arms a Linux `io_uring` `IORING_OP_POLL_ADD` on the channel's `eventfd`
-/// doorbell at most once per pending op (`os_wake`), so repeated
-/// `poll_pending_non_io` passes never leak duplicate `in_flight` entries.
+/// doorbell (and optional peer-crash liveness fd) at most once per pending op.
 /// Callers must invoke `arm_send_wait()` / `arm_recv_wait()` and re-check the
 /// ring BEFORE calling this function (Dekker protocol).
 pub(super) fn arm_current_worker_os_channel_wake(
@@ -1510,13 +1513,14 @@ pub(super) fn arm_current_worker_os_channel_wake(
     } else {
         channel.data_eventfd()
     };
+    let liveness_poll = channel.peer_liveness_poll();
     ACTIVE_FIBER.with(|cell| {
         let borrow = cell.borrow();
         let Some(ctx) = borrow.as_ref() else {
             return false;
         };
         let active = Arc::new(AtomicBool::new(true));
-        let entry = InFlightIo {
+        let make_entry = |is_liveness: bool| InFlightIo {
             domain_id: ctx.slot.id,
             domain_slot: Arc::downgrade(&ctx.slot),
             ring_state: Arc::clone(ring_state),
@@ -1525,8 +1529,9 @@ pub(super) fn arm_current_worker_os_channel_wake(
             cancelled: Arc::new(AtomicBool::new(false)),
             buf_guard: None,
             resources: IoOpResources::OsChannelWake {
-                channel,
+                channel: Arc::clone(&channel),
                 is_send,
+                is_liveness,
                 active: Arc::clone(&active),
             },
         };
@@ -1534,7 +1539,7 @@ pub(super) fn arm_current_worker_os_channel_wake(
         // while this fiber executes inside `ring_enter`.
         let io_ctx = unsafe { &mut *ctx.worker_io };
         let worker_id = io_ctx.worker_id;
-        let Some((io_id, _)) = io_ctx.in_flight.insert(entry) else {
+        let Some((io_id, _)) = io_ctx.in_flight.insert(make_entry(false)) else {
             return false;
         };
         if io_ctx
@@ -1552,9 +1557,23 @@ pub(super) fn arm_current_worker_os_channel_wake(
                 return false;
             }
         }
+        let mut liveness_io_id = None;
+        if let Some((lfd, lmask)) = liveness_poll
+            && let Some((lid, _)) = io_ctx.in_flight.insert(make_entry(true))
+        {
+            if io_ctx.ring.push_poll_add(lfd, lmask, lid).is_ok()
+                || (io_ctx.ring.submit().is_ok()
+                    && io_ctx.ring.push_poll_add(lfd, lmask, lid).is_ok())
+            {
+                liveness_io_id = Some(lid);
+            } else {
+                let _ = io_ctx.in_flight.remove(lid);
+            }
+        }
         let _ = io_ctx.ring.submit();
         *os_wake = Some(OsWakeHandle {
             io_id,
+            liveness_io_id,
             owner_worker: worker_id,
             active,
         });

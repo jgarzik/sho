@@ -150,6 +150,7 @@ pub(super) enum NativePendingIoKind {
     OsChannelWake {
         channel: Arc<crate::os_ipc::OsProcessChannel>,
         is_send: bool,
+        is_liveness: bool,
     },
 }
 
@@ -473,7 +474,10 @@ impl NativeRing {
             if op.cancelled {
                 continue;
             }
-            if let NativePendingIoKind::OsChannelWake { channel, is_send } = &op.kind {
+            if let NativePendingIoKind::OsChannelWake {
+                channel, is_send, ..
+            } = &op.kind
+            {
                 let still_needed = self.pending_ipc.iter().any(|ipc| match ipc {
                     NativePendingIpc::Send { channel: c, .. } if *is_send => {
                         c.os_channel().is_some_and(|oc| Arc::ptr_eq(oc, channel))
@@ -835,34 +839,31 @@ impl NativeRing {
         }
     }
 
-    fn arm_os_ipc_poll(&mut self, channel: Arc<crate::os_ipc::OsProcessChannel>, is_send: bool) {
+    fn arm_one_os_ipc_poll(
+        &mut self,
+        channel: Arc<crate::os_ipc::OsProcessChannel>,
+        is_send: bool,
+        is_liveness: bool,
+        fd: std::os::fd::RawFd,
+        mask: u32,
+    ) {
         let already_armed = self.pending_io.values().any(|op| {
             matches!(
                 &op.kind,
-                NativePendingIoKind::OsChannelWake { channel: c, is_send: s }
-                    if *s == is_send && Arc::ptr_eq(c, &channel)
+                NativePendingIoKind::OsChannelWake {
+                    channel: c,
+                    is_send: s,
+                    is_liveness: l,
+                } if *s == is_send && *l == is_liveness && Arc::ptr_eq(c, &channel)
             )
         });
         if already_armed {
             return;
         }
-        let efd = if is_send {
-            channel.space_eventfd()
-        } else {
-            channel.data_eventfd()
-        };
         let io_id = self.alloc_io_id();
-        if self
-            .ring
-            .push_poll_add(efd, libc::POLLIN as u32, io_id)
-            .is_err()
-        {
+        if self.ring.push_poll_add(fd, mask, io_id).is_err() {
             let _ = self.ring.submit();
-            if self
-                .ring
-                .push_poll_add(efd, libc::POLLIN as u32, io_id)
-                .is_err()
-            {
+            if self.ring.push_poll_add(fd, mask, io_id).is_err() {
                 return;
             }
         }
@@ -875,9 +876,32 @@ impl NativeRing {
                 is_net_send: false,
                 is_net_recv: false,
                 cancelled: false,
-                kind: NativePendingIoKind::OsChannelWake { channel, is_send },
+                kind: NativePendingIoKind::OsChannelWake {
+                    channel,
+                    is_send,
+                    is_liveness,
+                },
             },
         );
+    }
+
+    fn arm_os_ipc_poll(&mut self, channel: Arc<crate::os_ipc::OsProcessChannel>, is_send: bool) {
+        let efd = if is_send {
+            channel.space_eventfd()
+        } else {
+            channel.data_eventfd()
+        };
+        let liveness = channel.peer_liveness_poll();
+        self.arm_one_os_ipc_poll(
+            Arc::clone(&channel),
+            is_send,
+            false,
+            efd,
+            libc::POLLIN as u32,
+        );
+        if let Some((lfd, lmask)) = liveness {
+            self.arm_one_os_ipc_poll(channel, is_send, true, lfd, lmask);
+        }
     }
 
     fn poll_pending_ipc(&mut self) {
@@ -1254,11 +1278,17 @@ impl NativeRing {
                     GuestCqe::ok(ud, 0)
                 }
             }
-            NativePendingIoKind::OsChannelWake { channel, is_send } => {
-                if *is_send {
-                    channel.drain_space_efd();
-                } else {
-                    channel.drain_data_efd();
+            NativePendingIoKind::OsChannelWake {
+                channel,
+                is_send,
+                is_liveness,
+            } => {
+                if !*is_liveness {
+                    if *is_send {
+                        channel.drain_space_efd();
+                    } else {
+                        channel.drain_data_efd();
+                    }
                 }
                 return;
             }

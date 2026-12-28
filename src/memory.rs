@@ -635,8 +635,10 @@ impl CodeArena {
 
         // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `fd` is open and `&mut st` points to valid writable storage.
-        if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        // SAFETY: `fd` is open and `&mut st` points to valid writable storage;
+        // invoke `SYS_fstat` directly so glibc 2.33–2.38 does not rewrite `fstat`
+        // into `newfstatat` (which strict renderer seccomp filters deny).
+        if unsafe { libc::syscall(libc::SYS_fstat, fd, &raw mut st) } != 0 {
             return Err(MemoryError::MmapFailed(last_errno()));
         }
         let file_len = usize::try_from(st.st_size).map_err(|_| MemoryError::LimitExceeded)?;
