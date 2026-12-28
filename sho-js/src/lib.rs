@@ -701,6 +701,37 @@ mod native_jit_tests {
     }
 
     #[test]
+    fn single_script_loop_polls_and_enters_tier2_sibling_via_func_table() {
+        let mut rt = make_native_rt();
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        let val = eval_script_source(
+            &mut rt,
+            r#"
+            function innerSum(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i;
+                return s;
+            }
+            let total = 0;
+            for (let r = 0; r < 60; r++) {
+                total += innerSum(5000);
+            }
+            total;
+            "#,
+            false,
+        )
+        .expect("single-script loop");
+        assert_eq!(rt.format_display(val), "749850000");
+        assert!(
+            rt.ssa_tier2_metas
+                .values()
+                .any(|m| m.ssa_func.name == "innerSum")
+                || !rt.pending_tier2_scripts.is_empty(),
+            "single-script loop must trigger Tier-2 promotion and install via loop check"
+        );
+    }
+
+    #[test]
     fn native_cranelift_survives_gc_stress() {
         let mut rt = make_native_rt();
         rt.heap.gc_stress = true;

@@ -1861,6 +1861,9 @@ pub extern "C" fn js_rt_loop_check(rt_ptr: usize) -> i32 {
     // raw pointers in Tier-2 JS-SSA registers can never be freed mid-loop.
     {
         let mut guard = crate::runtime::GcInhibitGuard::new(rt);
+        if !guard.pending_tier2_scripts.is_empty() {
+            guard.poll_pending_tier2();
+        }
         if guard.unoptimized_scripts != 0
             && let Some(&sid) = guard.active_scripts.last()
             && sid >= guard.reserved_aot_scripts

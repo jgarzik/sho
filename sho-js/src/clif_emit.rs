@@ -124,6 +124,11 @@ pub fn compile_clif_module_cached(
     compile_clif_module_with_slot_overrides(module, opt_speed, cache, &empty)
 }
 
+/// Minimum CLIF op count before Tier-1 (`opt_speed = false`) consults the
+/// persistent `DiskCodeCache` (avoids disk overhead for tiny cold scripts
+/// while caching large built-in bundles and user libraries).
+pub(crate) const TIER1_DISK_CACHE_MIN_OPS: usize = 1024;
+
 /// Compiles `module` to x86-64-v3 W^X machine code while routing any
 /// intra-module `ClifOp::CallDefined(def_idx)` present in `slot_overrides`
 /// through `Runtime::func_table[table_slot]`.
@@ -143,10 +148,6 @@ pub fn compile_clif_module_with_slot_overrides(
                 .iter()
                 .any(|op| matches!(op, ClifOp::CallDefined(d) if slot_overrides.contains_key(d)))
         });
-    /// Minimum CLIF op count before Tier-1 (`opt_speed = false`) consults the
-    /// persistent `DiskCodeCache` (avoids disk overhead for tiny cold scripts
-    /// while caching large built-in bundles and user libraries).
-    const TIER1_DISK_CACHE_MIN_OPS: usize = 1024;
     let cache_key = if opt_speed || module.total_ops() >= TIER1_DISK_CACHE_MIN_OPS {
         cache.map(|c| {
             let mut fp = module.encode_fingerprint();

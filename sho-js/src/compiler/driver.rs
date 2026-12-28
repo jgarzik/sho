@@ -87,10 +87,30 @@ fn instantiate_compiled_program(
     compiled: &CompiledProgram,
     keep_clif: bool,
 ) -> JsResult<InstantiatedProgram> {
-    let native = match crate::clif_emit::compile_clif_module_cached(
+    // For non-cached Tier-1 scripts (`total_ops < TIER1_DISK_CACHE_MIN_OPS`),
+    // pre-allocate `func_table` slots and route intra-module `CallDefined`
+    // calls through `rt.func_table[slot]` so top-level CLI scripts immediately
+    // enter Tier-2 JS-SSA specializations once `poll_pending_tier2()` installs
+    // them (even while `f0` is still executing on Tier-1).
+    let route_via_table = keep_clif
+        && compiled.clif.total_ops() < crate::clif_emit::TIER1_DISK_CACHE_MIN_OPS
+        && compiled.clif.funcs.len() > 1;
+    let mut pre_slots = Vec::new();
+    let mut slot_overrides = crate::fxhash::FxHashMap::default();
+    if route_via_table {
+        for (def_idx, func) in compiled.clif.funcs.iter().enumerate() {
+            if !func.export_name.is_empty() {
+                let slot = rt.alloc_func_table_slot(std::ptr::null());
+                pre_slots.push(slot);
+                slot_overrides.insert(def_idx as u32, slot);
+            }
+        }
+    }
+    let native = match crate::clif_emit::compile_clif_module_with_slot_overrides(
         &compiled.clif,
         false,
         rt.code_cache.as_deref(),
+        &slot_overrides,
     ) {
         Ok(m) => m,
         Err(msg) => {
@@ -99,12 +119,22 @@ fn instantiate_compiled_program(
         }
     };
     let base = native.arena.base();
-    let mut table_slots = Vec::with_capacity(native.export_offsets.len());
-    for &off in &native.export_offsets {
-        // SAFETY: `off.0` is an in-bounds function entry offset returned by `compile_clif_module`.
-        let ptr = unsafe { base.add(off.0) };
-        table_slots.push(rt.alloc_func_table_slot(ptr));
-    }
+    let table_slots = if route_via_table {
+        for (&slot, &off) in pre_slots.iter().zip(native.export_offsets.iter()) {
+            // SAFETY: `off.0` is an in-bounds function entry offset returned by `compile_clif_module`.
+            let ptr = unsafe { base.add(off.0) };
+            rt.patch_func_table_slot(slot, ptr);
+        }
+        pre_slots
+    } else {
+        let mut slots = Vec::with_capacity(native.export_offsets.len());
+        for &off in &native.export_offsets {
+            // SAFETY: `off.0` is an in-bounds function entry offset returned by `compile_clif_module`.
+            let ptr = unsafe { base.add(off.0) };
+            slots.push(rt.alloc_func_table_slot(ptr));
+        }
+        slots
+    };
     Ok(InstantiatedProgram {
         mod_id: next_native_mod_id(),
         table_slots,
