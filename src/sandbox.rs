@@ -1,0 +1,412 @@
+//! Reusable Linux OS-process confinement primitives (`PR_SET_DUMPABLE`, safe
+//! `prlimit`, opportunistic Linux namespaces, `PR_SET_NO_NEW_PRIVS`, and
+//! delegated cgroup v2 attachment).
+//!
+//! Designed for two-tier OS-process isolation (such as `websho`'s per-site
+//! `execve` renderer children) following Chromium/Firefox SOTA on Linux 6.6+:
+//!
+//! - **Always-on unprivileged core:** `PR_SET_DUMPABLE(0)`, safe resource
+//!   limits (`RLIMIT_CORE = 0`, `RLIMIT_FSIZE = 0`, bounded `RLIMIT_NOFILE`,
+//!   optional `RLIMIT_CPU`), and `PR_SET_NO_NEW_PRIVS` (before `seccomp-bpf`).
+//!   We intentionally NEVER set a low `RLIMIT_AS` (which breaks 8 GiB
+//!   `PROT_NONE` WASM guard slabs) and NEVER set a low `RLIMIT_NPROC` (which is
+//!   counted per-UID across all user processes).
+//! - **Opportunistic namespaces & cgroups:** Attempts
+//!   `unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC)` (must
+//!   be invoked while the child is strictly single-threaded, before spawning
+//!   worker threads) and optional delegated cgroup v2 (`memory.max`,
+//!   `pids.max`). On Ubuntu 24.04+ hosts where
+//!   `kernel.apparmor_restrict_unprivileged_userns = 1` blocks unprivileged
+//!   `CLONE_NEWUSER` with `EPERM`, [`SandboxMode::BestEffort`] records the
+//!   restriction in [`SandboxReport`] and proceeds with the always-on core +
+//!   `seccomp-bpf`, while [`SandboxMode::Strict`] fails closed.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Failure policy when optional kernel confinement layers (namespaces or
+/// delegated cgroup v2) are blocked by host policy (e.g. AppArmor `userns`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SandboxMode {
+    /// Enforce always-on confinement (`PR_SET_DUMPABLE(0)`, safe `prlimit`,
+    /// `PR_SET_NO_NEW_PRIVS`, `seccomp-bpf`) and opportunistically activate
+    /// namespaces and delegated cgroups, reporting active layers in
+    /// [`SandboxReport`].
+    #[default]
+    BestEffort,
+    /// Fail closed if Linux namespace isolation (or a configured cgroup v2
+    /// attachment) cannot be established.
+    Strict,
+}
+
+/// Configuration for OS-process confinement applied to an untrusted child.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    pub mode: SandboxMode,
+    /// Attempt `unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC)`.
+    pub enable_namespaces: bool,
+    /// Hard/soft `RLIMIT_CORE` cap in bytes (`Some(0)` disables core dumps).
+    pub rlimit_core_bytes: Option<u64>,
+    /// Hard/soft `RLIMIT_FSIZE` cap in bytes (`Some(0)` blocks file writes).
+    pub rlimit_fsize_bytes: Option<u64>,
+    /// Hard/soft `RLIMIT_NOFILE` cap (prevents fd exhaustion while leaving room
+    /// for std fds, control socket, sealed memfd rings, eventfds, and shared code).
+    pub rlimit_nofile: Option<u64>,
+    /// Optional `RLIMIT_CPU` cap in seconds (applied immediately if set).
+    pub rlimit_cpu_secs: Option<u64>,
+    /// Optional parent-delegated cgroup v2 directory (e.g. from `WEBSHO_CGROUP_DIR`)
+    /// under which per-child `<dir>/sho-<pid>` sub-cgroups are created.
+    pub cgroup_dir: Option<PathBuf>,
+    /// `memory.max` cap in bytes written to the child cgroup when attached.
+    pub cgroup_memory_max_bytes: Option<u64>,
+    /// `pids.max` cap written to the child cgroup when attached.
+    pub cgroup_pids_max: Option<u32>,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::BestEffort,
+            enable_namespaces: true,
+            rlimit_core_bytes: Some(0),
+            rlimit_fsize_bytes: Some(0),
+            rlimit_nofile: Some(128),
+            rlimit_cpu_secs: None,
+            cgroup_dir: None,
+            cgroup_memory_max_bytes: Some(1024 * 1024 * 1024),
+            cgroup_pids_max: Some(64),
+        }
+    }
+}
+
+/// Introspection report describing which Linux confinement layers are active
+/// inside the child process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SandboxReport {
+    pub dumpable_disabled: bool,
+    pub no_new_privs: bool,
+    pub rlimits_applied: bool,
+    pub user_ns: bool,
+    pub net_ns: bool,
+    pub mount_ns: bool,
+    pub ipc_ns: bool,
+    pub cgroup_attached: bool,
+    pub seccomp_active: bool,
+    pub namespace_error: Option<String>,
+    pub cgroup_error: Option<String>,
+}
+
+impl SandboxReport {
+    /// Formats active layers as a compact comma-separated `key=val` summary
+    /// suitable for IPC probes and diagnostics.
+    pub fn format_kv(&self) -> String {
+        let b = |v: bool| u8::from(v);
+        format!(
+            "dumpable_disabled={},nnp={},rlimits={},user_ns={},net_ns={},mount_ns={},ipc_ns={},cgroup={},seccomp={}",
+            b(self.dumpable_disabled),
+            b(self.no_new_privs),
+            b(self.rlimits_applied),
+            b(self.user_ns),
+            b(self.net_ns),
+            b(self.mount_ns),
+            b(self.ipc_ns),
+            b(self.cgroup_attached),
+            b(self.seccomp_active),
+        )
+    }
+}
+
+/// RAII guard removing a per-child cgroup v2 directory `<cgroup_dir>/sho-<pid>`
+/// once the child process has been reaped.
+pub struct ChildCgroupGuard {
+    path: PathBuf,
+}
+
+impl ChildCgroupGuard {
+    /// Returns the filesystem path of the created child cgroup directory.
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ChildCgroupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+/// Lowers `resource` to `min(desired, current_hard)` so unprivileged children
+/// never fail with `EPERM` when an outer container already set a tighter limit.
+fn lower_rlimit(resource: libc::__rlimit_resource_t, desired: u64) -> io::Result<()> {
+    let mut cur = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `cur` is a valid writable `libc::rlimit`.
+    if unsafe { libc::getrlimit(resource, &raw mut cur) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let clamped = desired.min(cur.rlim_max);
+    let next = libc::rlimit {
+        rlim_cur: clamped.min(cur.rlim_cur),
+        rlim_max: clamped,
+    };
+    // SAFETY: `next` is a valid `libc::rlimit` with `rlim_cur <= rlim_max <= cur.rlim_max`.
+    if unsafe { libc::setrlimit(resource, &raw const next) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Attempts unprivileged namespace isolation (`user + net + mount + ipc`) and
+/// writes minimal 1:1 UID/GID maps for the calling single-threaded process.
+fn try_enter_namespaces() -> Result<(), String> {
+    // SAFETY: `geteuid` and `getegid` are thread-safe scalar queries.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+
+    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS | libc::CLONE_NEWIPC;
+    // SAFETY: `unshare` takes only bitmask flags; caller must be single-threaded
+    // before invoking `CLONE_NEWUSER`.
+    if unsafe { libc::unshare(flags) } != 0 {
+        return Err(format!(
+            "unshare(USER|NET|NS|IPC) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    // Kernel requires writing `"deny"` to `/proc/self/setgroups` before writing
+    // `gid_map` from an unprivileged user namespace.
+    if let Err(e) = fs::write("/proc/self/setgroups", b"deny\n")
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!("write /proc/self/setgroups failed: {e}"));
+    }
+    fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"))
+        .map_err(|e| format!("write /proc/self/uid_map failed: {e}"))?;
+    fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"))
+        .map_err(|e| format!("write /proc/self/gid_map failed: {e}"))?;
+
+    Ok(())
+}
+
+/// Applies all pre-`seccomp-bpf` OS confinement layers to the current (child)
+/// process:
+///
+/// 1. `prctl(PR_SET_DUMPABLE, 0)` (blocks `ptrace` & `/proc/self/mem` snooping).
+/// 2. Safe `rlimit` caps (`CORE`, `FSIZE`, `NOFILE`, optional `CPU`).
+/// 3. Optional Linux namespaces (`user`, `net`, `mount`, `ipc`) — fails closed
+///    in [`SandboxMode::Strict`] and records diagnostics in
+///    [`SandboxMode::BestEffort`].
+/// 4. `prctl(PR_SET_NO_NEW_PRIVS, 1)` (mandatory prerequisite for `seccomp-bpf`).
+///
+/// Must be called in the child process while single-threaded, BEFORE spawning
+/// worker threads or reading any untrusted input.
+pub fn apply_pre_seccomp_confinement(policy: &SandboxPolicy) -> Result<SandboxReport, String> {
+    let mut report = SandboxReport::default();
+
+    // 1. Disable dumpable flag (`PR_SET_DUMPABLE = 0`).
+    // SAFETY: `PR_SET_DUMPABLE` takes only scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "prctl(PR_SET_DUMPABLE, 0) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    report.dumpable_disabled = true;
+
+    // 2. Apply safe resource limits (never low RLIMIT_AS or per-UID RLIMIT_NPROC).
+    if let Some(core) = policy.rlimit_core_bytes {
+        lower_rlimit(libc::RLIMIT_CORE, core)
+            .map_err(|e| format!("setrlimit(RLIMIT_CORE) failed: {e}"))?;
+    }
+    if let Some(fsize) = policy.rlimit_fsize_bytes {
+        lower_rlimit(libc::RLIMIT_FSIZE, fsize)
+            .map_err(|e| format!("setrlimit(RLIMIT_FSIZE) failed: {e}"))?;
+    }
+    if let Some(nofile) = policy.rlimit_nofile {
+        lower_rlimit(libc::RLIMIT_NOFILE, nofile)
+            .map_err(|e| format!("setrlimit(RLIMIT_NOFILE) failed: {e}"))?;
+    }
+    if let Some(cpu) = policy.rlimit_cpu_secs {
+        lower_rlimit(libc::RLIMIT_CPU, cpu)
+            .map_err(|e| format!("setrlimit(RLIMIT_CPU) failed: {e}"))?;
+    }
+    report.rlimits_applied = true;
+
+    // 3. Opportunistic or strict Linux namespaces (must run before NO_NEW_PRIVS
+    //    doesn't block it, and before seccomp blocks `unshare` and `/proc/self/*`).
+    if policy.enable_namespaces {
+        match try_enter_namespaces() {
+            Ok(()) => {
+                report.user_ns = true;
+                report.net_ns = true;
+                report.mount_ns = true;
+                report.ipc_ns = true;
+            }
+            Err(err) => {
+                if policy.mode == SandboxMode::Strict {
+                    return Err(format!("strict sandbox requires namespaces: {err}"));
+                }
+                report.namespace_error = Some(err);
+            }
+        }
+    }
+
+    // 4. Permanently prevent privilege gain via `execve` and enable unprivileged `seccomp`.
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` takes only scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(format!(
+            "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    report.no_new_privs = true;
+
+    Ok(report)
+}
+
+/// Parent-side helper that attaches child `pid` to a dedicated sub-cgroup
+/// `<cgroup_dir>/sho-<pid>` when `policy.cgroup_dir` is configured.
+///
+/// Writes `memory.max` and `pids.max` (when configured) and moves `pid` into
+/// `cgroup.procs`. Returns `(Some(guard), None)` on success, `(None, Some(err))`
+/// in [`SandboxMode::BestEffort`] on host permission/layout failure, or
+/// `Err(err)` in [`SandboxMode::Strict`].
+pub fn attach_child_cgroup(
+    pid: u32,
+    policy: &SandboxPolicy,
+) -> Result<(Option<ChildCgroupGuard>, Option<String>), String> {
+    let Some(base_dir) = &policy.cgroup_dir else {
+        return Ok((None, None));
+    };
+
+    let res = (|| -> Result<ChildCgroupGuard, String> {
+        let procs_parent = base_dir.join("cgroup.procs");
+        if !procs_parent.exists() {
+            return Err(format!(
+                "cgroup_dir `{}` is not a cgroup v2 directory (missing cgroup.procs)",
+                base_dir.display()
+            ));
+        }
+        let child_dir = base_dir.join(format!("sho-{pid}"));
+        fs::create_dir(&child_dir)
+            .map_err(|e| format!("create child cgroup `{}` failed: {e}", child_dir.display()))?;
+        let guard = ChildCgroupGuard {
+            path: child_dir.clone(),
+        };
+
+        if let Some(mem_max) = policy.cgroup_memory_max_bytes {
+            let mem_file = child_dir.join("memory.max");
+            if mem_file.exists() {
+                fs::write(&mem_file, format!("{mem_max}\n"))
+                    .map_err(|e| format!("write memory.max failed: {e}"))?;
+            }
+        }
+        if let Some(pids_max) = policy.cgroup_pids_max {
+            let pids_file = child_dir.join("pids.max");
+            if pids_file.exists() {
+                fs::write(&pids_file, format!("{pids_max}\n"))
+                    .map_err(|e| format!("write pids.max failed: {e}"))?;
+            }
+        }
+        fs::write(child_dir.join("cgroup.procs"), format!("{pid}\n"))
+            .map_err(|e| format!("write cgroup.procs failed: {e}"))?;
+        Ok(guard)
+    })();
+
+    match res {
+        Ok(guard) => Ok((Some(guard), None)),
+        Err(err) => {
+            if policy.mode == SandboxMode::Strict {
+                Err(format!("strict sandbox cgroup attach failed: {err}"))
+            } else {
+                Ok((None, Some(err)))
+            }
+        }
+    }
+}
+
+/// Queries `(prctl(PR_GET_DUMPABLE), RLIMIT_CORE.rlim_cur, RLIMIT_FSIZE.rlim_cur)`
+/// for the calling process (useful for sandbox probe diagnostics).
+pub fn query_current_confinement() -> (i32, u64, u64) {
+    // SAFETY: `PR_GET_DUMPABLE` takes no pointers.
+    let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+    let read_lim = |res: libc::__rlimit_resource_t| -> u64 {
+        let mut lim = libc::rlimit {
+            rlim_cur: u64::MAX,
+            rlim_max: u64::MAX,
+        };
+        // SAFETY: `lim` is valid writable storage for `getrlimit`.
+        if unsafe { libc::getrlimit(res, &raw mut lim) } == 0 {
+            lim.rlim_cur
+        } else {
+            u64::MAX
+        }
+    };
+    (
+        dumpable,
+        read_lim(libc::RLIMIT_CORE),
+        read_lim(libc::RLIMIT_FSIZE),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_policy_defaults_and_report_format() {
+        let p = SandboxPolicy::default();
+        assert_eq!(p.mode, SandboxMode::BestEffort);
+        assert!(p.enable_namespaces);
+        assert_eq!(p.rlimit_core_bytes, Some(0));
+        assert_eq!(p.rlimit_fsize_bytes, Some(0));
+        assert_eq!(p.rlimit_nofile, Some(128));
+        assert!(p.rlimit_cpu_secs.is_none());
+
+        let rep = SandboxReport {
+            dumpable_disabled: true,
+            no_new_privs: true,
+            rlimits_applied: true,
+            seccomp_active: true,
+            ..SandboxReport::default()
+        };
+        assert_eq!(
+            rep.format_kv(),
+            "dumpable_disabled=1,nnp=1,rlimits=1,user_ns=0,net_ns=0,mount_ns=0,ipc_ns=0,cgroup=0,seccomp=1"
+        );
+    }
+
+    #[test]
+    fn cgroup_attach_rejects_non_cgroup_dir_in_strict_and_fails_open_in_best_effort() {
+        let tmp =
+            std::env::temp_dir().join(format!("shoken-sandbox-cgroup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let best_effort = SandboxPolicy {
+            mode: SandboxMode::BestEffort,
+            cgroup_dir: Some(tmp.clone()),
+            ..SandboxPolicy::default()
+        };
+        let (guard, err) = attach_child_cgroup(std::process::id(), &best_effort)
+            .expect("BestEffort must not hard-fail on non-cgroup dir");
+        assert!(guard.is_none());
+        assert!(err.is_some());
+
+        let strict = SandboxPolicy {
+            mode: SandboxMode::Strict,
+            cgroup_dir: Some(tmp.clone()),
+            ..SandboxPolicy::default()
+        };
+        let res = attach_child_cgroup(std::process::id(), &strict);
+        assert!(
+            res.is_err(),
+            "Strict mode must fail closed on invalid cgroup dir"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

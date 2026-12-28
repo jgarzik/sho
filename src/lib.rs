@@ -50,6 +50,7 @@ pub(crate) mod kernel;
 pub(crate) mod memory;
 pub mod os_ipc;
 pub(crate) mod runtime;
+pub mod sandbox;
 pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
@@ -81,6 +82,7 @@ pub use runtime::{
     HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, Store,
     TableHandle, TagHandle, Val,
 };
+pub use sandbox::{ChildCgroupGuard, SandboxMode, SandboxPolicy, SandboxReport};
 pub use trap::Trap;
 pub use verify::{VerifyError, VerifyMetadata, VerifyMode, VerifyStats, verify_x64_v3};
 
