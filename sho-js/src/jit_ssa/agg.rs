@@ -26,12 +26,13 @@ use crate::gc::{
     ENV_SLOT_SHIFT, FAST_IC_KIND_OWN_DATA, FAST_IC_KIND_PROTO_DATA, FAST_IC_KIND_PROTO_GETTER,
     FAST_IC_SHAPE_PROTO_BIT, FUNC_TAG_COMPILED, GLOBAL_LEX_CELL_STRIDE, GLOBAL_LEX_OFF_FLAGS,
     GLOBAL_LEX_OFF_VAL, GLOBAL_LEX_UNDECLARED, INLINE_PROP_SLOTS, JsArray, JsFunction, JsObject,
-    OBJ_KIND_FUNCTION, OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_FN_ENV_RAW,
-    OBJ_OFF_FN_TABLE_SLOT, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_KIND_TAG,
-    OBJ_OFF_PROTO_RAW, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE,
-    OBJ_OFF_SLOTS_LEN, OBJ_SLOT_SHIFT, ObjectKind, PropSlots, PropertyAttrs, RT_OFF_ENVS_PTR,
-    RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR, RT_OFF_GLOBAL_OBJ, RT_OFF_OBJECTS_PTR,
-    RT_OFF_PROTO_EPOCH, RT_OFF_SSA_EXIT_FRAME, ShapeTable, TypedArrayKind,
+    OBJ_KIND_FUNCTION, OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_EXTENSIBLE,
+    OBJ_OFF_FN_ENV_RAW, OBJ_OFF_FN_TABLE_SLOT, OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_FUNC_TAG,
+    OBJ_OFF_GC_BARRIER, OBJ_OFF_KIND_TAG, OBJ_OFF_PROTO_RAW, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR,
+    OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN, OBJ_SLOT_SHIFT, ObjectKind, PropSlots, PropertyAttrs,
+    RT_OFF_ENVS_PTR, RT_OFF_FAST_ARRAY_PROTO, RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR,
+    RT_OFF_GLOBAL_OBJ, RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_SSA_EXIT_FRAME, ShapeTable,
+    TypedArrayKind,
 };
 use crate::jit_ssa::ir::SsaType;
 use crate::rt_abi::RtFn;
@@ -116,7 +117,10 @@ pub(crate) fn extract_plain_obj_keys(props: &[ObjProp]) -> Option<Vec<String>> {
             PropKey::Str(js) => js.as_ascii_str()?.to_owned(),
             _ => return None,
         };
-        if name == "__proto__" || !seen.insert(name.clone()) {
+        if name == "__proto__"
+            || crate::value::parse_array_index_str(&name).is_some()
+            || !seen.insert(name.clone())
+        {
             return None;
         }
         keys.push(name);
@@ -803,8 +807,8 @@ pub(crate) fn emit_alloc_arr(
     fb.inst_results(call)[0]
 }
 
-/// Emits `SsaOp::ArrayPush` with an inline `len < cap` fast path and cold
-/// growth trampoline (`tramp_arr_push`).
+/// Emits `SsaOp::ArrayPush` with prototype/shape/extensibility guards, an
+/// inline `len < cap` fast path, and cold growth trampoline (`tramp_arr_push`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_array_push(
     fb: &mut FunctionBuilder<'_>,
@@ -814,12 +818,42 @@ pub(crate) fn emit_array_push(
     elem_kind: u8,
     val: Value,
     val_is_non_gc: bool,
-    arr_header: MemFlagsData,
-    arr_data: MemFlagsData,
-    obj_header: MemFlagsData,
+    mem_flags: (MemFlagsData, MemFlagsData, MemFlagsData, MemFlagsData),
     tramp_arr_push: FuncRef,
     tramp_barrier: FuncRef,
+    deopt_bb: Block,
 ) -> Value {
+    let (rt_flags, arr_header, arr_data, obj_header) = mem_flags;
+    // Deopt if the array has a custom prototype (`class Sub extends Array`),
+    // own properties (e.g. own `push` or dict mode), or is non-extensible/frozen.
+    let fast_proto = fb
+        .ins()
+        .load(I32, rt_flags, rt_ptr, RT_OFF_FAST_ARRAY_PROTO as i32);
+    let got_proto = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_PROTO_RAW as i32);
+    let proto_ok = fb.ins().icmp(IntCC::Equal, got_proto, fast_proto);
+    let got_shape = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_SHAPE as i32);
+    let shape_ok = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, got_shape, i64::from(ShapeTable::EMPTY.0));
+    let ext = fb
+        .ins()
+        .uload8(I32, obj_header, obj_ptr, OBJ_OFF_EXTENSIBLE as i32);
+    let ext_ok = fb.ins().icmp_imm_s(IntCC::NotEqual, ext, 0);
+    let frozen = fb
+        .ins()
+        .uload8(I32, obj_header, obj_ptr, OBJ_OFF_FROZEN_ELEMENTS as i32);
+    let not_frozen = fb.ins().icmp_imm_s(IntCC::Equal, frozen, 0);
+    let ok1 = fb.ins().band(proto_ok, shape_ok);
+    let ok2 = fb.ins().band(ext_ok, not_frozen);
+    let guard_ok = fb.ins().band(ok1, ok2);
+    let push_bb = fb.create_block();
+    fb.ins().brif(guard_ok, push_bb, &[], deopt_bb, &[]);
+    fb.switch_to_block(push_bb);
+
     let len64 = fb
         .ins()
         .load(I64, arr_header, obj_ptr, OBJ_OFF_ARRAY_LEN as i32);

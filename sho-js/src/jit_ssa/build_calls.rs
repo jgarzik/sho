@@ -248,9 +248,11 @@ impl<'a> Builder<'a> {
             if let Expr::Ident(oname) = obj.as_ref()
                 && oname == "Math"
                 && !self.vars.contains_key("Math")
+                && !self.outer_env_names.contains("Math")
             {
                 return self.lower_math_call(mname, &arg_exprs);
             }
+            let mut eval_ob: Option<VarBinding> = None;
             // Fast 1-argument `arr.push(x)` on a guarded dense `Array`.
             if mname == "push" && arg_exprs.len() == 1 {
                 let ob = self.lower_expr_binding(obj)?;
@@ -267,16 +269,19 @@ impl<'a> Builder<'a> {
                     }
                     self.ensure_fast_array_guard();
                     let coerced = self.coerce_to(val_b.val, val_b.ty, target_ty)?;
+                    let d = self.make_deopt(deopt_reason::DENSE_ARRAY);
                     let new_len = self.emit(
                         SsaType::Int32,
                         SsaOp::ArrayPush {
                             arr_ref,
                             elem_kind,
                             val: coerced,
+                            deopt: d,
                         },
                     );
                     return Some(VarBinding::plain(new_len, SsaType::Int32));
                 }
+                eval_ob = Some(ob);
             }
             // Speculative 1–4-way polymorphic prototype method inlining (`o.step(k)`).
             if self.inline_stack.len() < MAX_INLINE_DEPTH
@@ -310,7 +315,10 @@ impl<'a> Builder<'a> {
                         _ => None,
                     })
                     .collect();
-                let ob = self.lower_expr_binding(obj)?;
+                let ob = match eval_ob.take() {
+                    Some(ob) => ob,
+                    None => self.lower_expr_binding(obj)?,
+                };
                 let d_ep = self.make_deopt(deopt_reason::SHAPE);
                 self.emit(
                     SsaType::Bool,
@@ -347,6 +355,9 @@ impl<'a> Builder<'a> {
                     .get(&(self.ctx.script_id, self.ctx.func_idx))
                     .or_else(|| self.ctx.callees_by_name.get(cname))?;
                 if !target.immutable_binding {
+                    if self.outer_env_names.contains(cname) {
+                        return None;
+                    }
                     let (global_obj_ref, proto_epoch, slot) = target.global_slot?;
                     let d = self.make_deopt(deopt_reason::CALLEE);
                     self.emit(
@@ -373,6 +384,7 @@ impl<'a> Builder<'a> {
             // Speculative inlining of a monomorphic sibling / feedback callee.
             if self.inline_stack.len() < MAX_INLINE_DEPTH
                 && !self.vars.contains_key(cname)
+                && !self.outer_env_names.contains(cname)
                 && let Some(target) = self.resolve_inline_callee(cname)
                 && target.outer_envs.is_empty()
                 && is_ssa_eligible(&target.ast)
@@ -411,8 +423,9 @@ impl<'a> Builder<'a> {
             }
 
             // Non-inlined global JS call (e.g. setup factory `const f = mk(0)`).
-            if self.ctx.global_lex_slots.contains_key(cname)
-                || self.ctx.global_var_slots.contains_key(cname)
+            if !self.outer_env_names.contains(cname)
+                && (self.ctx.global_lex_slots.contains_key(cname)
+                    || self.ctx.global_var_slots.contains_key(cname))
             {
                 let cb = self.lower_expr_binding(callee)?;
                 let callee_v = self.coerce_to(cb.val, cb.ty, SsaType::Any)?;
@@ -510,6 +523,10 @@ impl<'a> Builder<'a> {
         let saved_vars = std::mem::take(&mut self.vars);
         let saved_consts = std::mem::take(&mut self.const_vars);
         let saved_env_vars = std::mem::take(&mut self.env_vars);
+        let saved_outer_env_names = std::mem::replace(
+            &mut self.outer_env_names,
+            target.outer_envs.iter().map(|e| e.name.clone()).collect(),
+        );
         let saved_this = self.this_binding.take();
         self.inline_stack.push(InlineFrame {
             return_bb,
@@ -517,6 +534,7 @@ impl<'a> Builder<'a> {
             saved_vars,
             saved_consts,
             saved_env_vars,
+            saved_outer_env_names,
             saved_this,
         });
 
@@ -536,6 +554,7 @@ impl<'a> Builder<'a> {
                 self.vars = frame.saved_vars;
                 self.const_vars = frame.saved_consts;
                 self.env_vars = frame.saved_env_vars;
+                self.outer_env_names = frame.saved_outer_env_names;
                 self.this_binding = frame.saved_this;
                 return None;
             };
@@ -579,6 +598,7 @@ impl<'a> Builder<'a> {
         self.vars = frame.saved_vars;
         self.const_vars = frame.saved_consts;
         self.env_vars = frame.saved_env_vars;
+        self.outer_env_names = frame.saved_outer_env_names;
         self.this_binding = frame.saved_this;
         self.ssa.inlined_calls += 1;
         // `slow_bb` executed an arbitrary `CallJsVal` before merging into
@@ -672,6 +692,10 @@ impl<'a> Builder<'a> {
         let saved_vars = std::mem::take(&mut self.vars);
         let saved_consts = std::mem::take(&mut self.const_vars);
         let saved_env_vars = std::mem::take(&mut self.env_vars);
+        let saved_outer_env_names = std::mem::replace(
+            &mut self.outer_env_names,
+            target.outer_envs.iter().map(|e| e.name.clone()).collect(),
+        );
         let saved_this = self.this_binding.take();
         self.inline_stack.push(InlineFrame {
             return_bb,
@@ -679,6 +703,7 @@ impl<'a> Builder<'a> {
             saved_vars,
             saved_consts,
             saved_env_vars,
+            saved_outer_env_names,
             saved_this,
         });
 
@@ -690,6 +715,7 @@ impl<'a> Builder<'a> {
                 self.vars = frame.saved_vars;
                 self.const_vars = frame.saved_consts;
                 self.env_vars = frame.saved_env_vars;
+                self.outer_env_names = frame.saved_outer_env_names;
                 self.this_binding = frame.saved_this;
                 return None;
             };
@@ -734,6 +760,7 @@ impl<'a> Builder<'a> {
         self.vars = frame.saved_vars;
         self.const_vars = frame.saved_consts;
         self.env_vars = frame.saved_env_vars;
+        self.outer_env_names = frame.saved_outer_env_names;
         self.this_binding = frame.saved_this;
         self.ssa.inlined_calls += 1;
 
@@ -772,6 +799,7 @@ impl<'a> Builder<'a> {
         if self.inline_stack.len() >= MAX_INLINE_DEPTH
             || !is_ssa_eligible(&target.ast)
             || count_ast_nodes(&target.ast.body) > MAX_INLINE_NODES
+            || (target.ast.is_arrow && ast_contains_this(&target.ast.body))
         {
             return None;
         }
@@ -783,6 +811,10 @@ impl<'a> Builder<'a> {
         let saved_vars = std::mem::take(&mut self.vars);
         let saved_consts = std::mem::take(&mut self.const_vars);
         let saved_env_vars = std::mem::take(&mut self.env_vars);
+        let saved_outer_env_names = std::mem::replace(
+            &mut self.outer_env_names,
+            target.outer_envs.iter().map(|e| e.name.clone()).collect(),
+        );
         let saved_this = self.this_binding.replace(receiver);
         self.inline_stack.push(InlineFrame {
             return_bb,
@@ -790,6 +822,7 @@ impl<'a> Builder<'a> {
             saved_vars,
             saved_consts,
             saved_env_vars,
+            saved_outer_env_names,
             saved_this,
         });
 
@@ -800,6 +833,7 @@ impl<'a> Builder<'a> {
                 self.vars = frame.saved_vars;
                 self.const_vars = frame.saved_consts;
                 self.env_vars = frame.saved_env_vars;
+                self.outer_env_names = frame.saved_outer_env_names;
                 self.this_binding = frame.saved_this;
                 return None;
             };
@@ -843,6 +877,7 @@ impl<'a> Builder<'a> {
         self.vars = frame.saved_vars;
         self.const_vars = frame.saved_consts;
         self.env_vars = frame.saved_env_vars;
+        self.outer_env_names = frame.saved_outer_env_names;
         self.this_binding = frame.saved_this;
         self.ssa.inlined_calls += 1;
 

@@ -225,6 +225,13 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
         let empty_gvars = HashMap::default();
         let empty_glex = HashMap::default();
         let shapes = rt.build_literal_shape_catalog(&[ast.as_ref()]);
+        let outer_envs = rt
+            .scripts
+            .get(meta.script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.feedback.func_outer_envs.get(meta.func_idx as usize))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let ctx = crate::jit_ssa::BuildContext {
             script_id: meta.script_id,
             func_idx: meta.func_idx,
@@ -237,6 +244,7 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
             global_var_slots: &empty_gvars,
             global_lex_slots: &empty_glex,
             hot_closures: &[],
+            outer_envs,
         };
         if let Some(mut new_ssa) = crate::jit_ssa::build_ssa_func(ast, &ctx)
             && crate::jit_ssa::optimize_ssa_func(&mut new_ssa)

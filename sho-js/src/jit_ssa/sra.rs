@@ -338,7 +338,8 @@ fn remap_op_deopt(op: &mut SsaOp, map: &HashMap<DeoptId, DeoptId>) {
         | SsaOp::LoadGlobalLex { deopt, .. }
         | SsaOp::LoadEnvSlot { deopt, .. }
         | SsaOp::StoreEnvSlot { deopt, .. }
-        | SsaOp::StoreObjPropTransition { deopt, .. } => remap(deopt),
+        | SsaOp::StoreObjPropTransition { deopt, .. }
+        | SsaOp::ArrayPush { deopt, .. } => remap(deopt),
         _ => {}
     }
 }

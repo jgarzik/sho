@@ -368,6 +368,7 @@ pub enum SsaOp {
         arr_ref: ValId,
         elem_kind: u8,
         val: ValId,
+        deopt: DeoptId,
     },
     LoadTaPtr {
         ta_ref: ValId,

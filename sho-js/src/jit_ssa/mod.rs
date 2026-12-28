@@ -110,6 +110,7 @@ mod tests {
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
             hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -169,6 +170,7 @@ mod tests {
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
             hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&outer, &ctx).expect("build SSA with inlining");
@@ -239,6 +241,7 @@ mod tests {
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
             hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for TypedArray + mono prop");
@@ -334,6 +337,7 @@ mod tests {
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
             hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for dense Array");
@@ -397,6 +401,7 @@ mod tests {
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
             hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -483,6 +488,7 @@ mod tests {
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
             hot_closures: &[],
+            outer_envs: &[],
         };
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
         optimize_ssa_func(&mut ssa);
@@ -1762,6 +1768,111 @@ mod tests {
         assert_eq!(
             t2, t1,
             "wrapping loop start must never elide negative bounds check"
+        );
+    }
+
+    #[test]
+    fn ssa_capture_shadowing_array_push_arrow_method_and_index_key_soundness() {
+        // #3: Captured outer variables/functions/methods must never resolve to same-named globals.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            let scale = 1;
+            function helper(x) { return x + 100; }
+            function mkClosure(scale) { return function g(x) { return x * scale; }; }
+            function mkCall(helper) { return function c(x) { return helper(x); }; }
+            function mkMethodClass(scale) {
+                return class C {
+                    constructor(x) { this.x = x; }
+                    mul() { return this.x * scale; }
+                };
+            }
+            const h = mkClosure(10);
+            const hc = mkCall(x => x * 3);
+            const C = mkMethodClass(10);
+            const ci = new C(3);
+            function callMethod(o) { return o.mul(); }
+            "#,
+            "for (let i = 0; i < 16; i++) { h(2); hc(2); callMethod(ci); }",
+            "h(2) + '|' + hc(2) + '|' + callMethod(ci)",
+        );
+        assert_eq!(
+            t2, t1,
+            "captured vars must not resolve to same-named globals"
+        );
+
+        // #7: Inlined ArrayPush must respect subclass overrides and Object.preventExtensions.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            class SubArr extends Array {
+                push(v) { return super.push(v * 2); }
+            }
+            function fPushSub(a, v) { a.push(v); return a[a.length - 1]; }
+            function fPushNonExt(a, v) {
+                try { a.push(v); return 'ok:' + a.length; }
+                catch (e) { return 'err:' + e.name; }
+            }
+            "#,
+            r#"
+            for (let i = 0; i < 16; i++) {
+                const a = [1, 2];
+                fPushSub(a, 3);
+                const b = [1, 2, 3, 4]; b.pop();
+                fPushNonExt(b, 9);
+            }
+            "#,
+            r#"
+            const sa = new SubArr(1, 2);
+            const r1 = fPushSub(sa, 3);
+            const ne = [1, 2, 3, 4]; ne.pop(); Object.preventExtensions(ne);
+            const r2 = fPushNonExt(ne, 9);
+            r1 + '|' + r2;
+            "#,
+        );
+        assert_eq!(
+            t2, t1,
+            "ArrayPush must respect subclass push and preventExtensions"
+        );
+
+        // #10: User-defined `push` receiver must be evaluated once.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            class Q {
+                constructor() { this.n = 0; }
+                push(v) { this.n += v; return this.n; }
+            }
+            function fUserPush(arr) { let i = 0; arr[i++].push(1); return i; }
+            "#,
+            "const qs = [new Q(), new Q(), new Q()]; for (let k = 0; k < 16; k++) fUserPush(qs);",
+            "fUserPush(qs)",
+        );
+        assert_eq!(
+            t2, t1,
+            "user-defined push receiver must only be evaluated once"
+        );
+
+        // #12: Arrow function stored on a prototype must NOT bind `this` to receiver.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function P() { this.tag = 5; }
+            P.prototype.who = () => this.tag;
+            function fArrowMethod(o) { return String(o.who()); }
+            "#,
+            "const p = new P(); for (let i = 0; i < 16; i++) fArrowMethod(p);",
+            "fArrowMethod(p)",
+        );
+        assert_eq!(t2, t1, "arrow prototype method must keep lexical `this`");
+
+        // #13: Object literals with numeric-looking keys must enumerate in index order.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fIndexKeys(k) { return { "b": k, "1": 2, "0": 3 }; }
+            "#,
+            "for (let i = 0; i < 16; i++) fIndexKeys(i);",
+            "Object.keys(fIndexKeys(5)).join(',')",
+        );
+        assert_eq!(
+            t2, t1,
+            "numeric-looking literal keys must enumerate in index order"
         );
     }
 }

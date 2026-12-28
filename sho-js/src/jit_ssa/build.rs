@@ -46,6 +46,9 @@ pub struct BuildContext<'a> {
     pub global_lex_slots: &'a HashMap<String, GlobalLexHint>,
     /// Hot closure candidates (sorted by descending call count) for guarded 2-way inlining.
     pub hot_closures: &'a [CalleeTarget],
+    /// Outer lexical/var environment bindings captured by this function (used to
+    /// prevent shadowed captured identifiers from resolving to globals/builtins).
+    pub outer_envs: &'a [crate::feedback::EnvBindingInfo],
 }
 
 /// Snapshot metadata for a top-level global lexical (`let`/`const`) binding.
@@ -137,6 +140,7 @@ pub(super) struct InlineFrame {
     pub(super) saved_vars: HashMap<String, VarBinding>,
     pub(super) saved_consts: HashSet<String>,
     pub(super) saved_env_vars: HashMap<String, (ValId, u16, bool)>,
+    pub(super) saved_outer_env_names: HashSet<String>,
     pub(super) saved_this: Option<VarBinding>,
 }
 
@@ -166,6 +170,7 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
         vars: HashMap::default(),
         const_vars: HashSet::default(),
         env_vars: HashMap::default(),
+        outer_env_names: ctx.outer_envs.iter().map(|e| e.name.clone()).collect(),
         this_binding: None,
         self_name: func.name.clone(),
         is_strict: func.is_strict,
@@ -304,6 +309,8 @@ pub(super) struct Builder<'a> {
     /// Captured `depth == 0` outer `JsEnv` bindings `(env_val, slot, is_const)`
     /// active while lowering an inlined closure body.
     pub(super) env_vars: HashMap<String, (ValId, u16, bool)>,
+    /// All enclosing lexical/var env binding names of the function currently being lowered.
+    pub(super) outer_env_names: HashSet<String>,
     /// Active receiver binding while lowering an inlined method or getter body.
     pub(super) this_binding: Option<VarBinding>,
     pub(super) self_name: Option<String>,
@@ -1037,6 +1044,9 @@ impl<'a> Builder<'a> {
                         },
                     );
                     return Some(VarBinding::plain(v, SsaType::Any));
+                }
+                if self.outer_env_names.contains(name) {
+                    return None;
                 }
                 if name == "undefined" {
                     let v = self.emit(SsaType::Any, SsaOp::ConstBits(JsValue::UNDEFINED.to_bits()));

@@ -921,9 +921,8 @@ impl Runtime {
             // A non-global nested `FuncDecl` proven immutable in its enclosing
             // scope by Tier-1's `pre_reserve_fast_nested_function` analysis may
             // use unguarded direct self-recursion ONLY (never cross-fn inlining).
-            let self_immutable = !fname.is_empty()
-                && global_slot.is_none()
-                && (meta.is_immutable_self_fn || !meta.needs_outer_env);
+            let self_immutable =
+                !fname.is_empty() && global_slot.is_none() && meta.is_immutable_self_fn;
             let outer_envs = script
                 .feedback
                 .func_outer_envs
@@ -964,6 +963,7 @@ impl Runtime {
                 is_strict: meta.is_strict,
                 ast,
                 feedback: fb,
+                outer_envs,
             });
         }
 
@@ -1882,6 +1882,7 @@ struct SsaTier2Target {
     is_strict: bool,
     ast: std::sync::Arc<crate::ast::FuncNode>,
     feedback: crate::feedback::FunctionFeedback,
+    outer_envs: Vec<crate::feedback::EnvBindingInfo>,
 }
 
 #[derive(Default)]
@@ -1914,6 +1915,7 @@ impl SsaTier2Job {
                 global_var_slots: &self.global_var_slots,
                 global_lex_slots: &self.global_lex_slots,
                 hot_closures: &self.hot_closures,
+                outer_envs: &t.outer_envs,
             };
             let Some(mut ssa) = crate::jit_ssa::build_ssa_func(&t.ast, &ctx) else {
                 continue;

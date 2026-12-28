@@ -818,7 +818,8 @@ pub(crate) fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::LoadGlobalLex { deopt, .. }
         | SsaOp::LoadEnvSlot { deopt, .. }
         | SsaOp::StoreEnvSlot { deopt, .. }
-        | SsaOp::StoreObjPropTransition { deopt, .. } => Some(deopt),
+        | SsaOp::StoreObjPropTransition { deopt, .. }
+        | SsaOp::ArrayPush { deopt, .. } => Some(deopt),
         _ => None,
     }
 }

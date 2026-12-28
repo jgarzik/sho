@@ -1522,8 +1522,10 @@ fn build_ssa_fast_body(
                     arr_ref,
                     elem_kind,
                     val,
+                    deopt,
                 } => {
                     let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[arr_ref], flags.rt_vmctx);
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
                     let new_len = agg::emit_array_push(
                         &mut fb,
                         rt_ptr,
@@ -1532,11 +1534,15 @@ fn build_ssa_fast_body(
                         *elem_kind,
                         vals[val],
                         non_gc_vals.contains(val),
-                        flags.arr_header,
-                        flags.arr_data,
-                        flags.obj_header,
+                        (
+                            flags.rt_vmctx,
+                            flags.arr_header,
+                            flags.arr_data,
+                            flags.obj_header,
+                        ),
                         tramp_arr_push,
                         tramp_barrier,
+                        dbb,
                     );
                     let is_err = fb.ins().icmp_imm_s(IntCC::SignedLessThan, new_len, 0);
                     let err_bb = fb.create_block();
