@@ -1612,13 +1612,21 @@ mod tests {
     fn cloned_os_receivers_both_wake_for_messages_and_close() {
         let (tx, rx1) = ChannelEndpoint::os_process_pair(4096, 256).expect("pair");
         let rx2 = rx1.try_clone().expect("clone rx");
+        // Barrier ensures the first thread to wake and consume `msg-1` pauses
+        // without re-entering `recv_blocking`, guaranteeing the second parked
+        // thread must wake for `msg-2` (the exact multi-waiter race).
+        let got_one = Arc::new(std::sync::Barrier::new(3));
+        let b1 = Arc::clone(&got_one);
+        let b2 = Arc::clone(&got_one);
         let rx1_t = std::thread::spawn(move || {
             let m = rx1.recv_blocking().expect("rx1 msg");
+            b1.wait();
             let end = rx1.recv_blocking();
             (m, end)
         });
         let rx2_t = std::thread::spawn(move || {
             let m = rx2.recv_blocking().expect("rx2 msg");
+            b2.wait();
             let end = rx2.recv_blocking();
             (m, end)
         });
@@ -1627,6 +1635,7 @@ mod tests {
         tx.send_blocking(b"msg-1".to_vec()).expect("send 1");
         std::thread::sleep(Duration::from_millis(10));
         tx.send_blocking(b"msg-2".to_vec()).expect("send 2");
+        got_one.wait();
         std::thread::sleep(Duration::from_millis(10));
         drop(tx);
 
