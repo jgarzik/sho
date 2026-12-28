@@ -53,12 +53,16 @@ hosts where unprivileged `CLONE_NEWUSER` is restricted. Pass `--strict-sandbox`
 (`SandboxMode::Strict`) to fail closed unless full namespace (and configured
 cgroup) isolation is active.
 
-## Enabling Unprivileged User Namespaces on Ubuntu 24.04+ (AppArmor)
+## Unprivileged User Namespaces on Ubuntu 24.04+ (AppArmor)
 
-Ubuntu 24.04+ ships with `kernel.apparmor_restrict_unprivileged_userns = 1`,
-which causes unprivileged `unshare(CLONE_NEWUSER)` to fail with `EPERM` unless
-the binary has an AppArmor profile granting `userns`. Install a minimal
-profile (adjusting the binary path) to enable full `--strict-sandbox` mode:
+On Ubuntu 24.04+ with `kernel.apparmor_restrict_unprivileged_userns = 1`,
+`unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC)` still
+succeeds and isolates all four namespaces (with AppArmor confining the child
+under `unprivileged_userns` as unmapped `overflowuid`), while blocking
+in-namespace `CAP_SETUID`/`CAP_SETGID` (`/proc/self/{setgroups,uid_map,gid_map}`).
+If you want 1:1 UID/GID maps inside the user namespace (or run on a host where
+a stricter AppArmor policy denies `unshare(CLONE_NEWUSER)` itself), install a
+minimal profile (adjusting the binary path):
 
 ```apparmor
 abi <abi/4.0>,

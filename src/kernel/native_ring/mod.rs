@@ -458,7 +458,40 @@ impl NativeRing {
     }
 
     fn has_any_pending(&self) -> bool {
-        !self.pending_io.is_empty() || !self.pending_ipc.is_empty() || self.blocking_in_flight > 0
+        let has_user_io = self
+            .pending_io
+            .values()
+            .any(|op| !matches!(op.kind, NativePendingIoKind::OsChannelWake { .. }));
+        has_user_io || !self.pending_ipc.is_empty() || self.blocking_in_flight > 0
+    }
+
+    /// Asynchronously cancels internal `OsChannelWake` `POLL_ADD` entries that
+    /// no longer have any matching `pending_ipc` op waiting on them.
+    fn prune_unused_os_ipc_polls(&mut self) {
+        let mut to_cancel = Vec::new();
+        for (&io_id, op) in &mut self.pending_io {
+            if op.cancelled {
+                continue;
+            }
+            if let NativePendingIoKind::OsChannelWake { channel, is_send } = &op.kind {
+                let still_needed = self.pending_ipc.iter().any(|ipc| match ipc {
+                    NativePendingIpc::Send { channel: c, .. } if *is_send => {
+                        c.os_channel().is_some_and(|oc| Arc::ptr_eq(oc, channel))
+                    }
+                    NativePendingIpc::Recv { channel: c, .. } if !*is_send => {
+                        c.os_channel().is_some_and(|oc| Arc::ptr_eq(oc, channel))
+                    }
+                    _ => false,
+                });
+                if !still_needed {
+                    op.cancelled = true;
+                    to_cancel.push(io_id);
+                }
+            }
+        }
+        for io_id in to_cancel {
+            let _ = self.ring.push_async_cancel(io_id, NATIVE_CANCEL_TAG);
+        }
     }
 
     fn dispatch_sqe(&mut self, sqe: &NativeSqe, sync_single: bool) {
@@ -569,6 +602,9 @@ impl NativeRing {
             } else {
                 i += 1;
             }
+        }
+        if found {
+            self.prune_unused_os_ipc_polls();
         }
 
         // 2. Cancel matching pending `io_uring` ops.
@@ -997,6 +1033,7 @@ impl NativeRing {
         for (ch, is_send) in to_arm {
             self.arm_os_ipc_poll(ch, is_send);
         }
+        self.prune_unused_os_ipc_polls();
     }
 
     fn drain_blocking_done(&mut self) {

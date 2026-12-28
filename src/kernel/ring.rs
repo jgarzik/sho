@@ -12,7 +12,7 @@ use super::fs::{
 };
 use super::io_ctx::{
     CompletedIo, DomainRingState, PendingGuestSqe, arm_current_worker_os_channel_wake,
-    cancel_current_kernel_timer, cancel_worker_io, current_kernel_has_runnable,
+    cancel_current_kernel_timer, cancel_os_wake, cancel_worker_io, current_kernel_has_runnable,
     poll_current_worker_io, try_solo_wait_current_worker_io,
 };
 use super::net::{
@@ -794,6 +794,7 @@ fn handle_guest_ipc_send(
                     handle,
                     channel: ch,
                     payload,
+                    os_wake: None,
                 });
             }
         }
@@ -858,6 +859,7 @@ fn handle_guest_ipc_recv(
                     channel: ch,
                     ptr: sqe.ptr,
                     cap: sqe.len,
+                    os_wake: None,
                 });
             }
         }
@@ -938,10 +940,19 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
             } else {
                 let removed = rs.remove_pending_at(pos);
                 match removed {
-                    PendingGuestSqe::IpcSend { channel, .. }
-                    | PendingGuestSqe::IpcRecv { channel, .. } => {
+                    PendingGuestSqe::IpcSend {
+                        channel, os_wake, ..
+                    }
+                    | PendingGuestSqe::IpcRecv {
+                        channel, os_wake, ..
+                    } => {
                         if let Some(id) = dom_id {
                             channel.remove_waiter(id);
+                        }
+                        if let Some(w) = os_wake
+                            && w.active.swap(false, Ordering::AcqRel)
+                        {
+                            cancel_io = Some((w.owner_worker, w.io_id));
                         }
                     }
                     PendingGuestSqe::Timeout { armed_cancel, .. } => {
@@ -1407,15 +1418,18 @@ fn poll_pending_non_io(
                 handle,
                 channel,
                 payload,
+                mut os_wake,
             } => {
                 let permitted = lock_unpoisoned(caps).get(handle, Rights::SEND).is_ok();
                 if !permitted {
+                    cancel_os_wake(os_wake);
                     newly_ready.push(GuestCqe::err(user_data, RING_EPERM));
                     made_progress = true;
                     continue;
                 }
                 match channel.try_send(payload, waiter.clone()) {
                     Ok(()) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::ok(user_data, 0));
                         made_progress = true;
                     }
@@ -1426,6 +1440,7 @@ fn poll_pending_non_io(
                             os_ch.arm_send_wait();
                             match channel.try_send(payload, None) {
                                 Ok(()) => {
+                                    cancel_os_wake(os_wake);
                                     newly_ready.push(GuestCqe::ok(user_data, 0));
                                     made_progress = true;
                                     continue;
@@ -1433,6 +1448,7 @@ fn poll_pending_non_io(
                                 Err((ChannelError::Full, ret)) => {
                                     payload = ret;
                                     arm_current_worker_os_channel_wake(
+                                        &mut os_wake,
                                         Arc::clone(os_ch),
                                         true,
                                         ring_state,
@@ -1440,11 +1456,13 @@ fn poll_pending_non_io(
                                     );
                                 }
                                 Err((ChannelError::Closed, _)) => {
+                                    cancel_os_wake(os_wake);
                                     newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
                                     made_progress = true;
                                     continue;
                                 }
                                 Err(_) => {
+                                    cancel_os_wake(os_wake);
                                     newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
                                     made_progress = true;
                                     continue;
@@ -1456,13 +1474,16 @@ fn poll_pending_non_io(
                             handle,
                             channel,
                             payload,
+                            os_wake,
                         });
                     }
                     Err((ChannelError::Closed, _)) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
                         made_progress = true;
                     }
                     Err(_) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
                         made_progress = true;
                     }
@@ -1474,19 +1495,23 @@ fn poll_pending_non_io(
                 channel,
                 ptr,
                 cap,
+                mut os_wake,
             } => {
                 let permitted = lock_unpoisoned(caps).get(handle, Rights::RECV).is_ok();
                 if !permitted {
+                    cancel_os_wake(os_wake);
                     newly_ready.push(GuestCqe::err(user_data, RING_EPERM));
                     made_progress = true;
                     continue;
                 }
                 match channel.try_recv_bounded(cap as usize, waiter.clone()) {
                     Ok(msg) => {
+                        cancel_os_wake(os_wake);
                         completed_recvs.push((user_data, ptr, msg));
                         made_progress = true;
                     }
                     Err(ChannelError::BufferTooSmall(needed)) => {
+                        cancel_os_wake(os_wake);
                         let cqe = if needed > i32::MAX as usize {
                             GuestCqe::err(user_data, RING_EFAULT)
                         } else {
@@ -1502,11 +1527,13 @@ fn poll_pending_non_io(
                             os_ch.arm_recv_wait();
                             match channel.try_recv_bounded(cap as usize, None) {
                                 Ok(msg) => {
+                                    cancel_os_wake(os_wake);
                                     completed_recvs.push((user_data, ptr, msg));
                                     made_progress = true;
                                     continue;
                                 }
                                 Err(ChannelError::BufferTooSmall(needed)) => {
+                                    cancel_os_wake(os_wake);
                                     let cqe = if needed > i32::MAX as usize {
                                         GuestCqe::err(user_data, RING_EFAULT)
                                     } else {
@@ -1522,6 +1549,7 @@ fn poll_pending_non_io(
                                 }
                                 Err(ChannelError::Empty) => {
                                     arm_current_worker_os_channel_wake(
+                                        &mut os_wake,
                                         Arc::clone(os_ch),
                                         false,
                                         ring_state,
@@ -1529,11 +1557,13 @@ fn poll_pending_non_io(
                                     );
                                 }
                                 Err(ChannelError::Closed) => {
+                                    cancel_os_wake(os_wake);
                                     newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
                                     made_progress = true;
                                     continue;
                                 }
                                 Err(_) => {
+                                    cancel_os_wake(os_wake);
                                     newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
                                     made_progress = true;
                                     continue;
@@ -1546,13 +1576,16 @@ fn poll_pending_non_io(
                             channel,
                             ptr,
                             cap,
+                            os_wake,
                         });
                     }
                     Err(ChannelError::Closed) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
                         made_progress = true;
                     }
                     Err(_) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
                         made_progress = true;
                     }

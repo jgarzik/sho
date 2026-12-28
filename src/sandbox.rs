@@ -160,8 +160,21 @@ fn lower_rlimit(resource: libc::__rlimit_resource_t, desired: u64) -> io::Result
     Ok(())
 }
 
-/// Attempts unprivileged namespace isolation (`user + net + mount + ipc`) and
-/// writes minimal 1:1 UID/GID maps for the calling single-threaded process.
+/// Attempts unprivileged namespace isolation (`user + net + mount + ipc`) for
+/// the calling single-threaded process, followed by best-effort 1:1 UID/GID
+/// mapping in `/proc/self/{setgroups,uid_map,gid_map}`.
+///
+/// Must run BEFORE `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_FSIZE = 0`, because
+/// Linux marks `/proc/self/*` root-owned once `PR_SET_DUMPABLE` is cleared.
+///
+/// Note on Ubuntu 24.04+ (`kernel.apparmor_restrict_unprivileged_userns = 1`):
+/// `unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC)` still
+/// succeeds and genuinely isolates all four namespaces, while AppArmor attaches
+/// its `unprivileged_userns` profile which denies writing `/proc/self/setgroups`
+/// and `/proc/self/uid_map` (`EACCES`/`EPERM`), leaving the renderer running
+/// unprivileged as unmapped `overflowuid` (`65534`). That is strictly safer for
+/// a `seccomp-bpf` renderer that never calls `openat`/`mount`/`setuid`, so map
+/// write errors are non-fatal once `unshare` itself has succeeded.
 fn try_enter_namespaces() -> Result<(), String> {
     // SAFETY: `geteuid` and `getegid` are thread-safe scalar queries.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -176,17 +189,12 @@ fn try_enter_namespaces() -> Result<(), String> {
         ));
     }
 
-    // Kernel requires writing `"deny"` to `/proc/self/setgroups` before writing
-    // `gid_map` from an unprivileged user namespace.
-    if let Err(e) = fs::write("/proc/self/setgroups", b"deny\n")
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(format!("write /proc/self/setgroups failed: {e}"));
-    }
-    fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"))
-        .map_err(|e| format!("write /proc/self/uid_map failed: {e}"))?;
-    fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"))
-        .map_err(|e| format!("write /proc/self/gid_map failed: {e}"))?;
+    // Best-effort 1:1 UID/GID map (succeeds when AppArmor does not restrict
+    // `CAP_SETUID`/`CAP_SETGID` inside unprivileged userns; otherwise the child
+    // remains isolated in all four namespaces as unmapped `overflowuid`).
+    let _ = fs::write("/proc/self/setgroups", b"deny\n");
+    let _ = fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"));
+    let _ = fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"));
 
     Ok(())
 }
@@ -194,11 +202,13 @@ fn try_enter_namespaces() -> Result<(), String> {
 /// Applies all pre-`seccomp-bpf` OS confinement layers to the current (child)
 /// process:
 ///
-/// 1. `prctl(PR_SET_DUMPABLE, 0)` (blocks `ptrace` & `/proc/self/mem` snooping).
-/// 2. Safe `rlimit` caps (`CORE`, `FSIZE`, `NOFILE`, optional `CPU`).
-/// 3. Optional Linux namespaces (`user`, `net`, `mount`, `ipc`) — fails closed
-///    in [`SandboxMode::Strict`] and records diagnostics in
-///    [`SandboxMode::BestEffort`].
+/// 1. Optional Linux namespaces (`user`, `net`, `mount`, `ipc`) — runs BEFORE
+///    `PR_SET_DUMPABLE(0)` and `RLIMIT_FSIZE=0` so `/proc/self/*` uid/gid map
+///    writes succeed whenever permitted; fails closed in [`SandboxMode::Strict`]
+///    and records diagnostics in [`SandboxMode::BestEffort`] if `unshare` itself
+///    is denied by host policy.
+/// 2. `prctl(PR_SET_DUMPABLE, 0)` (blocks `ptrace` & `/proc/self/mem` snooping).
+/// 3. Safe `rlimit` caps (`CORE`, `FSIZE`, `NOFILE`, optional `CPU`).
 /// 4. `prctl(PR_SET_NO_NEW_PRIVS, 1)` (mandatory prerequisite for `seccomp-bpf`).
 ///
 /// Must be called in the child process while single-threaded, BEFORE spawning
@@ -206,7 +216,25 @@ fn try_enter_namespaces() -> Result<(), String> {
 pub fn apply_pre_seccomp_confinement(policy: &SandboxPolicy) -> Result<SandboxReport, String> {
     let mut report = SandboxReport::default();
 
-    // 1. Disable dumpable flag (`PR_SET_DUMPABLE = 0`).
+    // 1. Opportunistic or strict Linux namespaces (before dumpable=0 / fsize=0).
+    if policy.enable_namespaces {
+        match try_enter_namespaces() {
+            Ok(()) => {
+                report.user_ns = true;
+                report.net_ns = true;
+                report.mount_ns = true;
+                report.ipc_ns = true;
+            }
+            Err(err) => {
+                if policy.mode == SandboxMode::Strict {
+                    return Err(format!("strict sandbox requires namespaces: {err}"));
+                }
+                report.namespace_error = Some(err);
+            }
+        }
+    }
+
+    // 2. Disable dumpable flag (`PR_SET_DUMPABLE = 0`).
     // SAFETY: `PR_SET_DUMPABLE` takes only scalar arguments.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         return Err(format!(
@@ -216,7 +244,7 @@ pub fn apply_pre_seccomp_confinement(policy: &SandboxPolicy) -> Result<SandboxRe
     }
     report.dumpable_disabled = true;
 
-    // 2. Apply safe resource limits (never low RLIMIT_AS or per-UID RLIMIT_NPROC).
+    // 3. Apply safe resource limits (never low RLIMIT_AS or per-UID RLIMIT_NPROC).
     if let Some(core) = policy.rlimit_core_bytes {
         lower_rlimit(libc::RLIMIT_CORE, core)
             .map_err(|e| format!("setrlimit(RLIMIT_CORE) failed: {e}"))?;
@@ -234,25 +262,6 @@ pub fn apply_pre_seccomp_confinement(policy: &SandboxPolicy) -> Result<SandboxRe
             .map_err(|e| format!("setrlimit(RLIMIT_CPU) failed: {e}"))?;
     }
     report.rlimits_applied = true;
-
-    // 3. Opportunistic or strict Linux namespaces (must run before NO_NEW_PRIVS
-    //    doesn't block it, and before seccomp blocks `unshare` and `/proc/self/*`).
-    if policy.enable_namespaces {
-        match try_enter_namespaces() {
-            Ok(()) => {
-                report.user_ns = true;
-                report.net_ns = true;
-                report.mount_ns = true;
-                report.ipc_ns = true;
-            }
-            Err(err) => {
-                if policy.mode == SandboxMode::Strict {
-                    return Err(format!("strict sandbox requires namespaces: {err}"));
-                }
-                report.namespace_error = Some(err);
-            }
-        }
-    }
 
     // 4. Permanently prevent privilege gain via `execve` and enable unprivileged `seccomp`.
     // SAFETY: `PR_SET_NO_NEW_PRIVS` takes only scalar arguments.

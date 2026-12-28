@@ -22,6 +22,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::ipc::{
     ChannelEndpoint, ChannelError, ChannelTransport, DomainId, Rights, WakeFn,
@@ -86,6 +87,11 @@ pub struct OsProcessChannel {
     max_msg_bytes: usize,
     open_senders: AtomicUsize,
     open_receivers: AtomicUsize,
+    /// Local producer serializer making `Sync` sound when `ChannelEndpoint::try_clone`
+    /// shares one endpoint across multiple threads/domains in the same process.
+    send_lock: Mutex<()>,
+    /// Local consumer serializer making `Sync` sound across cloned endpoints.
+    recv_lock: Mutex<()>,
 }
 
 // SAFETY: `OsProcessChannel` accesses shared ring memory solely through atomic
@@ -154,6 +160,8 @@ impl OsProcessChannel {
             max_msg_bytes: max_msg,
             open_senders: AtomicUsize::new(0),
             open_receivers: AtomicUsize::new(0),
+            send_lock: Mutex::new(()),
+            recv_lock: Mutex::new(()),
         })
     }
 
@@ -222,6 +230,8 @@ impl OsProcessChannel {
             max_msg_bytes: hdr_max_msg,
             open_senders: AtomicUsize::new(0),
             open_receivers: AtomicUsize::new(0),
+            send_lock: Mutex::new(()),
+            recv_lock: Mutex::new(()),
         })
     }
 
@@ -369,8 +379,10 @@ impl OsProcessChannel {
         let _ = signal_eventfd(self.space_efd.as_raw_fd());
     }
 
-    /// Non-blocking SPSC send into the sealed `memfd` ring.
+    /// Non-blocking send into the sealed `memfd` ring (serialized locally so
+    /// cloned endpoints sharing this `OsProcessChannel` across threads are race-free).
     pub fn try_send(&self, msg: Vec<u8>) -> Result<(), (ChannelError, Vec<u8>)> {
+        let _guard = lock_unpoisoned(&self.send_lock);
         if msg.len() > self.max_msg_bytes {
             return Err((ChannelError::MessageTooLarge, msg));
         }
@@ -394,14 +406,18 @@ impl OsProcessChannel {
         }
 
         let len_le = (msg.len() as u32).to_le_bytes();
-        self.write_ring_bytes((w as usize) & self.mask, &len_le);
+        let w_idx = w as usize;
+        self.write_ring_bytes(w_idx & self.mask, &len_le);
         if !msg.is_empty() {
-            self.write_ring_bytes(((w as usize) + 4) & self.mask, &msg);
+            self.write_ring_bytes(w_idx.wrapping_add(4) & self.mask, &msg);
         }
         let pad = aligned_payload - msg.len();
         if pad > 0 {
             let zeros = [0u8; 4];
-            self.write_ring_bytes(((w as usize) + 4 + msg.len()) & self.mask, &zeros[..pad]);
+            self.write_ring_bytes(
+                w_idx.wrapping_add(4).wrapping_add(msg.len()) & self.mask,
+                &zeros[..pad],
+            );
         }
 
         hdr.write_pos
@@ -412,10 +428,12 @@ impl OsProcessChannel {
         Ok(())
     }
 
-    /// Non-blocking SPSC receive bounded by `max_len` bytes. If the next queued
-    /// message exceeds `max_len`, it remains queued and
+    /// Non-blocking receive bounded by `max_len` bytes (serialized locally so
+    /// cloned endpoints sharing this `OsProcessChannel` across threads are race-free).
+    /// If the next queued message exceeds `max_len`, it remains queued and
     /// [`ChannelError::BufferTooSmall`] is returned.
     pub fn try_recv_bounded(&self, max_len: usize) -> Result<Vec<u8>, ChannelError> {
+        let _guard = lock_unpoisoned(&self.recv_lock);
         let hdr = self.header();
         let r = hdr.read_pos.load(Ordering::Relaxed);
         let w = hdr.write_pos.load(Ordering::Acquire);
@@ -444,7 +462,8 @@ impl OsProcessChannel {
         }
 
         let mut len_buf = [0u8; 4];
-        self.read_ring_bytes((r as usize) & self.mask, &mut len_buf);
+        let r_idx = r as usize;
+        self.read_ring_bytes(r_idx & self.mask, &mut len_buf);
         let msg_len = u32::from_le_bytes(len_buf) as usize;
         if msg_len > self.max_msg_bytes {
             return Err(ChannelError::Closed);
@@ -461,7 +480,7 @@ impl OsProcessChannel {
 
         let mut out = vec![0u8; msg_len];
         if msg_len > 0 {
-            self.read_ring_bytes(((r as usize) + 4) & self.mask, &mut out);
+            self.read_ring_bytes(r_idx.wrapping_add(4) & self.mask, &mut out);
         }
 
         hdr.read_pos
@@ -502,8 +521,10 @@ impl OsProcessChannel {
     }
 
     /// Blocking receive with a millisecond timeout (`-1` = infinite). Returns
-    /// `Err(ChannelError::Empty)` if the timeout expires before data arrives.
+    /// `Err(ChannelError::Empty)` if the overall deadline expires before data arrives.
     pub fn recv_blocking_timeout(&self, timeout_ms: i32) -> Result<Vec<u8>, ChannelError> {
+        let deadline =
+            (timeout_ms >= 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
         loop {
             match self.try_recv_bounded(self.max_msg_bytes) {
                 Ok(msg) => return Ok(msg),
@@ -512,7 +533,20 @@ impl OsProcessChannel {
                     match self.try_recv_bounded(self.max_msg_bytes) {
                         Ok(msg) => return Ok(msg),
                         Err(ChannelError::Empty) => {
-                            match poll_readable_fd(self.data_efd.as_raw_fd(), timeout_ms) {
+                            let rem_ms = match deadline {
+                                None => -1,
+                                Some(dl) => {
+                                    let now = Instant::now();
+                                    if now >= dl {
+                                        return Err(ChannelError::Empty);
+                                    }
+                                    dl.duration_since(now)
+                                        .as_millis()
+                                        .clamp(1, i32::MAX as u128)
+                                        as i32
+                                }
+                            };
+                            match poll_readable_fd(self.data_efd.as_raw_fd(), rem_ms) {
                                 Ok(true) => self.drain_data_efd(),
                                 Ok(false) => return Err(ChannelError::Empty),
                                 Err(_) => return Err(ChannelError::Closed),
@@ -1274,6 +1308,15 @@ mod tests {
             .write_pos
             .store(tx.capacity as u64 + 64, Ordering::SeqCst);
         assert_eq!(rx.try_recv_bounded(4096), Err(ChannelError::Closed));
+
+        // Wraparound boundary: `write_pos == read_pos == u64::MAX - 2` must never
+        // overflow/panic in debug builds.
+        let wrap_ch = OsProcessChannel::create(4096, 256).expect("wrap ch");
+        let edge = u64::MAX - 2;
+        wrap_ch.header().read_pos.store(edge, Ordering::SeqCst);
+        wrap_ch.header().write_pos.store(edge, Ordering::SeqCst);
+        wrap_ch.try_send(b"wrap-ok".to_vec()).expect("wrap send");
+        assert_eq!(wrap_ch.try_recv_bounded(256).unwrap(), b"wrap-ok");
     }
 
     #[test]

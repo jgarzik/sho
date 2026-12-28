@@ -182,6 +182,7 @@ pub(super) const REG_R12: u8 = 12;
 
 const SFI_ROOTS: u16 =
     (1u16 << REG_RBX) | (1u16 << REG_R12) | (1u16 << REG_RBP) | (1u16 << REG_RSP);
+const VMCTX_ROOT: u16 = 1u16 << REG_RBX;
 
 struct PendingJumpTable {
     jt_off: usize,
@@ -247,6 +248,7 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
             recent.clear();
             let mut pc = start_pc;
             let mut sfi_derived: u16 = SFI_ROOTS;
+            let mut vmctx_derived: u16 = VMCTX_ROOT;
 
             loop {
                 if pc >= code.len() {
@@ -258,7 +260,7 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
                 if byte_map[pc] == 1 {
                     break;
                 }
-                if byte_map[pc] == 2 {
+                if byte_map[pc] >= 2 {
                     return Err(VerifyError::OverlappingInstruction { offset: pc });
                 }
 
@@ -298,7 +300,7 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
 
                 // Level 2: T1 baseline pinned-register and write-base SFI checks.
                 if meta.mode == VerifyMode::T1Strict && pc >= meta.trusted_trampoline_end {
-                    check_t1_sfi(pc, &inst, &mut sfi_derived)?;
+                    check_t1_sfi(pc, &inst, &mut sfi_derived, &mut vmctx_derived)?;
                 }
 
                 recent.push((pc, inst));
@@ -322,6 +324,7 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
                         let t = check_branch_target(code.len(), pc, target, &byte_map)?;
                         worklist.push(t);
                         sfi_derived = SFI_ROOTS;
+                        vmctx_derived = VMCTX_ROOT;
                         pc = next_pc;
                     }
                     FlowKind::IndirectCall => {
@@ -335,6 +338,7 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
                             _ => {}
                         }
                         sfi_derived = SFI_ROOTS;
+                        vmctx_derived = VMCTX_ROOT;
                         pc = next_pc;
                     }
                     FlowKind::IndirectJump { reg } => {
@@ -363,10 +367,10 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
         let Some(pjt) = pending_jts.pop() else {
             break;
         };
-        let jt_targets = resolve_jump_table(code, &pjt, &byte_map, &sorted_entries)?;
+        let jt_targets = resolve_jump_table(code, &pjt, &mut byte_map, &sorted_entries)?;
         stats.verified_jump_tables += 1;
         for t in jt_targets {
-            if byte_map[t] == 2 {
+            if byte_map[t] >= 2 {
                 return Err(VerifyError::OverlappingInstruction { offset: t });
             }
             if byte_map[t] == 0 {
@@ -437,13 +441,18 @@ fn check_branch_target(
         return Err(VerifyError::BranchOutOfBounds { offset: pc, target });
     }
     let t = target as usize;
-    if byte_map[t] == 2 {
+    if byte_map[t] >= 2 {
         return Err(VerifyError::OverlappingInstruction { offset: t });
     }
     Ok(t)
 }
 
-fn check_t1_sfi(pc: usize, inst: &DecodedInst, sfi_derived: &mut u16) -> Result<(), VerifyError> {
+fn check_t1_sfi(
+    pc: usize,
+    inst: &DecodedInst,
+    sfi_derived: &mut u16,
+    vmctx_derived: &mut u16,
+) -> Result<(), VerifyError> {
     if let MemAccess::Reg {
         base,
         is_write: true,
@@ -477,9 +486,10 @@ fn check_t1_sfi(pc: usize, inst: &DecodedInst, sfi_derived: &mut u16) -> Result<
                     } => disp == -8 || disp == -16,
                     MemAccess::Reg {
                         base,
+                        index: None,
                         is_write: false,
                         ..
-                    } => (*sfi_derived & (1u16 << base)) != 0,
+                    } => (*vmctx_derived & (1u16 << base)) != 0,
                     _ => false,
                 };
             if !valid_reload {
@@ -493,9 +503,10 @@ fn check_t1_sfi(pc: usize, inst: &DecodedInst, sfi_derived: &mut u16) -> Result<
 
     if inst.extra_written_gprs != 0 {
         *sfi_derived &= !inst.extra_written_gprs;
+        *vmctx_derived &= !inst.extra_written_gprs;
     }
     if let Some(dst) = inst.dst_gpr {
-        let derives = if inst.is_mov64_load {
+        let derives_sfi = if inst.is_mov64_load {
             matches!(
                 inst.mem,
                 MemAccess::Reg {
@@ -519,13 +530,45 @@ fn check_t1_sfi(pc: usize, inst: &DecodedInst, sfi_derived: &mut u16) -> Result<
         } else {
             false
         };
-        if derives {
+        if derives_sfi {
             *sfi_derived |= 1u16 << dst;
         } else {
             *sfi_derived &= !(1u16 << dst);
         }
+
+        // Track pointers derived strictly from trusted `VmCtx` (`rbx`, never
+        // from untrusted linear memory `r12` or stack `rbp`/`rsp`).
+        let derives_vmctx = if inst.is_mov64_load {
+            matches!(
+                inst.mem,
+                MemAccess::Reg {
+                    base,
+                    is_write: false,
+                    ..
+                } if (*vmctx_derived & (1u16 << base)) != 0
+            )
+        } else if let Some(src) = inst.mov64_src_gpr {
+            (*vmctx_derived & (1u16 << src)) != 0
+        } else if inst.is_lea_reg {
+            matches!(
+                inst.mem,
+                MemAccess::Reg { base, .. } if (*vmctx_derived & (1u16 << base)) != 0
+            )
+        } else if let Some((a, b)) = inst.add64_regs {
+            ((*vmctx_derived & (1u16 << a)) != 0) || ((*vmctx_derived & (1u16 << b)) != 0)
+        } else if inst.is_addsub64_imm {
+            (*vmctx_derived & (1u16 << dst)) != 0
+        } else {
+            false
+        };
+        if derives_vmctx {
+            *vmctx_derived |= 1u16 << dst;
+        } else {
+            *vmctx_derived &= !(1u16 << dst);
+        }
     }
     *sfi_derived |= SFI_ROOTS;
+    *vmctx_derived |= VMCTX_ROOT;
     Ok(())
 }
 
@@ -644,7 +687,7 @@ fn detect_jump_table(
 fn resolve_jump_table(
     code: &[u8],
     pjt: &PendingJumpTable,
-    byte_map: &[u8],
+    byte_map: &mut [u8],
     sorted_entries: &[usize],
 ) -> Result<Vec<usize>, VerifyError> {
     let jt_off = pjt.jt_off;
@@ -670,6 +713,12 @@ fn resolve_jump_table(
             });
         }
         let table_end = jt_off + cnt * 4;
+        if byte_map[jt_off..table_end].iter().any(|&b| b != 0) {
+            return Err(VerifyError::InvalidJumpTable {
+                offset: jt_off,
+                reason: "jump table data overlaps verified code or another table",
+            });
+        }
         let mut targets = Vec::with_capacity(cnt);
         for i in 0..cnt {
             let pos = jt_off + i * 4;
@@ -690,6 +739,7 @@ fn resolve_jump_table(
             }
             targets.push(t);
         }
+        byte_map[jt_off..table_end].fill(3);
         return Ok(targets);
     }
 
@@ -701,7 +751,7 @@ fn resolve_jump_table(
     let mut i = 0usize;
     while jt_off + i * 4 + 4 <= min_forward_end {
         let pos = jt_off + i * 4;
-        if byte_map[pos] != 0 || code[pos..pos + 4] == [0xCC; 4] {
+        if byte_map[pos..pos + 4].iter().any(|&b| b != 0) || code[pos..pos + 4] == [0xCC; 4] {
             break;
         }
         let rel = i32::from_le_bytes([code[pos], code[pos + 1], code[pos + 2], code[pos + 3]]);
@@ -740,6 +790,7 @@ fn resolve_jump_table(
             });
         }
     }
+    byte_map[jt_off..table_end].fill(3);
     Ok(targets)
 }
 
@@ -890,6 +941,64 @@ mod tests {
         ));
         let valid = [0x48, 0x8B, 0x43, 0x10, 0x89, 0x08, 0xC3];
         verify_x64_v3(&valid, &meta(VerifyMode::T1Strict, &[0])).expect("derived write allowed");
+
+        // `49 90` is `xchg r8, rax` (NOT `nop`); it must clear `rax` from `sfi_derived`.
+        let xchg_r8_rax_write = [0x48, 0x8B, 0x43, 0x10, 0x49, 0x90, 0x89, 0x08, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&xchg_r8_rax_write, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiUnverifiedWrite { base_reg: 0, .. })
+        ));
+
+        // Reloading `rbx` from `[r12]` (untrusted linear memory) MUST be rejected.
+        let reload_rbx_from_r12 = [0x49, 0x8B, 0x1C, 0x24, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&reload_rbx_from_r12, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiPinnedRegViolation { reg: 3, .. })
+        ));
+
+        // `F2 0F 38 F1 D8` (`crc32 ebx, eax`) clobbers pinned `rbx` and must fail `T1Strict`.
+        let crc32_rbx = [0xF2, 0x0F, 0x38, 0xF1, 0xD8, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&crc32_rbx, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiPinnedRegViolation { reg: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_prefix_desync_smuggling_maskmov_and_vex_kmov() {
+        // `66 48 68` consumes a 4-byte immediate on x86-64 (REX.W overrides 0x66);
+        // smuggling `0F 05` (`syscall`) after it must be caught by the verifier.
+        let smuggled_syscall = [0x66, 0x48, 0x68, 0x00, 0x00, 0xEB, 0x02, 0x0F, 0x05, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&smuggled_syscall, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::ForbiddenOpcode { .. })
+        ));
+
+        // `0x66` operand-size override on near branches/calls/ret must be rejected.
+        let pfx66_call = [0x66, 0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&pfx66_call, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::ForbiddenPrefix { prefix: 0x66, .. })
+        ));
+
+        // `66 0F F7 C0` (`maskmovdqu`, implicit `[rdi]` write) must be rejected.
+        let maskmov = [0x66, 0x0F, 0xF7, 0xC0, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&maskmov, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::ForbiddenOpcode { .. })
+        ));
+
+        // `C5 F8 91 05 00 00 00 00` (`kmovw [rip+0], k0`) must be rejected.
+        let kmovw_rip = [0xC5, 0xF8, 0x91, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&kmovw_rip, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::ForbiddenOpcode { .. })
+        ));
+
+        // `VEX.F3.0F 7E` (`vmovq xmm0, [rip+0]`) is a LOAD (pp=2) and must be accepted.
+        let vmovq_rip_load = [0xC5, 0xFA, 0x7E, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3];
+        verify_x64_v3(&vmovq_rip_load, &meta(VerifyMode::Universal, &[0]))
+            .expect("vmovq RIP-relative load must be allowed");
     }
 
     #[test]

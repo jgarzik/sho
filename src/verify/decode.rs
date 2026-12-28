@@ -289,7 +289,7 @@ pub(super) fn decode_one(code: &[u8], start: usize) -> Result<DecodedInst, Verif
         if op2 == 0x38 {
             let op3 = read_u8(code, pos, start)?;
             pos += 1;
-            decode_0f38(code, pos, start, op3, rex_r, rex_x, rex_b)?
+            decode_0f38(code, pos, start, op3, pfx_f2, rex_r, rex_x, rex_b)?
         } else if op2 == 0x3A {
             let op3 = read_u8(code, pos, start)?;
             pos += 1;
@@ -300,8 +300,9 @@ pub(super) fn decode_one(code: &[u8], start: usize) -> Result<DecodedInst, Verif
             )?
         }
     } else {
+        let _ = has_rex;
         decode_primary(
-            code, pos, start, op, pfx_66, pfx_f3, pfx_lock, has_rex, rex_w, rex_r, rex_x, rex_b,
+            code, pos, start, op, pfx_66, pfx_f3, pfx_lock, rex_w, rex_r, rex_x, rex_b,
         )?
     };
 
@@ -320,7 +321,6 @@ fn decode_primary(
     pfx_66: bool,
     pfx_f3: bool,
     pfx_lock: bool,
-    has_rex: bool,
     rex_w: bool,
     rex_r: u8,
     rex_x: u8,
@@ -426,7 +426,9 @@ fn decode_primary(
         }
 
         0x68 => {
-            let isz = if pfx_66 { 2 } else { 4 };
+            // In 64-bit mode `REX.W` overrides `0x66` on `push imm`, so `66 48 68`
+            // consumes a 4-byte sign-extended immediate (matching `imm_sz`).
+            let isz = imm_sz(rex_w, pfx_66);
             if pos + isz > code.len() {
                 return err_inv(start, "truncated push imm");
             }
@@ -457,6 +459,12 @@ fn decode_primary(
         }
 
         0x70..=0x7F => {
+            if pfx_66 {
+                return Err(VerifyError::ForbiddenPrefix {
+                    offset: start,
+                    prefix: 0x66,
+                });
+            }
             let rel = read_i8(code, pos, start)?;
             let len = (pos - start) + 1;
             let mut d = DecodedInst::simple(
@@ -563,11 +571,12 @@ fn decode_primary(
             Ok(d)
         }
 
-        0x90 => Ok(DecodedInst::simple(pos - start, FlowKind::Fallthrough)),
-        0x91..=0x97 => {
+        0x90..=0x97 => {
             let reg = (op & 7) | (rex_b << 3);
             let mut d = DecodedInst::simple(pos - start, FlowKind::Fallthrough);
-            if !(op == 0x90 && !has_rex) {
+            // Only `0x90` with `REX.B == 0` is a true `nop`; `49 90` (`xchg r8, rax`)
+            // writes both `rax` and `r8`.
+            if !(op == 0x90 && rex_b == 0) {
                 d.dst_gpr = Some(0);
                 d.extra_written_gprs |= 1u16 << reg;
             }
@@ -661,8 +670,22 @@ fn decode_primary(
             Ok(d)
         }
 
-        0xC3 => Ok(DecodedInst::simple(pos - start, FlowKind::Return)),
+        0xC3 => {
+            if pfx_66 {
+                return Err(VerifyError::ForbiddenPrefix {
+                    offset: start,
+                    prefix: 0x66,
+                });
+            }
+            Ok(DecodedInst::simple(pos - start, FlowKind::Return))
+        }
         0xC2 => {
+            if pfx_66 {
+                return Err(VerifyError::ForbiddenPrefix {
+                    offset: start,
+                    prefix: 0x66,
+                });
+            }
             if pos + 2 > code.len() {
                 return err_inv(start, "truncated ret imm16");
             }
@@ -699,6 +722,12 @@ fn decode_primary(
         }
 
         0xE8 => {
+            if pfx_66 {
+                return Err(VerifyError::ForbiddenPrefix {
+                    offset: start,
+                    prefix: 0x66,
+                });
+            }
             let rel = read_i32(code, pos, start)?;
             let len = (pos - start) + 4;
             Ok(DecodedInst::simple(
@@ -707,6 +736,12 @@ fn decode_primary(
             ))
         }
         0xE9 => {
+            if pfx_66 {
+                return Err(VerifyError::ForbiddenPrefix {
+                    offset: start,
+                    prefix: 0x66,
+                });
+            }
             let rel = read_i32(code, pos, start)?;
             let len = (pos - start) + 4;
             Ok(DecodedInst::simple(
@@ -715,6 +750,12 @@ fn decode_primary(
             ))
         }
         0xEB => {
+            if pfx_66 {
+                return Err(VerifyError::ForbiddenPrefix {
+                    offset: start,
+                    prefix: 0x66,
+                });
+            }
             let rel = read_i8(code, pos, start)?;
             let len = (pos - start) + 1;
             Ok(DecodedInst::simple(
@@ -862,6 +903,12 @@ fn decode_0f(
         }
 
         0x80..=0x8F => {
+            if pfx_66 {
+                return Err(VerifyError::ForbiddenPrefix {
+                    offset: start,
+                    prefix: 0x66,
+                });
+            }
             let rel = read_i32(code, pos, start)?;
             let len = (pos - start) + 4;
             let mut d = DecodedInst::simple(
@@ -964,6 +1011,10 @@ fn decode_0f(
         }
 
         0x10..=0x17 | 0x28..=0x2F | 0x50..=0x6F | 0x74..=0x76 | 0x7E | 0x7F | 0xD1..=0xFF => {
+            // `maskmovdqu` / `maskmovq` (`0F F7`) implicitly writes `[rdi]` without a memory ModRM.
+            if op2 == 0xF7 {
+                return err_op(start, "maskmov", op2);
+            }
             let is_write = if op2 == 0x7E {
                 !pfx_f3
             } else if op2 == 0xD6 {
@@ -1001,11 +1052,13 @@ fn decode_0f(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_0f38(
     code: &[u8],
     pos: usize,
     start: usize,
     op3: u8,
+    pfx_f2: bool,
     rex_r: u8,
     rex_x: u8,
     rex_b: u8,
@@ -1013,11 +1066,16 @@ fn decode_0f38(
     if matches!(op3, 0x80..=0x82 | 0xF8 | 0xF9) {
         return err_op(start, "0f38_sys", op3);
     }
-    let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, op3 == 0xF1, 0)?;
+    // `F2 0F 38 F0/F1` is `crc32 r, r/m` (read memory, write `m.reg`);
+    // without `F2`, `0F 38 F1` is `movbe m, r` (write memory).
+    let is_write = op3 == 0xF1 && !pfx_f2;
+    let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, is_write, 0)?;
     let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
     d.mem = m.mem;
-    if matches!(op3, 0xF0 | 0xF6) {
+    if matches!(op3, 0xF0 | 0xF6) || (op3 == 0xF1 && pfx_f2) {
         d.dst_gpr = Some(m.reg);
+    } else if op3 == 0xF1 && !pfx_f2 {
+        d.dst_gpr = m.rm_reg;
     }
     Ok(d)
 }
@@ -1041,24 +1099,28 @@ fn decode_0f3a(
     d.mem = m.mem;
     if is_pextr {
         d.dst_gpr = m.rm_reg;
+    } else if matches!(op3, 0x61 | 0x63) {
+        // `pcmpestri` / `pcmpistri` implicitly write `rcx`.
+        d.extra_written_gprs |= 1 << 1;
     }
     Ok(d)
 }
 
 fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, VerifyError> {
     let lead = code[pos];
-    let (map, rex_r, rex_x, rex_b, opcode_pos) = if lead == 0xC5 {
+    let (map, pp, rex_r, rex_x, rex_b, opcode_pos) = if lead == 0xC5 {
         let b1 = read_u8(code, pos + 1, start)?;
-        (1u8, (!b1 >> 7) & 1, 0u8, 0u8, pos + 2)
+        (1u8, b1 & 3, (!b1 >> 7) & 1, 0u8, 0u8, pos + 2)
     } else {
         let b1 = read_u8(code, pos + 1, start)?;
-        let _b2 = read_u8(code, pos + 2, start)?;
+        let b2 = read_u8(code, pos + 2, start)?;
         let mmmmm = b1 & 0x1F;
         if !(1..=3).contains(&mmmmm) {
             return err_inv(start, "invalid VEX opcode map");
         }
         (
             mmmmm,
+            b2 & 3,
             (!b1 >> 7) & 1,
             (!b1 >> 6) & 1,
             (!b1 >> 5) & 1,
@@ -1076,6 +1138,26 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
         ));
     }
 
+    // Strict x86-64-v3 VEX opcode allowlist: reject AVX-512 `k*` mask ops (e.g.
+    // `kmovw m16, k1` at map 1 `0x91`), `vmaskmovdqu` (`0xF7` implicit `[rdi]`
+    // write), and non-v3 encodings.
+    if map == 1 {
+        let allowed_map1 = matches!(
+            op,
+            0x10..=0x17
+                | 0x28..=0x2F
+                | 0x50..=0x76
+                | 0x7E
+                | 0x7F
+                | 0xC2
+                | 0xC4..=0xC6
+                | 0xD0..=0xFE
+        ) && op != 0xF7;
+        if !allowed_map1 {
+            return err_op(start, "vex_map1_disallowed", op);
+        }
+    }
+
     let imm_bytes = usize::from(match map {
         3 => true,
         1 => matches!(op, 0x70..=0x73 | 0xC2 | 0xC4 | 0xC5 | 0xC6),
@@ -1083,10 +1165,15 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
         _ => unreachable!(),
     });
     let is_write = match map {
-        1 => matches!(
-            op,
-            0x11 | 0x13 | 0x17 | 0x29 | 0x2B | 0x7E | 0x7F | 0xD6 | 0xE7
-        ),
+        1 => {
+            if op == 0x7E {
+                // `VEX.F3.0F 7E` (`pp == 2`) is `vmovq xmm, xmm/m64` (LOAD);
+                // `VEX.66.0F 7E` (`pp == 1`) is `vmovd/vmovq r/m, xmm` (STORE).
+                pp != 2
+            } else {
+                matches!(op, 0x11 | 0x13 | 0x17 | 0x29 | 0x2B | 0x7F | 0xD6 | 0xE7)
+            }
+        }
         2 => matches!(op, 0x2E | 0x2F | 0x8E),
         3 => matches!(op, 0x14..=0x17 | 0x19 | 0x39),
         _ => false,
@@ -1105,7 +1192,7 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
         1 => {
             if matches!(op, 0x2C | 0x2D | 0x50 | 0xC5 | 0xD7) {
                 d.dst_gpr = Some(m.reg);
-            } else if op == 0x7E {
+            } else if op == 0x7E && pp != 2 {
                 d.dst_gpr = m.rm_reg;
             }
         }
@@ -1126,6 +1213,8 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
                 d.dst_gpr = Some(m.reg);
             } else if matches!(op, 0x14..=0x17) {
                 d.dst_gpr = m.rm_reg;
+            } else if matches!(op, 0x61 | 0x63) {
+                d.extra_written_gprs |= 1 << 1;
             }
         }
         _ => {}

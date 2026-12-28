@@ -14,9 +14,12 @@ use shoken::jit::{CodeArena, CodeOffset};
 use shoken::{CodeCache, CodeCacheKey};
 
 use crate::gc::{
-    OBJ_OFF_ARRAY_ELEM_KIND, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_FROZEN_ELEMENTS,
-    OBJ_OFF_KIND_TAG, OBJ_OFF_TA_DATA_PTR, OBJ_OFF_TA_KIND, OBJ_OFF_TA_LIVE_LEN, RT_OFF_CALL_DEPTH,
-    RT_OFF_FAST_ARRAY_PROTO, RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_SHADOW_PTR,
+    OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_ELEM_KIND, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR,
+    OBJ_OFF_EXTENSIBLE, OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_GC_BARRIER, OBJ_OFF_IS_PROTO,
+    OBJ_OFF_KIND_TAG, OBJ_OFF_PROTO_RAW, OBJ_OFF_SHAPE, OBJ_OFF_TA_DATA_PTR, OBJ_OFF_TA_KIND,
+    OBJ_OFF_TA_LIVE_LEN, OBJ_SLOT_SHIFT, RT_OFF_CALL_DEPTH, RT_OFF_FAST_ARRAY_PROTO,
+    RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_OBJECTS_PTR, RT_OFF_SHADOW_PTR,
+    RT_OFF_SSA_EXIT_FRAME,
 };
 use crate::jit_ssa::deopt::SsaStackMapEntry;
 use crate::jit_ssa::ir::{CmpOp, SsaFunc, SsaOp, SsaTerm, SsaType};
@@ -35,20 +38,29 @@ const MAX_SSA_CACHED_MAP_OFFSETS: usize = 4096;
 /// into lowered PIC `jit_ssa` machine code.
 const fn js_ssa_abi_fingerprint() -> u64 {
     let fields: &[u64] = &[
-        1, // epoch
+        2, // epoch
+        OBJ_SLOT_SHIFT as u64,
+        OBJ_OFF_SHAPE as u64,
+        OBJ_OFF_IS_PROTO as u64,
+        OBJ_OFF_PROTO_RAW as u64,
+        OBJ_OFF_EXTENSIBLE as u64,
+        OBJ_OFF_GC_BARRIER as u64,
         OBJ_OFF_KIND_TAG as u64,
         OBJ_OFF_TA_DATA_PTR as u64,
         OBJ_OFF_TA_KIND as u64,
         OBJ_OFF_TA_LIVE_LEN as u64,
         OBJ_OFF_ARRAY_PTR as u64,
         OBJ_OFF_ARRAY_LEN as u64,
+        OBJ_OFF_ARRAY_CAP as u64,
         OBJ_OFF_ARRAY_ELEM_KIND as u64,
         OBJ_OFF_FROZEN_ELEMENTS as u64,
         RT_OFF_CALL_DEPTH as u64,
         RT_OFF_FAST_MATH_VALID as u64,
         RT_OFF_FAST_TA_VALID as u64,
         RT_OFF_FAST_ARRAY_PROTO as u64,
+        RT_OFF_OBJECTS_PTR as u64,
         RT_OFF_SHADOW_PTR as u64,
+        RT_OFF_SSA_EXIT_FRAME as u64,
     ];
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut i = 0;

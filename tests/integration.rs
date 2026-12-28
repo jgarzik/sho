@@ -644,6 +644,34 @@ fn os_process_channel_host_ring_and_native_ring_io_uring_wakeup() {
     assert_eq!(n, 4);
     assert_eq!(u32::from_le_bytes(reply_buf[..4].try_into().unwrap()), 28);
     peer.join().expect("peer join");
+
+    // 3. Cancelling a parked `OP_IPC_RECV` on an `OsProcessChannel` must prune its
+    //    internal `OsChannelWake` poll and never hang a subsequent `ring_enter`.
+    let (_idle_tx, idle_rx) = ChannelEndpoint::os_process_pair(4096, 256).expect("idle pair");
+    let mut c2 = CapTable::default();
+    let idle_h = c2.insert(idle_rx).expect("insert idle_rx").raw();
+    let mut ring2 = NativeRing::new(c2, None).expect("NativeRing 2");
+    let mut dst = [0u8; 64];
+    let recv_sqe = shoken::NativeSqe {
+        opcode: shoken::abi::OP_IPC_RECV,
+        handle: idle_h,
+        ptr: dst.as_mut_ptr() as usize,
+        len: dst.len() as u32,
+        user_data: 777,
+        ..shoken::NativeSqe::default()
+    };
+    let mut cqes = [shoken::abi::GuestCqe::default(); 4];
+    assert_eq!(ring2.ring_enter(&[recv_sqe], &mut cqes, 0), 0);
+    let cancel_sqe = shoken::NativeSqe {
+        opcode: shoken::abi::OP_CANCEL,
+        arg: 777,
+        user_data: 778,
+        ..shoken::NativeSqe::default()
+    };
+    let n = ring2.ring_enter(&[cancel_sqe], &mut cqes, 2);
+    assert_eq!(n, 2);
+    // Subsequent blocking enter with zero remaining user ops must return 0 immediately.
+    assert_eq!(ring2.ring_enter(&[], &mut cqes, 1), 0);
 }
 
 #[test]

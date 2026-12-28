@@ -312,6 +312,14 @@ fn ring_send_chunk(
     deadline: Option<Instant>,
 ) -> io::Result<()> {
     loop {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "renderer memfd ring send timed out",
+            ));
+        }
         match tx.try_send(msg) {
             Ok(()) => return Ok(()),
             Err((ChannelError::Full, returned)) => {
@@ -359,6 +367,14 @@ fn ring_recv_chunk(
     deadline: Option<Instant>,
 ) -> io::Result<Vec<u8>> {
     loop {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "renderer memfd ring recv timed out",
+            ));
+        }
         match rx.try_recv_bounded(RING_MAX_CHUNK_BYTES) {
             Ok(msg) => return Ok(msg),
             Err(ChannelError::Empty) => {
@@ -462,6 +478,12 @@ fn read_ring_frame(
     payload.extend_from_slice(initial_data);
     while payload.len() < total_len {
         let chunk = ring_recv_chunk(rx, peer_sock, deadline)?;
+        if chunk.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty renderer ring continuation chunk",
+            ));
+        }
         let rem = total_len - payload.len();
         if chunk.len() > rem {
             return Err(io::Error::new(
@@ -756,6 +778,13 @@ impl RendererProcess {
 
         let mut svc_resp = Vec::new();
         loop {
+            if Instant::now() >= deadline {
+                self.kill_and_reap();
+                return Err(format!(
+                    "browser script timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
             match read_ring_frame(&self.c2p_ring, peer_fd, Some(deadline)) {
                 Ok((TAG_SVC_CALL, req)) => {
                     svc_resp.clear();
@@ -789,7 +818,20 @@ impl RendererProcess {
                             peer_fd,
                             Some(deadline),
                         )
-                        .and_then(|()| memfd.send_to_peer(self.control_sock.as_raw_fd())),
+                        .and_then(|()| {
+                            if !poll_fd_or_peer_hup(
+                                self.control_sock.as_raw_fd(),
+                                libc::POLLOUT,
+                                None,
+                                Some(deadline),
+                            )? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "control socket SCM_RIGHTS send timed out",
+                                ));
+                            }
+                            memfd.send_to_peer(self.control_sock.as_raw_fd())
+                        }),
                         None => write_ring_frame(
                             &self.p2c_ring,
                             TAG_CODE_CACHE_MISS,
@@ -799,6 +841,13 @@ impl RendererProcess {
                         ),
                     };
                     if let Err(e) = send_res {
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            self.kill_and_reap();
+                            return Err(format!(
+                                "browser script timed out after {} ms",
+                                timeout.as_millis()
+                            ));
+                        }
                         return Err(self.format_termination(&format!(
                             "broker shared code cache reply failed: {e}"
                         )));

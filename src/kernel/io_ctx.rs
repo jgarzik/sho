@@ -27,12 +27,23 @@ use std::time::{Duration, Instant};
 // Persistent per-domain guest ring state
 // ---------------------------------------------------------------------------
 
+/// Tracks one in-flight worker `io_uring` `POLL_ADD` armed on an
+/// [`crate::os_ipc::OsProcessChannel`] `eventfd` so repeated `poll_pending_non_io`
+/// passes never leak duplicate `POLL_ADD`s and cancellation/completion/drop
+/// cleanly releases the `in_flight` slot.
+pub(super) struct OsWakeHandle {
+    pub(super) io_id: u64,
+    pub(super) owner_worker: usize,
+    pub(super) active: Arc<AtomicBool>,
+}
+
 pub(super) enum PendingGuestSqe {
     IpcSend {
         user_data: u64,
         handle: CapHandle,
         channel: ChannelTransport,
         payload: Vec<u8>,
+        os_wake: Option<OsWakeHandle>,
     },
     IpcRecv {
         user_data: u64,
@@ -40,6 +51,7 @@ pub(super) enum PendingGuestSqe {
         channel: ChannelTransport,
         ptr: u32,
         cap: u32,
+        os_wake: Option<OsWakeHandle>,
     },
     Timeout {
         user_data: u64,
@@ -384,9 +396,18 @@ impl DomainRingState {
     pub(super) fn clear_all(&mut self, dom_id: DomainId, shared: &KernelShared) {
         for op in self.pending.drain(..) {
             match op {
-                PendingGuestSqe::IpcSend { channel, .. }
-                | PendingGuestSqe::IpcRecv { channel, .. } => {
+                PendingGuestSqe::IpcSend {
+                    channel, os_wake, ..
+                }
+                | PendingGuestSqe::IpcRecv {
+                    channel, os_wake, ..
+                } => {
                     channel.remove_waiter(dom_id);
+                    if let Some(w) = os_wake
+                        && w.active.swap(false, Ordering::AcqRel)
+                    {
+                        shared.request_io_cancel(w.owner_worker, w.io_id);
+                    }
                 }
                 PendingGuestSqe::Timeout { armed_cancel, .. } => {
                     if let Some(cancel) = armed_cancel {
@@ -529,6 +550,7 @@ pub(super) enum IoOpResources {
     OsChannelWake {
         channel: Arc<crate::os_ipc::OsProcessChannel>,
         is_send: bool,
+        active: Arc<AtomicBool>,
     },
 }
 
@@ -840,13 +862,24 @@ impl WorkerIoCtx {
             return;
         };
         let needs_wake = active_domain != Some(entry.domain_id);
-        if let IoOpResources::OsChannelWake { channel, is_send } = entry.resources {
-            if is_send {
-                channel.drain_space_efd();
-            } else {
-                channel.drain_data_efd();
+        if let IoOpResources::OsChannelWake {
+            channel,
+            is_send,
+            active,
+        } = entry.resources
+        {
+            let was_active = active.swap(false, Ordering::AcqRel);
+            if cqe.res != -libc::ECANCELED {
+                if is_send {
+                    channel.drain_space_efd();
+                } else {
+                    channel.drain_data_efd();
+                }
             }
-            if needs_wake && let Some(slot) = entry.domain_slot.upgrade() {
+            if was_active
+                && needs_wake
+                && let Some(slot) = entry.domain_slot.upgrade()
+            {
                 shared.wake_domain_on_worker(&slot, self.worker_id);
             }
             return;
@@ -1445,17 +1478,33 @@ impl BlockingPool {
 
 /// Arms a one-shot `IORING_OP_POLL_ADD` on `channel`'s `eventfd` doorbell on
 /// the current worker thread's `io_uring`, waking the active WASM domain when
+/// Cancels an armed [`OsWakeHandle`] if its `POLL_ADD` has not yet fired.
+pub(super) fn cancel_os_wake(os_wake: Option<OsWakeHandle>) {
+    if let Some(w) = os_wake
+        && w.active.swap(false, Ordering::AcqRel)
+    {
+        cancel_worker_io(w.owner_worker, w.io_id);
+    }
+}
+
 /// Arms a Linux `io_uring` `IORING_OP_POLL_ADD` on the channel's `eventfd`
-/// doorbell so the worker wakes this domain when the remote OS process writes
-/// data, frees space, or closes its endpoint. Callers must invoke
-/// `arm_send_wait()` / `arm_recv_wait()` and re-check the ring BEFORE calling
-/// this function (Dekker protocol).
+/// doorbell at most once per pending op (`os_wake`), so repeated
+/// `poll_pending_non_io` passes never leak duplicate `in_flight` entries.
+/// Callers must invoke `arm_send_wait()` / `arm_recv_wait()` and re-check the
+/// ring BEFORE calling this function (Dekker protocol).
 pub(super) fn arm_current_worker_os_channel_wake(
+    os_wake: &mut Option<OsWakeHandle>,
     channel: Arc<crate::os_ipc::OsProcessChannel>,
     is_send: bool,
     ring_state: &Arc<Mutex<DomainRingState>>,
     caps: &Arc<Mutex<CapTable>>,
 ) -> bool {
+    if os_wake
+        .as_ref()
+        .is_some_and(|w| w.active.load(Ordering::Acquire))
+    {
+        return true;
+    }
     let efd = if is_send {
         channel.space_eventfd()
     } else {
@@ -1466,6 +1515,7 @@ pub(super) fn arm_current_worker_os_channel_wake(
         let Some(ctx) = borrow.as_ref() else {
             return false;
         };
+        let active = Arc::new(AtomicBool::new(true));
         let entry = InFlightIo {
             domain_id: ctx.slot.id,
             domain_slot: Arc::downgrade(&ctx.slot),
@@ -1474,11 +1524,16 @@ pub(super) fn arm_current_worker_os_channel_wake(
             user_data: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
             buf_guard: None,
-            resources: IoOpResources::OsChannelWake { channel, is_send },
+            resources: IoOpResources::OsChannelWake {
+                channel,
+                is_send,
+                active: Arc::clone(&active),
+            },
         };
         // SAFETY: `worker_io` is exclusively owned by the current worker OS thread
         // while this fiber executes inside `ring_enter`.
         let io_ctx = unsafe { &mut *ctx.worker_io };
+        let worker_id = io_ctx.worker_id;
         let Some((io_id, _)) = io_ctx.in_flight.insert(entry) else {
             return false;
         };
@@ -1498,6 +1553,11 @@ pub(super) fn arm_current_worker_os_channel_wake(
             }
         }
         let _ = io_ctx.ring.submit();
+        *os_wake = Some(OsWakeHandle {
+            io_id,
+            owner_worker: worker_id,
+            active,
+        });
         true
     })
 }
