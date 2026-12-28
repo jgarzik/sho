@@ -87,7 +87,11 @@ fn instantiate_compiled_program(
     compiled: &CompiledProgram,
     keep_clif: bool,
 ) -> JsResult<InstantiatedProgram> {
-    let native = match crate::clif_emit::compile_clif_module(&compiled.clif, false) {
+    let native = match crate::clif_emit::compile_clif_module_cached(
+        &compiled.clif,
+        false,
+        rt.code_cache.as_deref(),
+    ) {
         Ok(m) => m,
         Err(msg) => {
             rt.throw_range_error(&format!("Failed to compile native JS module: {msg}"));
