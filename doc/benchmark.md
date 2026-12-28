@@ -27,7 +27,7 @@ runtime overhead:
    both engines, and times `N` inner calls per round (normalized ms/call).
 4. **`wasm` (Layer-A raw WebAssembly isolation):** Executes identical Core 1.0
    `.wasm` binaries on `shoken`'s x86-64-v3 JIT vs Node's `WebAssembly` engine
-   to separate Layer A (`shoken` WASM -> x64 JIT) from Layer B (`wasm/js`
+   to separate Layer A (`shoken` WASM -> x64 JIT) from Layer B (`sho-js`
    compiler, ABI, runtime, and GC).
 
 `scripts/bench_vs_node.py` runs matched Node.js workloads (cold startup, JS
@@ -362,3 +362,95 @@ SSA frames). Ratios report `node / sho` (`> 1.0x` means `shojs` is faster,
 | `lib_mono_shapes_pipeline_32k` | 14.92 ms | 25.07 ms | 1.68x | 0.0353 ms | 0.0217 ms | 0.61x |
 | **Geomean (4 `lib_32k` cases)** | — | — | **1.64x** | — | — | **0.56x** |
 | **Geomean (22 non-startup cases)** | — | — | **2.32x** | — | — | **0.32x** |
+
+### Rank 3 steady-state `jit_ssa`, inline strings, eval cache & Tier-1 disk cache wave
+
+Measured on the same Intel Core Ultra 9 285K host (Linux `6.8.0-163-generic`,
+`scaling_governor=powersave`, Node.js `v26.15.1`) on **both** P-core (`cpu2`)
+and E-core (`cpu12`) with `tools/bench-js --modes cold,steady --runs 5` and
+`scripts/bench_vs_node.py --runs 3` after landing:
+
+- Split `AliasClass::{RuntimeFlags, GlobalSlot}`, bitwise `expr_contains_f64`
+  fix, short constant-loop poll elision (`< 4096`), and `LoopTickCheckIv` on
+  `next_iv`.
+- Pre-resolved object/array literals (`AllocObj`/`AllocArr`, zero-`Vec`
+  inline `PropSlots`), `Array.prototype.push`, `Math.round`, entry-hoisted
+  runtime-flag guards, and quadratic/variable-step/masked-index BCE.
+- Escape analysis & Scalar Replacement of Aggregates (`opt_sra`, eliminating
+  non-escaping objects and closed young allocation cycles), `CallConv::PreserveAll`
+  cold in-loop trampolines, and constant rematerialization on mid-function deopt.
+- Closures (`LoadFnEnv`/`LoadEnvSlot`/`StoreEnvSlot`/`CallJsVal`, guarded
+  2-way closure inlining), general Loop Unswitching (`opt_unswitch`), and
+  loop-carried `EnvSlot` register promotion (`opt_promote_loop_env`).
+- Polymorphic 1–4-way own-data, prototype-method, and prototype-getter
+  inlining (`GuardProtoEpoch`/`GuardPolyProto`/`LoadPolyOwnProp`).
+- Background Tier-2 compile-latency elimination (`fast_isa` for already-SSA
+  slots, skipping cold baselines, true statement+expression `count_ast_nodes`),
+  single-script loop polling + Tier-1 `func_table` routing, inline small ASCII
+  strings (`JsString::InlineAscii <= 30 B` inside 64 B `StringArenaSlot`s,
+  zero `malloc`/`free`), bounded GC-safe Tier-0 direct-`eval` cache, and
+  persistent Tier-1 `DiskCodeCache` for large modules (`>= 1024` ops).
+
+Summary vs Rank-2 baseline (`31ae3b7` -> `5053486`, ratios report `node / sho`,
+`> 1.0x` means `shojs` is faster):
+
+| Metric | P-core (`cpu2`) | E-core (`cpu12`) | Self speedup |
+| :--- | ---: | ---: | ---: |
+| Cold CLI (22 non-startup cases vs Node) | 2.28x -> **3.98x** | **3.98x** | **1.76x** (P) |
+| Steady hot (22 non-startup cases vs V8) | 0.306x -> **0.766x** | 0.262x -> **0.794x** | **2.79x** (P) / **3.23x** (E) |
+| Steady `lib_32k` (4 cases vs V8) | 0.331x -> **1.215x** | 0.213x -> **0.983x** | **4.19x** (P) / **5.65x** (E) |
+
+Per-case P-core (`cpu2`) and E-core (`cpu12`) steady medians (`tools/bench-js
+--modes cold,steady --runs 5`):
+
+| Benchmark | P Cold `sho` | P Steady `sho` | P Steady `node/sho` | E Steady `sho` | E Steady `node/sho` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `cold_expr_1_plus_2` | 1.99 ms | 0.0000 ms | — | 0.0000 ms | — |
+| `numeric_loop_1m` | 5.07 ms | 0.4159 ms | 3.66x | 0.4407 ms | 1.17x |
+| `recursive_fib_24` | 4.25 ms | 0.2585 ms | 1.41x | 0.3766 ms | 1.35x |
+| `object_shapes_100k` | 3.46 ms | 0.0446 ms | 1.17x | 0.0445 ms | 3.35x |
+| `array_map_filter_20k` | 6.59 ms | 0.2596 ms | 0.69x | 0.3416 ms | 0.70x |
+| `closure_calls_100k` | 3.03 ms | 0.0395 ms | 1.91x | 0.0452 ms | 3.46x |
+| `cyclic_gc_10k` | 3.08 ms | 0.0027 ms | 1.11x | 0.0049 ms | 0.71x |
+| `eval_compile_unload_200` | 2.43 ms | 0.0586 ms | 0.27x | 0.0657 ms | 0.30x |
+| `poly_proto_access_50k` | 7.50 ms | 0.1041 ms | 0.63x | 0.1345 ms | 0.58x |
+| `string_concat_slice_20k` | 3.86 ms | 1.2139 ms | 0.50x | 1.1990 ms | 0.86x |
+| `json_roundtrip_500` | 3.03 ms | 0.4964 ms | 0.53x | 0.6157 ms | 0.61x |
+| `map_set_churn_20k` | 6.26 ms | 0.6363 ms | 0.43x | 0.6235 ms | 0.79x |
+| `gen_iter_for_of_20k` | 3.08 ms | 0.5770 ms | 0.26x | 0.7540 ms | 0.30x |
+| `promise_microtask_5k` | 3.68 ms | 0.8579 ms | 0.34x | 0.7798 ms | 0.37x |
+| `try_catch_hot_and_throw` | 2.62 ms | 0.2519 ms | 1.86x | 0.2719 ms | 2.16x |
+| `macro_nbody_f64` | 6.92 ms | 0.5946 ms | 0.30x | 0.7394 ms | 0.35x |
+| `macro_json_tree_transform` | 3.40 ms | 0.7148 ms | 0.47x | 0.8937 ms | 0.72x |
+| `macro_sieve_50k` | 5.97 ms | 0.2933 ms | 0.85x | 0.7103 ms | 0.32x |
+| `large_cold_bundle_300fn` | 14.32 ms | 0.0314 ms | 0.41x | 0.0337 ms | 0.53x |
+| `lib_typed_array_crypto_32k` | 7.08 ms | 0.0557 ms | 1.00x | 0.0706 ms | 0.93x |
+| `lib_matrix_f64_32k` | 6.25 ms | 0.0351 ms | 1.71x | 0.0397 ms | 1.67x |
+| `lib_asmjs_hash_var_32k` | 6.64 ms | 0.0749 ms | 0.98x | 0.0891 ms | 0.83x |
+| `lib_mono_shapes_pipeline_32k` | 6.72 ms | 0.0346 ms | 1.31x | 0.0617 ms | 0.72x |
+| **Geomean (4 `lib_32k` cases)** | — | — | **1.22x** | — | **0.98x** |
+| **Geomean (22 non-startup cases)** | — | — | **0.77x** | — | **0.79x** |
+
+End-to-end Node.js workloads (`scripts/bench_vs_node.py --runs 3`, P-core
+`cpu2`) before vs after enabling persistent Tier-1 `DiskCodeCache` for large
+modules (`>= 1024` ops):
+
+| Workload | Before (`shojs`) | After (`shojs`) | `node` | `node / shojs` |
+| :--- | ---: | ---: | ---: | ---: |
+| Cold startup (`print ok`) | 1.36 ms | 1.31 ms | 14.44 ms | 11.0x |
+| JS compute + JSON (5k objects) | 6.46 ms | 3.62 ms | 19.72 ms | 5.45x |
+| FS sync write/read/rm (100 files) | 190.94 ms | 18.68 ms | 16.57 ms | 0.89x |
+| Crypto SHA-256 + Zlib gzip (50x) | 160.85 ms | 14.56 ms | 19.83 ms | 1.36x |
+| HTTP/1.1 loopback + `fetch` (50 reqs) | 515.13 ms | 45.06 ms | 83.92 ms | 1.86x |
+
+Rejected / reverted A/B design choices during this wave:
+
+- **Inlining multi-loop kernels into thin outer wrappers:** Counting only AST
+  statements allowed 295-instruction kernels (`macro_nbody_f64`) to duplicate
+  into `__run_loop`, doubling Cranelift `opt_level=speed` latency; switching
+  `count_ast_nodes` to statements + expressions (`MAX_INLINE_NODES = 200`) cut
+  `macro_nbody_f64` `w=3` latency `7.5x` (`4.53 -> 0.60 ms`) without hurting
+  `lib_32k` helpers.
+- **Caching tiny Tier-1 scripts in `DiskCodeCache`:** Gated Tier-1 disk cache
+  to `>= 1024` CLIF ops so cold CLI scripts avoid filesystem I/O (`1.31 ms`
+  cold startup preserved) while built-in Node bundles speed up `10x–11.4x`.

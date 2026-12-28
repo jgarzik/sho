@@ -83,10 +83,11 @@ unit tests (see [doc/document-engine.md](doc/document-engine.md)).
 `cargo test --manifest-path wasm/regexp/Cargo.toml --locked` runs the ES2025
 RegExp parser, bytecode VM, Unicode property/case-folding, `v`-flag set
 operations, generational handle, and Core 1.0 ABI unit tests for `wasm/regexp`.
-`cargo test --manifest-path wasm/js/Cargo.toml --locked` runs the native
-runtime, tracing GC, typed arenas/shapes, JSON, parser, and WASM-compiler unit
-tests for `wasm/js`. See [doc/benchmark.md](doc/benchmark.md) for the A/B
-benchmark harness (`tools/bench-js` and `examples/js_bench.rs`).
+`cargo test -p sho-js --features "browser,gc-stress" --lib` runs the native
+`sho-js` runtime, generational GC, hidden-class shapes, inline ASCII strings,
+JSON, parser, Tier-0 VM, direct Cranelift Tier-1, and Tier-2 JS-SSA (`jit_ssa`)
+unit tests under GC stress. See [doc/benchmark.md](doc/benchmark.md) for the
+A/B benchmark harness (`tools/bench-js` and `sho-js/examples/js_bench.rs`).
 
 ## Engineering rules
 

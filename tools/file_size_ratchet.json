@@ -2,9 +2,9 @@
   "max_soft_lines": 2000,
   "files": {
     "sho-js/src/abi.rs": 3297,
-    "sho-js/src/compiler/mod.rs": 3587,
+    "sho-js/src/compiler/mod.rs": 3576,
     "sho-js/src/intl.rs": 4326,
-    "sho-js/src/runtime/property.rs": 2806,
+    "sho-js/src/runtime/property.rs": 2805,
     "sho-js/src/temporal.rs": 4829,
     "sho-js/src/typed_array.rs": 2932,
     "sho-js/src/wasm_api.rs": 2809,
