@@ -43,8 +43,8 @@ use super::{
 };
 use crate::binary::ValType;
 use crate::ipc::{
-    CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, InProcessChannel, Rights,
-    ServiceEndpoint, WakeFn, lock_unpoisoned,
+    CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, Rights, ServiceEndpoint, WakeFn,
+    lock_unpoisoned,
 };
 use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Val};
 use crate::trap::Trap;
@@ -736,13 +736,10 @@ fn lookup_channel(
     caps: &Arc<Mutex<CapTable>>,
     handle: CapHandle,
     right: Rights,
-) -> Result<Arc<InProcessChannel>, i32> {
+) -> Result<ChannelTransport, i32> {
     let table = lock_unpoisoned(caps);
     match table.get(handle, right) {
-        Ok(ep) if !ep.is_closed() => {
-            let ChannelTransport::InProcess(ch) = ep.transport();
-            Ok(Arc::clone(ch))
-        }
+        Ok(ep) if !ep.is_closed() => Ok(ep.transport().clone()),
         Ok(_) => Err(RING_ECLOSED),
         Err(_) => Err(RING_EPERM),
     }

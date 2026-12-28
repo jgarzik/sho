@@ -26,8 +26,8 @@ use super::{
 };
 use crate::io::{encode_sockaddr_wire, reap_pidfd_nonblocking};
 use crate::ipc::{
-    CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, FdQuotaGuard, InProcessChannel,
-    Rights, TrackedFd, WakeFn, alloc_host_waiter_id, lock_unpoisoned,
+    CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, FdQuotaGuard, Rights, TrackedFd,
+    WakeFn, alloc_host_waiter_id, lock_unpoisoned,
 };
 use crate::uring::{
     IORING_CQE_F_MORE, IoUring, IoUringCqe, IoUringFd, KernelTimespec, send_msg_ring_wakeup,
@@ -162,12 +162,12 @@ pub(super) struct NativePendingIo {
 pub(super) enum NativePendingIpc {
     Send {
         user_data: u64,
-        channel: Arc<InProcessChannel>,
+        channel: ChannelTransport,
         payload: Vec<u8>,
     },
     Recv {
         user_data: u64,
-        channel: Arc<InProcessChannel>,
+        channel: ChannelTransport,
         dst_ptr: usize,
         cap: usize,
     },
@@ -612,8 +612,7 @@ impl NativeRing {
                     return;
                 }
             };
-            let ChannelTransport::InProcess(ch) = ep.transport();
-            Arc::clone(ch)
+            ep.transport().clone()
         };
         let payload = slice.to_vec();
         match ch.try_send(payload, Some((self.waiter_id, Arc::clone(&self.wake_fn)))) {
@@ -656,8 +655,7 @@ impl NativeRing {
                     return;
                 }
             };
-            let ChannelTransport::InProcess(ch) = ep.transport();
-            Arc::clone(ch)
+            ep.transport().clone()
         };
         match ch.try_recv_bounded(cap, Some((self.waiter_id, Arc::clone(&self.wake_fn)))) {
             Ok(msg) => {

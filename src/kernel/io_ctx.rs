@@ -10,7 +10,7 @@ use super::{
 };
 use crate::io::{OpenHow, encode_sockaddr_wire, reap_pidfd_nonblocking};
 use crate::ipc::{
-    CapHandle, CapTable, DomainId, FdQuotaGuard, InProcessChannel, Rights, TrackedFd,
+    CapHandle, CapTable, ChannelTransport, DomainId, FdQuotaGuard, Rights, TrackedFd,
     lock_unpoisoned,
 };
 use crate::runtime::HostCaller;
@@ -31,13 +31,13 @@ pub(super) enum PendingGuestSqe {
     IpcSend {
         user_data: u64,
         handle: CapHandle,
-        channel: Arc<InProcessChannel>,
+        channel: ChannelTransport,
         payload: Vec<u8>,
     },
     IpcRecv {
         user_data: u64,
         handle: CapHandle,
-        channel: Arc<InProcessChannel>,
+        channel: ChannelTransport,
         ptr: u32,
         cap: u32,
     },

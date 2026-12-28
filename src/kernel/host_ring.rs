@@ -1,8 +1,7 @@
 use super::abi::{HOST_CANCEL_TAG, HOST_TIMER_TAG_BASE, HOST_WAKE_TAG};
 use super::{DomainHandle, DomainOutcome};
 use crate::ipc::{
-    ChannelEndpoint, ChannelError, ChannelTransport, DomainId, Rights, WakeFn,
-    alloc_host_waiter_id, lock_unpoisoned,
+    ChannelEndpoint, ChannelError, DomainId, Rights, WakeFn, alloc_host_waiter_id, lock_unpoisoned,
 };
 use crate::uring::{IoUring, KernelTimespec, send_msg_ring_wakeup};
 use std::collections::VecDeque;
@@ -176,8 +175,10 @@ impl CompletionRing {
                     return Ok(());
                 }
                 let wake = self.make_wake_fn();
-                let ChannelTransport::InProcess(ch) = endpoint.transport();
-                match ch.try_send(data, Some((self.waiter_id, wake))) {
+                match endpoint
+                    .transport()
+                    .try_send(data, Some((self.waiter_id, wake)))
+                {
                     Ok(()) => self.ready.push_back(Cqe {
                         user_data,
                         result: CqeResult::Sent(Ok(())),
@@ -208,8 +209,7 @@ impl CompletionRing {
                     return Ok(());
                 }
                 let wake = self.make_wake_fn();
-                let ChannelTransport::InProcess(ch) = endpoint.transport();
-                match ch.try_recv(Some((self.waiter_id, wake))) {
+                match endpoint.transport().try_recv(Some((self.waiter_id, wake))) {
                     Ok(msg) => self.ready.push_back(Cqe {
                         user_data,
                         result: CqeResult::Received(Ok(msg)),
@@ -297,12 +297,11 @@ impl CompletionRing {
                     match op {
                         HostPendingOp::SendChannel { endpoint, .. }
                         | HostPendingOp::RecvChannel { endpoint, .. } => {
-                            let ChannelTransport::InProcess(ch) = endpoint.transport();
+                            let ch = endpoint.transport();
                             let still_shared = self.pending.iter().any(|other| match other {
                                 HostPendingOp::SendChannel { endpoint: ep, .. }
                                 | HostPendingOp::RecvChannel { endpoint: ep, .. } => {
-                                    let ChannelTransport::InProcess(other_ch) = ep.transport();
-                                    Arc::ptr_eq(ch, other_ch)
+                                    ch.ptr_eq(ep.transport())
                                 }
                                 _ => false,
                             });
@@ -366,8 +365,10 @@ impl CompletionRing {
                     endpoint,
                     data,
                 } => {
-                    let ChannelTransport::InProcess(ch) = endpoint.transport();
-                    match ch.try_send(data, Some((self.waiter_id, Arc::clone(&wake)))) {
+                    match endpoint
+                        .transport()
+                        .try_send(data, Some((self.waiter_id, Arc::clone(&wake))))
+                    {
                         Ok(()) => self.ready.push_back(Cqe {
                             user_data,
                             result: CqeResult::Sent(Ok(())),
@@ -389,8 +390,10 @@ impl CompletionRing {
                     user_data,
                     endpoint,
                 } => {
-                    let ChannelTransport::InProcess(ch) = endpoint.transport();
-                    match ch.try_recv(Some((self.waiter_id, Arc::clone(&wake)))) {
+                    match endpoint
+                        .transport()
+                        .try_recv(Some((self.waiter_id, Arc::clone(&wake))))
+                    {
                         Ok(msg) => self.ready.push_back(Cqe {
                             user_data,
                             result: CqeResult::Received(Ok(msg)),
@@ -480,8 +483,7 @@ impl Drop for CompletionRing {
             match op {
                 HostPendingOp::SendChannel { endpoint, .. }
                 | HostPendingOp::RecvChannel { endpoint, .. } => {
-                    let ChannelTransport::InProcess(ch) = endpoint.transport();
-                    ch.remove_waiter(self.waiter_id);
+                    endpoint.transport().remove_waiter(self.waiter_id);
                 }
                 HostPendingOp::JoinDomain { handle, .. } => {
                     lock_unpoisoned(&handle.completion.0)

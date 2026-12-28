@@ -152,6 +152,32 @@ impl MmapRegion {
         Ok(Self { base, len })
     }
 
+    /// Maps `len` bytes (`len > 0`) starting at offset 0 of an open file
+    /// descriptor (`memfd`) under W^X [`Prot`] (`MAP_SHARED` or `MAP_PRIVATE`).
+    pub(crate) fn from_fd(
+        fd: std::os::fd::RawFd,
+        len: usize,
+        prot: Prot,
+        shared: bool,
+    ) -> Result<Self, MemoryError> {
+        if len == 0 || fd < 0 {
+            return Err(MemoryError::LimitExceeded);
+        }
+        let flags = if shared {
+            libc::MAP_SHARED
+        } else {
+            libc::MAP_PRIVATE
+        };
+        // SAFETY: `fd` is a caller-validated open file descriptor (sealed memfd)
+        // with validated non-zero `len` and typed W^X `Prot`.
+        let raw = unsafe { libc::mmap(ptr::null_mut(), len, prot.to_libc(), flags, fd, 0) };
+        if raw == libc::MAP_FAILED {
+            return Err(MemoryError::MmapFailed(last_errno()));
+        }
+        let base = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
+        Ok(Self { base, len })
+    }
+
     /// Reserves `len` bytes (`len > 0`) aligned to `align` bytes (power of two).
     ///
     /// Over-reserves virtual address space and unmaps any leading/trailing

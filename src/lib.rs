@@ -48,6 +48,7 @@ pub(crate) mod io;
 pub(crate) mod ipc;
 pub(crate) mod kernel;
 pub(crate) mod memory;
+pub mod os_ipc;
 pub(crate) mod runtime;
 pub(crate) mod simd;
 pub(crate) mod trap;
@@ -64,13 +65,14 @@ pub use cache::{CodeCache, CodeCacheKey};
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use gc::{GcRef, I31};
 pub use ipc::{
-    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, NetAddrRule, NetPolicy,
-    ProcPolicy, Rights, ServiceHandler,
+    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId,
+    NetAddrRule, NetPolicy, ProcPolicy, Rights, ServiceHandler,
 };
 pub use kernel::{
     CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel,
     LogSink, NativeRing, NativeRingCancelHandle, NativeSqe, PrecompiledModule, RingError, Sqe,
 };
+pub use os_ipc::{MAX_SCM_FDS, OsChannelFds, OsProcessChannel};
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
     HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, Store,
