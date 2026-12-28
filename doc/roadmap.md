@@ -16,19 +16,31 @@ Formalize the multi-product catalog and native OS backends:
   `shojs` distribution builds while keeping `shoken::aot` build-time embedding
   seamless.
 
-## 2. Two-tier OS-process isolation and hardening
+## 2. Two-tier OS-process isolation and hardening (Completed on Linux 6.6+)
 
-`websho` already runs per-site renderers in `seccomp-bpf`-confined child
-processes over host-brokered IPC. Remaining macro isolation hardening:
+Completed end-to-end across `shoken`, `sho-js`, and `websho` (see
+[doc/sandbox.md](sandbox.md)):
 
-- **Cross-process transport:** Extend `OsProcess` channels with Linux
-  `memfd` ring buffers integrated with worker `io_uring`, plus read-only
-  shared mappings for compiled browser WASM code.
-- **Additional Linux confinement:** Add user/mount/network namespaces,
-  `rlimit`/cgroup memory caps, and brokered fd passing for site and utility
-  processes.
-- **Native-code verification:** Structural verification of emitted x86-64-v3
-  code (SFI invariants, no raw jumps or unguarded memory accesses).
+- **Cross-process transport & shared RX code:** `ChannelTransport::OsProcess`
+  (`shoken::OsProcessChannel`) provides `SIGBUS`-proof sealed `memfd` SPSC
+  rings (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) with `eventfd` doorbells
+  integrated into worker `io_uring` (`IORING_OP_POLL_ADD`), `CompletionRing`,
+  and `NativeRing`, plus `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`) descriptor passing.
+  `SharedCodeMemfd` (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`)
+  enables zero-copy cross-process RX page sharing through `CodeCache`,
+  alongside PIC-eligible `sho-js` Tier-2 `jit_ssa` caching (`CACHE_TIER_JS_SSA`).
+- **Linux confinement:** `shoken::sandbox` provides `PR_SET_DUMPABLE(0)`,
+  safe `rlimit` caps, opportunistic (or `--strict-sandbox` mandatory)
+  `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC` namespaces, and
+  optional parent-delegated cgroup v2 (`memory.max`, `pids.max`). `websho`
+  runs every per-site renderer over sealed `memfd` rings, broker-owned
+  read-only `SharedCodeMemfd` sharing, `shoken::sandbox`, and tightened
+  `seccomp-bpf` (`fcntl` restricted strictly to `F_GET_SEALS`).
+- **Native-code verification:** Always-on fail-closed pure-Rust x86-64-v3
+  structural verifier (`shoken::verify`) runs before `mprotect(RX)` on all
+  `shoken` WASM code (T1 baseline JIT, Cranelift T2/OSR, cached PIC,
+  `SharedCodeMemfd`, and build-time AOT), enforcing x86-64-v3 opcode allowlists,
+  CFG/jump-table/metadata bounds, and T1 pinned-register/SFI write invariants.
 
 ## 3. Expanding `websho` and `shomado` browser modules
 

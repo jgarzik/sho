@@ -51,10 +51,13 @@ completion-ring ABI (`sho.ring_enter` / `NativeRing`).
   on preemptive fuel-metered fibers scheduled across work-stealing SMP workers
   backed directly by per-core Linux 6.6+ `io_uring` (with native Windows
   `IOCP + RIO` planned).
-- **Default-deny capability security:** Single-mapping W^X arenas, 8 GiB and
-  Memory64 hardware guard slabs, and explicit capability tables enforce
-  fine-grained filesystem, network, process, and environment isolation without
-  ambient host authority.
+- **Default-deny capability security & two-tier isolation:** Single-mapping W^X
+  arenas, fail-closed structural x86-64-v3 native-code verification
+  (`shoken::verify`), 8 GiB and Memory64 hardware guard slabs, sealed `memfd`
+  IPC + read-only `SharedCodeMemfd` code sharing, explicit capability tables,
+  and layered Linux confinement (`PR_SET_DUMPABLE(0)`, `rlimit`s, namespaces,
+  delegated cgroups, `seccomp-bpf`, `--strict-sandbox`; see
+  [doc/sandbox.md](doc/sandbox.md)).
 - **Standards-first verification:** Validated continuously against the official
   WebAssembly Core 3.0 spec suite, upstream TC39 Test262, and WHATWG
   `html5lib-tests` (including live `<script>` / `document.write()` fixtures).
@@ -140,10 +143,12 @@ Standalone binary (`websho/`) assembling `shoken` with native `sho-js
 (`unicode`, `regexp`, `dom`, `html`, `css`, `font`, `image`, `layout`,
 `raster`) inside `seccomp-bpf`-confined per-site child renderers.
 
-- **Strict per-navigation domain & compositor isolation:** Every navigation
-  runs in a fresh default-deny `shoken` domain (`dom`/`html`/`css`/`font`/
-  `layout`/`js`) with zero guest filesystem, process, environment, or
-  raw-socket capabilities; all HTTP/HTTPS fetches, cookies, storage, and
+- **Strict per-navigation OS-process & compositor isolation:** Every navigation
+  spawns a fresh `execve` renderer child over sealed `memfd` SPSC rings and
+  `SCM_RIGHTS` brokered read-only `SharedCodeMemfd` code sharing, locked down
+  with `shoken::sandbox` (`PR_SET_DUMPABLE(0)`, safe `rlimit`s, opportunistic
+  or `--strict-sandbox` namespaces, optional delegated cgroup v2) and a strict
+  `seccomp-bpf` allowlist; all HTTP/HTTPS fetches, cookies, storage, and
   images flow through a host broker. Untrusted images decode inside disposable
   per-image `shomado_image` stores and screenshots rasterize in a lazy host
   `shomado_raster` store so raw pixels never enter page memory.
