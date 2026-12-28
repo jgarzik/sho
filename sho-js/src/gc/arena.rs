@@ -427,18 +427,41 @@ pub(super) struct StringArenaSlot {
     val: JsString,
 }
 
+const _: () = assert!(std::mem::size_of::<StringArenaSlot>() == 64);
+
 impl StringArenaSlot {
     #[inline]
     pub(super) fn new_live(val: JsString) -> Self {
-        let (data_ptr, len, is_utf16) = val.raw_header();
         Self {
-            data_ptr,
-            len,
-            is_utf16,
+            data_ptr: 0,
+            len: 0,
+            is_utf16: 0,
             live: true,
             marked: false,
             old: false,
             val,
+        }
+    }
+
+    #[inline]
+    pub(super) fn refresh_header(&mut self) {
+        let (data_ptr, len, is_utf16) = self.val.raw_header();
+        self.data_ptr = data_ptr;
+        self.len = len;
+        self.is_utf16 = is_utf16;
+    }
+
+    #[inline]
+    pub(super) fn clear_dead(&mut self) {
+        if matches!(self.val, JsString::InlineAscii { .. }) {
+            self.data_ptr = 0;
+            self.len = 0;
+            self.is_utf16 = 0;
+            self.live = false;
+            self.marked = false;
+            self.old = false;
+        } else {
+            *self = Self::dead_empty();
         }
     }
 
@@ -482,15 +505,19 @@ impl StringArena {
     pub(super) fn alloc(&mut self, val: JsString) -> GcRef {
         self.live_count += 1;
         let slot = StringArenaSlot::new_live(val);
-        if let Some(id) = self.free.pop() {
+        let id = if let Some(id) = self.free.pop() {
             self.slots[id as usize] = slot;
-            GcRef(id)
+            id
         } else {
             let id = self.slots.len() as u32;
             self.slots.push(slot);
             self.fast_ptr = self.slots.as_ptr() as usize;
-            GcRef(id)
-        }
+            id
+        };
+        // Populate `data_ptr` AFTER `val` sits in its pinned `FixedSlabVec` slot
+        // so `JsString::InlineAscii` exposes a stable in-slab byte pointer.
+        self.slots[id as usize].refresh_header();
+        GcRef(id)
     }
 
     #[inline]
@@ -559,7 +586,7 @@ impl StringArena {
                     slot.marked = false;
                     slot.old = true;
                 } else {
-                    *slot = StringArenaSlot::dead_empty();
+                    slot.clear_dead();
                     self.free.push(idx as u32);
                     self.live_count -= 1;
                     freed += 1;
@@ -590,7 +617,7 @@ impl StringArena {
                         2
                     }));
             } else {
-                *slot = StringArenaSlot::dead_empty();
+                slot.clear_dead();
                 self.free.push(id);
                 self.live_count -= 1;
                 freed += 1;

@@ -34,7 +34,6 @@ use crate::gc::{
     RT_OFF_PROTO_EPOCH, RT_OFF_SSA_EXIT_FRAME, ShapeTable, TypedArrayKind,
 };
 use crate::jit_ssa::ir::SsaType;
-use crate::js_string::JsString;
 use crate::rt_abi::RtFn;
 use crate::runtime::Runtime;
 use crate::value::{
@@ -111,7 +110,7 @@ pub(crate) fn extract_plain_obj_keys(props: &[ObjProp]) -> Option<Vec<String>> {
         };
         let name = match key {
             PropKey::Ident(s) => s.clone(),
-            PropKey::Str(JsString::Ascii(s)) => s.clone(),
+            PropKey::Str(js) => js.as_ascii_str()?.to_owned(),
             _ => return None,
         };
         if name == "__proto__" || !seen.insert(name.clone()) {

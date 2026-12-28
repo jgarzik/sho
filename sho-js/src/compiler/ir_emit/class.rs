@@ -85,7 +85,8 @@ fn try_collect_pure_inline_fields(
             return None;
         }
         let name = match key {
-            PropKey::Ident(s) | PropKey::Str(crate::js_string::JsString::Ascii(s)) => s.clone(),
+            PropKey::Ident(s) => s.clone(),
+            PropKey::Str(js) => js.as_ascii_str()?.to_owned(),
             _ => return None,
         };
         if !seen.insert(name.clone()) || out.len() >= MAX_PURE_INLINE_FIELDS {

@@ -7,25 +7,63 @@
 
 use std::cmp::Ordering;
 
+/// Maximum byte length of a pure-ASCII string stored inline inside [`JsString`]
+/// (zero heap allocation, zero `free` on GC sweep; keeps `size_of::<JsString>() == 32`
+/// and `size_of::<StringArenaSlot>() == 64`).
+pub const INLINE_ASCII_MAX: usize = 30;
+
 /// Heap-stored ECMAScript string value.
 #[derive(Clone, Debug)]
 pub enum JsString {
-    /// Compact fast path: every byte is `< 0x80` (identical to UTF-16 code units).
+    /// Zero-allocation inline fast path: every byte in `buf[..len]` is `< 0x80`.
+    InlineAscii {
+        len: u8,
+        buf: [u8; INLINE_ASCII_MAX],
+    },
+    /// Heap-allocated pure-ASCII fast path: every byte is `< 0x80`.
     Ascii(String),
     /// Exact WTF-16 code units (may contain astral surrogate pairs or lone surrogates).
     Utf16(Vec<u16>),
 }
 
+const _: () = assert!(std::mem::size_of::<JsString>() == 32);
+
 impl JsString {
     #[inline]
     pub fn empty() -> Self {
-        Self::Ascii(String::new())
+        Self::InlineAscii {
+            len: 0,
+            buf: [0; INLINE_ASCII_MAX],
+        }
+    }
+
+    /// Constructs a pure-ASCII [`JsString`] from ASCII bytes (`b < 0x80`),
+    /// storing inline when `bytes.len() <= INLINE_ASCII_MAX`.
+    #[inline]
+    pub fn from_ascii_bytes(bytes: &[u8]) -> Self {
+        debug_assert!(bytes.is_ascii());
+        if bytes.len() <= INLINE_ASCII_MAX {
+            let mut buf = [0u8; INLINE_ASCII_MAX];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::InlineAscii {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            // SAFETY: caller/debug_assert guarantees pure ASCII bytes, which are valid UTF-8.
+            let s = unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
+            Self::Ascii(s)
+        }
     }
 
     #[inline]
     pub fn from_rust(s: String) -> Self {
         if s.is_ascii() {
-            Self::Ascii(s)
+            if s.len() <= INLINE_ASCII_MAX {
+                Self::from_ascii_bytes(s.as_bytes())
+            } else {
+                Self::Ascii(s)
+            }
         } else {
             Self::Utf16(s.encode_utf16().collect())
         }
@@ -34,7 +72,7 @@ impl JsString {
     #[inline]
     pub fn from_str_slice(s: &str) -> Self {
         if s.is_ascii() {
-            Self::Ascii(s.to_owned())
+            Self::from_ascii_bytes(s.as_bytes())
         } else {
             Self::Utf16(s.encode_utf16().collect())
         }
@@ -42,11 +80,22 @@ impl JsString {
 
     pub fn from_utf16(units: Vec<u16>) -> Self {
         if units.iter().all(|&u| u < 0x80) {
-            let mut s = String::with_capacity(units.len());
-            for u in units {
-                s.push(u as u8 as char);
+            if units.len() <= INLINE_ASCII_MAX {
+                let mut buf = [0u8; INLINE_ASCII_MAX];
+                for (dst, &u) in buf.iter_mut().zip(units.iter()) {
+                    *dst = u as u8;
+                }
+                Self::InlineAscii {
+                    len: units.len() as u8,
+                    buf,
+                }
+            } else {
+                let mut s = String::with_capacity(units.len());
+                for u in units {
+                    s.push(u as u8 as char);
+                }
+                Self::Ascii(s)
             }
-            Self::Ascii(s)
         } else {
             Self::Utf16(units)
         }
@@ -55,9 +104,9 @@ impl JsString {
     #[inline]
     pub fn from_code_unit(u: u16) -> Self {
         if u < 0x80 {
-            let mut s = String::with_capacity(1);
-            s.push(u as u8 as char);
-            Self::Ascii(s)
+            let mut buf = [0u8; INLINE_ASCII_MAX];
+            buf[0] = u as u8;
+            Self::InlineAscii { len: 1, buf }
         } else {
             Self::Utf16(vec![u])
         }
@@ -65,9 +114,9 @@ impl JsString {
 
     pub fn from_code_point(cp: u32) -> Self {
         if cp < 0x80 {
-            let mut s = String::with_capacity(1);
-            s.push(cp as u8 as char);
-            Self::Ascii(s)
+            let mut buf = [0u8; INLINE_ASCII_MAX];
+            buf[0] = cp as u8;
+            Self::InlineAscii { len: 1, buf }
         } else if cp <= 0xFFFF {
             Self::Utf16(vec![cp as u16])
         } else {
@@ -85,20 +134,35 @@ impl JsString {
 
     #[inline]
     pub fn is_ascii(&self) -> bool {
-        matches!(self, Self::Ascii(_))
+        matches!(self, Self::InlineAscii { .. } | Self::Ascii(_))
     }
 
     #[inline]
     pub fn utf16_len(&self) -> usize {
         match self {
+            Self::InlineAscii { len, .. } => usize::from(*len),
             Self::Ascii(s) => s.len(),
             Self::Utf16(u) => u.len(),
         }
     }
 
     #[inline]
+    pub fn as_ascii_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::InlineAscii { len, buf } => Some(&buf[..usize::from(*len)]),
+            Self::Ascii(s) => Some(s.as_bytes()),
+            Self::Utf16(_) => None,
+        }
+    }
+
+    #[inline]
     pub fn as_ascii_str(&self) -> Option<&str> {
         match self {
+            Self::InlineAscii { len, buf } => {
+                // SAFETY: Every `InlineAscii` constructor guarantees `len <= INLINE_ASCII_MAX`
+                // and every byte in `buf[..len]` is pure ASCII (`< 0x80`, valid UTF-8).
+                Some(unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) })
+            }
             Self::Ascii(s) => Some(s.as_str()),
             Self::Utf16(_) => None,
         }
@@ -107,6 +171,9 @@ impl JsString {
     #[inline]
     pub fn code_unit_at(&self, idx: usize) -> Option<u16> {
         match self {
+            Self::InlineAscii { len, buf } => {
+                buf[..usize::from(*len)].get(idx).map(|&b| u16::from(b))
+            }
             Self::Ascii(s) => s.as_bytes().get(idx).map(|&b| u16::from(b)),
             Self::Utf16(u) => u.get(idx).copied(),
         }
@@ -145,9 +212,12 @@ impl JsString {
         if s >= e {
             return Self::empty();
         }
-        match self {
-            Self::Ascii(st) => Self::Ascii(st[s..e].to_owned()),
-            Self::Utf16(u) => Self::from_utf16(u[s..e].to_vec()),
+        if let Some(bytes) = self.as_ascii_bytes() {
+            Self::from_ascii_bytes(&bytes[s..e])
+        } else if let Self::Utf16(u) = self {
+            Self::from_utf16(u[s..e].to_vec())
+        } else {
+            unreachable!()
         }
     }
 
@@ -156,8 +226,30 @@ impl JsString {
     #[inline]
     pub fn raw_header(&self) -> (usize, u32, u8) {
         match self {
+            Self::InlineAscii { len, buf } => (buf.as_ptr() as usize, u32::from(*len), 0),
             Self::Ascii(s) => (s.as_ptr() as usize, s.len() as u32, 0),
             Self::Utf16(u) => (u.as_ptr() as usize, u.len() as u32, 1),
+        }
+    }
+
+    /// Concatenates two pure-ASCII byte slices, keeping inline when `total <= INLINE_ASCII_MAX`.
+    #[inline]
+    fn concat_ascii_pair(a: &[u8], b: &[u8]) -> Self {
+        let total = a.len() + b.len();
+        if total <= INLINE_ASCII_MAX {
+            let mut buf = [0u8; INLINE_ASCII_MAX];
+            buf[..a.len()].copy_from_slice(a);
+            buf[a.len()..total].copy_from_slice(b);
+            Self::InlineAscii {
+                len: total as u8,
+                buf,
+            }
+        } else {
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(a);
+            out.extend_from_slice(b);
+            // SAFETY: both slices are guaranteed pure ASCII (`< 0x80`).
+            Self::Ascii(unsafe { String::from_utf8_unchecked(out) })
         }
     }
 
@@ -168,19 +260,15 @@ impl JsString {
         if rhs.is_empty() {
             return self.clone();
         }
-        match self {
-            Self::Ascii(a) => {
-                let mut out = String::with_capacity(a.len() + rhs.len());
-                out.push_str(a);
-                out.push_str(rhs);
-                Self::Ascii(out)
-            }
-            Self::Utf16(u) => {
-                let mut out = Vec::with_capacity(u.len() + rhs.len());
-                out.extend_from_slice(u);
-                out.extend(rhs.bytes().map(u16::from));
-                Self::Utf16(out)
-            }
+        if let Some(a) = self.as_ascii_bytes() {
+            Self::concat_ascii_pair(a, rhs.as_bytes())
+        } else if let Self::Utf16(u) = self {
+            let mut out = Vec::with_capacity(u.len() + rhs.len());
+            out.extend_from_slice(u);
+            out.extend(rhs.bytes().map(u16::from));
+            Self::Utf16(out)
+        } else {
+            unreachable!()
         }
     }
 
@@ -191,19 +279,15 @@ impl JsString {
         if lhs.is_empty() {
             return rhs.clone();
         }
-        match rhs {
-            Self::Ascii(b) => {
-                let mut out = String::with_capacity(lhs.len() + b.len());
-                out.push_str(lhs);
-                out.push_str(b);
-                Self::Ascii(out)
-            }
-            Self::Utf16(u) => {
-                let mut out = Vec::with_capacity(lhs.len() + u.len());
-                out.extend(lhs.bytes().map(u16::from));
-                out.extend_from_slice(u);
-                Self::Utf16(out)
-            }
+        if let Some(b) = rhs.as_ascii_bytes() {
+            Self::concat_ascii_pair(lhs.as_bytes(), b)
+        } else if let Self::Utf16(u) = rhs {
+            let mut out = Vec::with_capacity(lhs.len() + u.len());
+            out.extend(lhs.bytes().map(u16::from));
+            out.extend_from_slice(u);
+            Self::Utf16(out)
+        } else {
+            unreachable!()
         }
     }
 
@@ -214,41 +298,42 @@ impl JsString {
         if other.is_empty() {
             return self.clone();
         }
-        match (self, other) {
-            (Self::Ascii(a), Self::Ascii(b)) => {
-                let mut out = String::with_capacity(a.len() + b.len());
-                out.push_str(a);
-                out.push_str(b);
-                Self::Ascii(out)
-            }
-            _ => {
-                let mut out = Vec::with_capacity(self.utf16_len() + other.utf16_len());
-                self.push_units_to(&mut out);
-                other.push_units_to(&mut out);
-                Self::Utf16(out)
-            }
+        if let (Some(a), Some(b)) = (self.as_ascii_bytes(), other.as_ascii_bytes()) {
+            Self::concat_ascii_pair(a, b)
+        } else {
+            let mut out = Vec::with_capacity(self.utf16_len() + other.utf16_len());
+            self.push_units_to(&mut out);
+            other.push_units_to(&mut out);
+            Self::Utf16(out)
         }
     }
 
     #[inline]
     pub fn push_units_to(&self, out: &mut Vec<u16>) {
-        match self {
-            Self::Ascii(s) => out.extend(s.bytes().map(u16::from)),
-            Self::Utf16(u) => out.extend_from_slice(u),
+        if let Some(bytes) = self.as_ascii_bytes() {
+            out.extend(bytes.iter().map(|&b| u16::from(b)));
+        } else if let Self::Utf16(u) = self {
+            out.extend_from_slice(u);
         }
     }
 
     pub fn to_utf16_vec(&self) -> Vec<u16> {
-        match self {
-            Self::Ascii(s) => s.bytes().map(u16::from).collect(),
-            Self::Utf16(u) => u.clone(),
+        if let Some(bytes) = self.as_ascii_bytes() {
+            bytes.iter().map(|&b| u16::from(b)).collect()
+        } else if let Self::Utf16(u) = self {
+            u.clone()
+        } else {
+            unreachable!()
         }
     }
 
     pub fn to_rust_string_lossy(&self) -> String {
-        match self {
-            Self::Ascii(s) => s.clone(),
-            Self::Utf16(u) => String::from_utf16_lossy(u),
+        if let Some(s) = self.as_ascii_str() {
+            s.to_owned()
+        } else if let Self::Utf16(u) = self {
+            String::from_utf16_lossy(u)
+        } else {
+            unreachable!()
         }
     }
 
@@ -259,47 +344,46 @@ impl JsString {
     /// surrogates (`0xD800..=0xDFFF`) use their unique 3-byte CESU-8/WTF-8
     /// representation so every WTF-16 string maps bijectively without collisions.
     pub fn to_wtf8_bytes(&self) -> Vec<u8> {
-        match self {
-            Self::Ascii(s) => s.as_bytes().to_vec(),
-            Self::Utf16(u) => {
-                let mut out = Vec::with_capacity(u.len() * 2);
-                let mut i = 0;
-                while i < u.len() {
-                    let c = u[i];
-                    if (0xD800..=0xDBFF).contains(&c)
-                        && i + 1 < u.len()
-                        && (0xDC00..=0xDFFF).contains(&u[i + 1])
-                    {
-                        let cp = 0x1_0000
-                            + (((u32::from(c) - 0xD800) << 10) | (u32::from(u[i + 1]) - 0xDC00));
-                        let mut buf = [0u8; 4];
-                        if let Some(ch) = char::from_u32(cp) {
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                        i += 2;
-                    } else if c < 0x80 {
-                        out.push(c as u8);
-                        i += 1;
-                    } else if c < 0x800 {
-                        out.push(0xC0 | ((c >> 6) as u8));
-                        out.push(0x80 | ((c & 0x3F) as u8));
-                        i += 1;
-                    } else {
-                        out.push(0xE0 | ((c >> 12) as u8));
-                        out.push(0x80 | (((c >> 6) & 0x3F) as u8));
-                        out.push(0x80 | ((c & 0x3F) as u8));
-                        i += 1;
-                    }
+        if let Some(bytes) = self.as_ascii_bytes() {
+            return bytes.to_vec();
+        }
+        let Self::Utf16(u) = self else { unreachable!() };
+        let mut out = Vec::with_capacity(u.len() * 2);
+        let mut i = 0;
+        while i < u.len() {
+            let c = u[i];
+            if (0xD800..=0xDBFF).contains(&c)
+                && i + 1 < u.len()
+                && (0xDC00..=0xDFFF).contains(&u[i + 1])
+            {
+                let cp =
+                    0x1_0000 + (((u32::from(c) - 0xD800) << 10) | (u32::from(u[i + 1]) - 0xDC00));
+                let mut buf = [0u8; 4];
+                if let Some(ch) = char::from_u32(cp) {
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
-                out
+                i += 2;
+            } else if c < 0x80 {
+                out.push(c as u8);
+                i += 1;
+            } else if c < 0x800 {
+                out.push(0xC0 | ((c >> 6) as u8));
+                out.push(0x80 | ((c & 0x3F) as u8));
+                i += 1;
+            } else {
+                out.push(0xE0 | ((c >> 12) as u8));
+                out.push(0x80 | (((c >> 6) & 0x3F) as u8));
+                out.push(0x80 | ((c & 0x3F) as u8));
+                i += 1;
             }
         }
+        out
     }
 
     /// Decodes canonical WTF-8 bytes losslessly back into a [`JsString`].
     pub fn from_wtf8_bytes(bytes: &[u8]) -> Self {
         if bytes.is_ascii() {
-            return Self::Ascii(String::from_utf8(bytes.to_vec()).unwrap_or_default());
+            return Self::from_ascii_bytes(bytes);
         }
         let mut units = Vec::with_capacity(bytes.len());
         let mut i = 0;
@@ -353,8 +437,8 @@ impl JsString {
         if from > h_len || n_len > h_len - from {
             return None;
         }
-        if let (Self::Ascii(h), Self::Ascii(n)) = (self, needle) {
-            return h[from..].find(n.as_str()).map(|p| from + p);
+        if let (Some(h), Some(n)) = (self.as_ascii_str(), needle.as_ascii_str()) {
+            return h[from..].find(n).map(|p| from + p);
         }
         let end = h_len - n_len;
         let first = needle.code_unit_at(0).unwrap();
@@ -385,8 +469,8 @@ impl JsString {
         if n_len == 0 {
             return Some(start);
         }
-        if let (Self::Ascii(h), Self::Ascii(n)) = (self, needle) {
-            return h[..start + n_len].rfind(n.as_str());
+        if let (Some(h), Some(n)) = (self.as_ascii_str(), needle.as_ascii_str()) {
+            return h[..start + n_len].rfind(n);
         }
         let first = needle.code_unit_at(0).unwrap();
         for pos in (0..=start).rev() {
@@ -412,8 +496,8 @@ impl JsString {
         if pos > h_len || n_len > h_len - pos {
             return false;
         }
-        if let (Self::Ascii(h), Self::Ascii(n)) = (self, needle) {
-            return h.as_bytes()[pos..pos + n_len] == *n.as_bytes();
+        if let (Some(h), Some(n)) = (self.as_ascii_bytes(), needle.as_ascii_bytes()) {
+            return h[pos..pos + n_len] == *n;
         }
         for j in 0..n_len {
             if self.code_unit_at(pos + j) != needle.code_unit_at(j) {
@@ -436,18 +520,15 @@ impl JsString {
     #[inline]
     pub fn hash_fnv1a(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        match self {
-            Self::Ascii(s) => {
-                for &b in s.as_bytes() {
-                    h ^= u64::from(b);
-                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-                }
+        if let Some(bytes) = self.as_ascii_bytes() {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
-            Self::Utf16(u) => {
-                for &cu in u {
-                    h ^= u64::from(cu);
-                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-                }
+        } else if let Self::Utf16(u) = self {
+            for &cu in u {
+                h ^= u64::from(cu);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
         h
@@ -456,38 +537,37 @@ impl JsString {
     /// ES2019 well-formed `QuoteJSONString`: escapes control chars, quotes,
     /// backslashes, and unpaired UTF-16 surrogates (`\ud800`..`\udfff`).
     pub fn write_json_quoted(&self, out: &mut String) {
-        match self {
-            Self::Ascii(s) => write_json_quoted_ascii(s, out),
-            Self::Utf16(u) => {
-                out.push('"');
-                let mut i = 0;
-                while i < u.len() {
-                    let cu = u[i];
-                    if cu < 0x80 {
-                        write_json_ascii_byte(cu as u8, out);
-                        i += 1;
-                    } else if (0xD800..=0xDBFF).contains(&cu) {
-                        if i + 1 < u.len() && (0xDC00..=0xDFFF).contains(&u[i + 1]) {
-                            let cp = 0x1_0000
-                                + (((u32::from(cu) - 0xD800) << 10)
-                                    | (u32::from(u[i + 1]) - 0xDC00));
-                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                            i += 2;
-                        } else {
-                            write_json_u16_escape(cu, out);
-                            i += 1;
-                        }
-                    } else if (0xDC00..=0xDFFF).contains(&cu) {
-                        write_json_u16_escape(cu, out);
-                        i += 1;
-                    } else {
-                        out.push(char::from_u32(u32::from(cu)).unwrap_or('\u{FFFD}'));
-                        i += 1;
-                    }
+        if let Some(s) = self.as_ascii_str() {
+            write_json_quoted_ascii(s, out);
+            return;
+        }
+        let Self::Utf16(u) = self else { unreachable!() };
+        out.push('"');
+        let mut i = 0;
+        while i < u.len() {
+            let cu = u[i];
+            if cu < 0x80 {
+                write_json_ascii_byte(cu as u8, out);
+                i += 1;
+            } else if (0xD800..=0xDBFF).contains(&cu) {
+                if i + 1 < u.len() && (0xDC00..=0xDFFF).contains(&u[i + 1]) {
+                    let cp = 0x1_0000
+                        + (((u32::from(cu) - 0xD800) << 10) | (u32::from(u[i + 1]) - 0xDC00));
+                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    i += 2;
+                } else {
+                    write_json_u16_escape(cu, out);
+                    i += 1;
                 }
-                out.push('"');
+            } else if (0xDC00..=0xDFFF).contains(&cu) {
+                write_json_u16_escape(cu, out);
+                i += 1;
+            } else {
+                out.push(char::from_u32(u32::from(cu)).unwrap_or('\u{FFFD}'));
+                i += 1;
             }
         }
+        out.push('"');
     }
 }
 
@@ -540,13 +620,30 @@ impl PartialEq for JsString {
         if self.utf16_len() != other.utf16_len() {
             return false;
         }
-        match (self, other) {
-            (Self::Ascii(a), Self::Ascii(b)) => a == b,
-            (Self::Utf16(a), Self::Utf16(b)) => a == b,
-            (Self::Ascii(a), Self::Utf16(b)) | (Self::Utf16(b), Self::Ascii(a)) => a
-                .bytes()
-                .zip(b.iter().copied())
-                .all(|(x, y)| u16::from(x) == y),
+        match (self.as_ascii_bytes(), other.as_ascii_bytes()) {
+            (Some(a), Some(b)) => a == b,
+            (Some(a), None) => {
+                let Self::Utf16(b) = other else {
+                    unreachable!()
+                };
+                a.iter()
+                    .copied()
+                    .zip(b.iter().copied())
+                    .all(|(x, y)| u16::from(x) == y)
+            }
+            (None, Some(b)) => {
+                let Self::Utf16(a) = self else { unreachable!() };
+                a.iter()
+                    .copied()
+                    .zip(b.iter().copied())
+                    .all(|(x, y)| x == u16::from(y))
+            }
+            (None, None) => {
+                let (Self::Utf16(a), Self::Utf16(b)) = (self, other) else {
+                    unreachable!()
+                };
+                a == b
+            }
         }
     }
 }
@@ -555,17 +652,18 @@ impl Eq for JsString {}
 
 impl PartialEq<str> for JsString {
     fn eq(&self, other: &str) -> bool {
-        match self {
-            Self::Ascii(a) => a == other,
-            Self::Utf16(u) => {
-                let mut it = other.encode_utf16();
-                for &cu in u {
-                    if it.next() != Some(cu) {
-                        return false;
-                    }
+        if let Some(a) = self.as_ascii_str() {
+            a == other
+        } else if let Self::Utf16(u) = self {
+            let mut it = other.encode_utf16();
+            for &cu in u {
+                if it.next() != Some(cu) {
+                    return false;
                 }
-                it.next().is_none()
             }
+            it.next().is_none()
+        } else {
+            unreachable!()
         }
     }
 }
@@ -584,11 +682,13 @@ impl PartialOrd for JsString {
 
 impl Ord for JsString {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Ascii(a), Self::Ascii(b)) => a.as_bytes().cmp(b.as_bytes()),
-            (Self::Utf16(a), Self::Utf16(b)) => a.cmp(b),
-            (Self::Ascii(a), Self::Utf16(b)) => {
-                for (&x, &y) in a.as_bytes().iter().zip(b.iter()) {
+        match (self.as_ascii_bytes(), other.as_ascii_bytes()) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(a), None) => {
+                let Self::Utf16(b) = other else {
+                    unreachable!()
+                };
+                for (&x, &y) in a.iter().zip(b.iter()) {
                     let ord = u16::from(x).cmp(&y);
                     if ord != Ordering::Equal {
                         return ord;
@@ -596,14 +696,21 @@ impl Ord for JsString {
                 }
                 a.len().cmp(&b.len())
             }
-            (Self::Utf16(a), Self::Ascii(b)) => {
-                for (&x, &y) in a.iter().zip(b.as_bytes().iter()) {
+            (None, Some(b)) => {
+                let Self::Utf16(a) = self else { unreachable!() };
+                for (&x, &y) in a.iter().zip(b.iter()) {
                     let ord = x.cmp(&u16::from(y));
                     if ord != Ordering::Equal {
                         return ord;
                     }
                 }
                 a.len().cmp(&b.len())
+            }
+            (None, None) => {
+                let (Self::Utf16(a), Self::Utf16(b)) = (self, other) else {
+                    unreachable!()
+                };
+                a.cmp(b)
             }
         }
     }
@@ -612,19 +719,16 @@ impl Ord for JsString {
 impl std::hash::Hash for JsString {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Hash length + UTF-16 code units identically across Ascii and Utf16
+        // Hash length + UTF-16 code units identically across InlineAscii, Ascii, and Utf16
         // so `a == b => hash(a) == hash(b)` holds unconditionally.
         self.utf16_len().hash(state);
-        match self {
-            Self::Ascii(s) => {
-                for &b in s.as_bytes() {
-                    u16::from(b).hash(state);
-                }
+        if let Some(bytes) = self.as_ascii_bytes() {
+            for &b in bytes {
+                u16::from(b).hash(state);
             }
-            Self::Utf16(units) => {
-                for &u in units {
-                    u.hash(state);
-                }
+        } else if let Self::Utf16(units) = self {
+            for &u in units {
+                u.hash(state);
             }
         }
     }
@@ -641,5 +745,51 @@ impl From<&str> for JsString {
     #[inline]
     fn from(s: &str) -> Self {
         Self::from_str_slice(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INLINE_ASCII_MAX, JsString};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash_of(s: &JsString) -> u64 {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn inline_ascii_boundary_equality_ordering_and_hashing() {
+        let s30 = "a".repeat(INLINE_ASCII_MAX);
+        let s31 = "a".repeat(INLINE_ASCII_MAX + 1);
+        let inl = JsString::from_str_slice(&s30);
+        let heap = JsString::Ascii(s30.clone());
+        let u16s = JsString::Utf16(s30.bytes().map(u16::from).collect());
+        let long = JsString::from_str_slice(&s31);
+
+        assert!(matches!(inl, JsString::InlineAscii { len: 30, .. }));
+        assert!(matches!(long, JsString::Ascii(_)));
+        assert_eq!(inl, heap);
+        assert_eq!(inl, u16s);
+        assert_eq!(inl, s30.as_str());
+        assert_eq!(hash_of(&inl), hash_of(&heap));
+        assert_eq!(hash_of(&inl), hash_of(&u16s));
+        assert_eq!(inl.hash_fnv1a(), heap.hash_fnv1a());
+        assert_eq!(inl.hash_fnv1a(), u16s.hash_fnv1a());
+        assert!(inl < long);
+
+        let cat_inl = JsString::from_str_slice("sho-bench-").concat_ascii_str("255");
+        assert!(matches!(cat_inl, JsString::InlineAscii { len: 13, .. }));
+        assert_eq!(cat_inl.as_ascii_str(), Some("sho-bench-255"));
+        assert_eq!(cat_inl.slice_u16(4, 9).as_ascii_str(), Some("bench"));
+        assert_eq!(
+            cat_inl.index_of_u16(&JsString::from_str_slice("bench"), 0),
+            Some(4)
+        );
+        let cat_long = inl.concat_ascii_str("z");
+        assert!(matches!(cat_long, JsString::Ascii(_)));
+        assert_eq!(cat_long.utf16_len(), INLINE_ASCII_MAX + 1);
     }
 }

@@ -225,21 +225,27 @@ impl Runtime {
 
     pub fn to_js_string(&mut self, val: JsValue) -> JsResult<crate::js_string::JsString> {
         if let Some(i) = val.as_int() {
-            return Ok(crate::js_string::JsString::Ascii(i.to_string()));
+            let mut buf = [0u8; 24];
+            let s = fmt_i64_stack(i, &mut buf);
+            return Ok(crate::js_string::JsString::from_ascii_bytes(s.as_bytes()));
         }
         if val.is_f64() {
-            return Ok(crate::js_string::JsString::Ascii(format_number(
+            return Ok(crate::js_string::JsString::from_rust(format_number(
                 f64::from_bits(val.to_bits()),
             )));
         }
         match val.hi_tag() {
-            TAG_UNDEFINED => Ok(crate::js_string::JsString::Ascii("undefined".to_owned())),
-            TAG_NULL => Ok(crate::js_string::JsString::Ascii("null".to_owned())),
-            TAG_BOOL => Ok(crate::js_string::JsString::Ascii(
-                if val.lo_u32() != 0 { "true" } else { "false" }.to_owned(),
+            TAG_UNDEFINED => Ok(crate::js_string::JsString::from_ascii_bytes(b"undefined")),
+            TAG_NULL => Ok(crate::js_string::JsString::from_ascii_bytes(b"null")),
+            TAG_BOOL => Ok(crate::js_string::JsString::from_ascii_bytes(
+                if val.lo_u32() != 0 {
+                    b"true" as &[u8]
+                } else {
+                    b"false"
+                },
             )),
             TAG_STRING => Ok(self.heap.get_string(GcRef(val.lo_u32())).clone()),
-            TAG_BIGINT => Ok(crate::js_string::JsString::Ascii(
+            TAG_BIGINT => Ok(crate::js_string::JsString::from_rust(
                 self.heap
                     .get_bigint(GcRef(val.lo_u32()))
                     .to_radix_string(10),
@@ -252,7 +258,7 @@ impl Runtime {
                 let prim = self.to_primitive_hint(val, ToPrimitiveHint::String)?;
                 self.to_js_string(prim)
             }
-            _ => Ok(crate::js_string::JsString::Ascii("undefined".to_owned())),
+            _ => Ok(crate::js_string::JsString::from_ascii_bytes(b"undefined")),
         }
     }
 
