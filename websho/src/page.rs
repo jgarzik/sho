@@ -9,6 +9,7 @@
 //! `seccomp-bpf` allowlist) while carrying over only host-side
 //! origin-partitioned cookies, Web Storage, and console sinks.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use crate::compositor::{BG_TRANSPARENT, BG_WHITE, SCALE_ONE};
 use crate::cookies::CookieJar;
 use crate::http_client::{FetchRequest, HttpClient};
 use crate::json;
-use crate::renderer::RendererProcess;
+use crate::renderer::{BrokerCodeCache, RendererProcess};
 
 /// Maximum chained guest-initiated `location` navigations followed automatically.
 const MAX_GUEST_NAV_HOPS: usize = 5;
@@ -33,6 +34,10 @@ pub struct BrowserConfig {
     pub viewport_w: u32,
     pub viewport_h: u32,
     pub allow_file: bool,
+    /// Fail closed if Linux namespace/cgroup isolation cannot be entered.
+    pub strict_sandbox: bool,
+    /// Optional parent-delegated cgroup v2 directory (defaults to `WEBSHO_CGROUP_DIR`).
+    pub cgroup_dir: Option<PathBuf>,
     pub timeout_ms: u64,
     pub fuel: Option<u64>,
     pub workers: usize,
@@ -46,6 +51,10 @@ impl Default for BrowserConfig {
             viewport_w: 1280,
             viewport_h: 800,
             allow_file: false,
+            strict_sandbox: false,
+            cgroup_dir: std::env::var_os("WEBSHO_CGROUP_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             timeout_ms: 30_000,
             fuel: None,
             workers: 1,
@@ -101,6 +110,7 @@ pub struct BrowserPage {
     renderer: Option<RendererProcess>,
     broker: BrowserServiceBroker,
     broker_state: Arc<BrowserBrokerState>,
+    code_cache: Arc<BrokerCodeCache>,
     timeout: Duration,
     current_url: String,
 }
@@ -127,6 +137,7 @@ impl BrowserPage {
             renderer: None,
             broker,
             broker_state,
+            code_cache: Arc::new(BrokerCodeCache::default()),
             timeout,
             current_url: initial_url.clone(),
         };
@@ -143,7 +154,12 @@ impl BrowserPage {
         let _ = self.broker_state.take_pending_navigation();
         self.broker_state.set_active_url(initial_url.to_owned());
 
-        let mut proc = RendererProcess::spawn(self.config.fuel)?;
+        let mut proc = RendererProcess::spawn(
+            self.config.fuel,
+            self.config.strict_sandbox,
+            self.config.cgroup_dir.clone(),
+            Arc::clone(&self.code_cache),
+        )?;
 
         let vw_str = self.config.viewport_w.to_string();
         let vh_str = self.config.viewport_h.to_string();
@@ -165,13 +181,37 @@ impl BrowserPage {
     }
 
     /// Queries the jailed renderer child to verify `seccomp-bpf` blocks
-    /// `openat`, `socket`, and `fork` with `EPERM` and exposes zero host env.
+    /// `openat`, `socket`, `fork`, and `fcntl(F_DUPFD_CLOEXEC)` with `EPERM`,
+    /// disables `PR_SET_DUMPABLE`, enforces safe `rlimit`s, and uses sealed
+    /// `memfd` SPSC ring IPC.
     pub fn probe_renderer_sandbox(&mut self) -> Result<String, String> {
         let proc = self
             .renderer
             .as_mut()
             .ok_or_else(|| "browser page already closed".to_owned())?;
         proc.probe_sandbox(&mut self.broker, self.timeout)
+    }
+
+    /// Returns the active renderer child's startup confinement report.
+    pub fn renderer_sandbox_report(&self) -> Option<&str> {
+        self.renderer.as_ref().map(RendererProcess::sandbox_report)
+    }
+
+    /// Returns the parent-owned read-only [`BrokerCodeCache`] shared with
+    /// renderer children over `SCM_RIGHTS`.
+    pub fn broker_code_cache(&self) -> &Arc<BrokerCodeCache> {
+        &self.code_cache
+    }
+
+    /// Compiles and runs `wasm` inside the jailed renderer via the broker's
+    /// read-only `SharedCodeMemfd` cache over `SCM_RIGHTS` and verifies kernel
+    /// seal immutability.
+    pub fn probe_shared_code_cache(&mut self, wasm: &[u8]) -> Result<String, String> {
+        let proc = self
+            .renderer
+            .as_mut()
+            .ok_or_else(|| "browser page already closed".to_owned())?;
+        proc.probe_shared_code_cache(wasm, &mut self.broker, self.timeout)
     }
 
     /// Installs an optional real-time callback for guest `console.*` messages.
