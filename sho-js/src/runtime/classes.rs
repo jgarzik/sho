@@ -639,8 +639,22 @@ impl Runtime {
     }
 
     /// Snapshots script feedback, retained function ASTs, monomorphic own-data
-    /// property hints, and global callee slots for background JS-SSA Tier-2.
-    fn snapshot_ssa_tier2_job(&self, script_id: u32) -> SsaTier2Job {
+    /// property hints, pre-built literal shapes, and global callee slots for
+    /// background JS-SSA Tier-2.
+    fn snapshot_ssa_tier2_job(&mut self, script_id: u32) -> SsaTier2Job {
+        let Some(Some(script)) = self.scripts.get(script_id as usize) else {
+            return SsaTier2Job::default();
+        };
+        let target_asts: Vec<std::sync::Arc<crate::ast::FuncNode>> = script
+            .feedback
+            .func_asts
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let target_ast_refs: Vec<&crate::ast::FuncNode> =
+            target_asts.iter().map(|a| a.as_ref()).collect();
+        let shapes = self.build_literal_shape_catalog(&target_ast_refs);
         let Some(Some(script)) = self.scripts.get(script_id as usize) else {
             return SsaTier2Job::default();
         };
@@ -665,7 +679,7 @@ impl Runtime {
                 let hint = crate::jit_ssa::MonoPropHint {
                     shape: sid,
                     slot: e0.slot as u16,
-                    is_inline: slot_usize < crate::gc::INLINE_PROP_SLOTS,
+                    is_inline: shape.props.len() <= crate::gc::INLINE_PROP_SLOTS,
                     writable: prop.attrs.writable(),
                 };
                 mono_props
@@ -833,6 +847,7 @@ impl Runtime {
         SsaTier2Job {
             script_id,
             mono_props: resolved_props,
+            shapes,
             callees_by_name,
             callees_by_id,
             targets,
@@ -1740,6 +1755,7 @@ struct SsaTier2Target {
 struct SsaTier2Job {
     script_id: u32,
     mono_props: crate::fxhash::FxHashMap<String, crate::jit_ssa::MonoPropHint>,
+    shapes: crate::jit_ssa::LiteralShapeCatalog,
     callees_by_name: crate::fxhash::FxHashMap<String, crate::jit_ssa::CalleeTarget>,
     callees_by_id: crate::fxhash::FxHashMap<(u32, u32), crate::jit_ssa::CalleeTarget>,
     targets: Vec<SsaTier2Target>,
@@ -1756,6 +1772,7 @@ impl SsaTier2Job {
                 callees_by_name: &self.callees_by_name,
                 callees_by_id: &self.callees_by_id,
                 mono_props: &self.mono_props,
+                shapes: &self.shapes,
             };
             let Some(mut ssa) = crate::jit_ssa::build_ssa_func(&t.ast, &ctx) else {
                 continue;

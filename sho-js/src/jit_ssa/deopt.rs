@@ -221,6 +221,7 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
         let empty_callees = HashMap::default();
         let empty_by_id = HashMap::default();
         let empty_props = HashMap::default();
+        let shapes = rt.build_literal_shape_catalog(&[ast.as_ref()]);
         let ctx = crate::jit_ssa::BuildContext {
             script_id: meta.script_id,
             func_idx: meta.func_idx,
@@ -228,6 +229,7 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
             callees_by_name: &empty_callees,
             callees_by_id: &empty_by_id,
             mono_props: &empty_props,
+            shapes: &shapes,
         };
         if let Some(mut new_ssa) = crate::jit_ssa::build_ssa_func(ast, &ctx)
             && crate::jit_ssa::optimize_ssa_func(&mut new_ssa)
@@ -513,6 +515,7 @@ fn eval_ssa_op_general(
         | SsaOp::BoxI32(val)
         | SsaOp::BoxF64(val)
         | SsaOp::BoxBool(val)
+        | SsaOp::BoxObj(val)
         | SsaOp::I32ToU32(val)
         | SsaOp::U32ToI32(val) => Ok(get_v(rt, *val)),
         SsaOp::GuardShape { obj, .. }
@@ -524,6 +527,7 @@ fn eval_ssa_op_general(
         | SsaOp::GuardLoopBound { .. }
         | SsaOp::GuardFastMathValid { .. }
         | SsaOp::GuardFastTaValid { .. }
+        | SsaOp::GuardFastArrayValid { .. }
         | SsaOp::BoundsCheck { .. } => Ok(JsValue::TRUE),
         SsaOp::I32ToF64(v) => {
             let n = rt.to_number(get_v(rt, *v))?;
@@ -608,6 +612,13 @@ fn eval_ssa_op_general(
         SsaOp::F64Floor(a) => Ok(JsValue::from_number(rt.to_number(get_v(rt, *a))?.floor())),
         SsaOp::F64Ceil(a) => Ok(JsValue::from_number(rt.to_number(get_v(rt, *a))?.ceil())),
         SsaOp::F64Trunc(a) => Ok(JsValue::from_number(rt.to_number(get_v(rt, *a))?.trunc())),
+        SsaOp::F64Round(a) => {
+            let x = rt.to_number(get_v(rt, *a))?;
+            let f = x.floor();
+            let r = if x - f >= 0.5 { f + 1.0 } else { f };
+            let r = if r == 0.0 { 0.0f64.copysign(x) } else { r };
+            Ok(JsValue::from_number(r))
+        }
 
         SsaOp::I32Cmp { cc, lhs, rhs } | SsaOp::F64Cmp { cc, lhs, rhs } => {
             let a = get_v(rt, *lhs);
@@ -638,12 +649,44 @@ fn eval_ssa_op_general(
             prop_name,
             val,
             ..
+        }
+        | SsaOp::StoreObjPropTransition {
+            obj_ref,
+            prop_name,
+            val,
+            ..
         } => {
             let sym = rt.interner.intern(prop_name);
             let obj = get_v(rt, *obj_ref);
             let v = get_v(rt, *val);
             rt.set_property_sym(obj, sym, v, meta.is_strict)?;
             Ok(JsValue::TRUE)
+        }
+        SsaOp::AllocObj { shape, slots } => {
+            let vals: Vec<JsValue> = slots.iter().map(|&s| get_v(rt, s)).collect();
+            rt.maybe_gc_with_extra(&vals, &[]);
+            let mut obj = crate::gc::JsObject::new_ordinary(Some(rt.intrinsics.object_proto));
+            obj.shape = *shape;
+            obj.slots = crate::gc::PropSlots::from_vec(vals);
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        SsaOp::AllocArr { elems, .. } => {
+            let vals: Vec<JsValue> = elems.iter().map(|&e| get_v(rt, e)).collect();
+            rt.maybe_gc_with_extra(&vals, &[]);
+            let mut obj = crate::gc::JsObject::new_ordinary(Some(rt.intrinsics.array_proto));
+            let mut arr = crate::gc::JsArray::new();
+            for v in vals {
+                arr.push(v);
+            }
+            obj.kind = crate::gc::ObjectKind::Array(arr);
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        SsaOp::ArrayPush { arr_ref, val, .. } => {
+            let arr_v = get_v(rt, *arr_ref);
+            let elem_v = get_v(rt, *val);
+            let sym_push = rt.interner.intern("push");
+            let push_fn = rt.get_property_sym(arr_v, sym_push)?;
+            rt.call_value(push_fn, arr_v, &[elem_v])
         }
         SsaOp::LoadTaPtr { ta_ref } => Ok(get_v(rt, *ta_ref)),
         SsaOp::LoadArrPtr { arr_ref } => Ok(get_v(rt, *arr_ref)),

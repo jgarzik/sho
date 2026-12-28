@@ -2,11 +2,12 @@
 //! loop-carried variable discovery, `f64` widening hints, and inline budgeting.
 
 use crate::ast::{
-    AssignOp, AssignTarget, BinOp, CallArg, Expr, ForInit, FuncNode, MemberProp, Pattern, Stmt,
-    UnaryOp, VarKind,
+    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, Expr, ForInit, FuncNode, MemberProp,
+    ObjProp, Pattern, Stmt, UnaryOp, VarKind,
 };
 use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::{ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, TypedArrayKind};
+use crate::jit_ssa::agg::{MAX_SSA_ARR_LIT_ELEMS, extract_plain_obj_keys};
 use crate::jit_ssa::ir::SsaType;
 
 /// Iteratively verifies that `func` is SSA-eligible and has bounded AST depth
@@ -94,6 +95,27 @@ pub(crate) fn is_ssa_ast_retainable(func: &FuncNode, has_synthetic_class_ctx: bo
             }
             match expr {
                 Expr::Number(_) | Expr::Bool(_) | Expr::Null | Expr::This | Expr::Ident(_) => {}
+                Expr::Object(props) => {
+                    if extract_plain_obj_keys(props).is_none() {
+                        return false;
+                    }
+                    for p in props {
+                        if let ObjProp::Prop(_, val) = p {
+                            expr_stack.push((val, edepth + 1));
+                        }
+                    }
+                }
+                Expr::Array(elems) => {
+                    if elems.len() > MAX_SSA_ARR_LIT_ELEMS {
+                        return false;
+                    }
+                    for el in elems {
+                        match el {
+                            ArrayElem::Expr(e) => expr_stack.push((e, edepth + 1)),
+                            ArrayElem::Spread(_) | ArrayElem::Hole => return false,
+                        }
+                    }
+                }
                 Expr::Unary(_, a) => expr_stack.push((a, edepth + 1)),
                 Expr::Binary(_, l, r) => {
                     expr_stack.push((l, edepth + 1));
@@ -361,6 +383,20 @@ pub(super) fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_mutated_in_expr(p, out);
             }
         }
+        Expr::Object(props) => {
+            for p in props {
+                if let ObjProp::Prop(_, val) = p {
+                    collect_mutated_in_expr(val, out);
+                }
+            }
+        }
+        Expr::Array(elems) => {
+            for el in elems {
+                if let ArrayElem::Expr(e) | ArrayElem::Spread(e) = el {
+                    collect_mutated_in_expr(e, out);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -425,7 +461,7 @@ fn expr_contains_f64(expr: &Expr) -> bool {
             Expr::Member {
                 prop: MemberProp::Named(m),
                 ..
-            } if matches!(m.as_str(), "sqrt" | "abs" | "floor" | "ceil" | "trunc" | "min" | "max")
+            } if matches!(m.as_str(), "sqrt" | "abs" | "floor" | "ceil" | "trunc" | "round" | "min" | "max")
         ),
         _ => false,
     }
@@ -543,6 +579,20 @@ pub(super) fn ast_contains_this(stmts: &[Stmt]) -> bool {
                         expr_stack.push(ae);
                     }
                 }
+                Expr::Object(props) => {
+                    for p in props {
+                        if let ObjProp::Prop(_, val) = p {
+                            expr_stack.push(val);
+                        }
+                    }
+                }
+                Expr::Array(elems) => {
+                    for el in elems {
+                        if let ArrayElem::Expr(ae) | ArrayElem::Spread(ae) = el {
+                            expr_stack.push(ae);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -643,6 +693,20 @@ fn collect_direct_callees_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             collect_direct_callees_in_expr(obj, out);
             if let MemberProp::Computed(p) = prop {
                 collect_direct_callees_in_expr(p, out);
+            }
+        }
+        Expr::Object(props) => {
+            for p in props {
+                if let ObjProp::Prop(_, val) = p {
+                    collect_direct_callees_in_expr(val, out);
+                }
+            }
+        }
+        Expr::Array(elems) => {
+            for el in elems {
+                if let ArrayElem::Expr(e) | ArrayElem::Spread(e) = el {
+                    collect_direct_callees_in_expr(e, out);
+                }
             }
         }
         _ => {}

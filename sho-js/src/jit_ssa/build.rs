@@ -14,21 +14,16 @@ use crate::ast::{
     AssignOp, AssignTarget, BinOp, Expr, ForInit, FuncNode, MemberProp, Pattern, Stmt, UnaryOp,
     UpdateOp, VarKind,
 };
-use crate::feedback::{CallSiteFeedback, FunctionFeedback, TypeFeedback, deopt_reason};
+use crate::feedback::{FunctionFeedback, TypeFeedback, deopt_reason};
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{ARRAY_ELEM_BOXED, TypedArrayKind};
+use crate::jit_ssa::agg::LiteralShapeCatalog;
 use crate::jit_ssa::ast_scan::{
-    arr_elem_ssa_type, assign_to_binop, ast_contains_this, collect_mutated_in_expr,
-    collect_mutated_in_stmt, collect_var_decls, count_ast_nodes, is_ssa_eligible,
-    stmt_may_assign_f64, ta_elem_ssa_type, unify_ssa_types,
+    arr_elem_ssa_type, assign_to_binop, collect_mutated_in_expr, collect_mutated_in_stmt,
+    collect_var_decls, is_ssa_eligible, stmt_may_assign_f64, ta_elem_ssa_type, unify_ssa_types,
 };
 use crate::jit_ssa::ir::{BlockId, CmpOp, DeoptId, SsaFunc, SsaOp, SsaTerm, SsaType, ValId};
 use crate::value::{JsValue, ShapeId};
-
-/// Maximum AST statement/expression budget for a single speculatively inlined callee.
-const MAX_INLINE_NODES: usize = 120;
-/// Maximum nested speculative inline depth.
-const MAX_INLINE_DEPTH: usize = 4;
 
 /// Context supplied by the Tier-2 driver when building an [`SsaFunc`].
 pub struct BuildContext<'a> {
@@ -41,6 +36,8 @@ pub struct BuildContext<'a> {
     pub callees_by_id: &'a HashMap<(u32, u32), CalleeTarget>,
     /// Optional known monomorphic property layout keyed by property name (from `PropIc` snapshot).
     pub mono_props: &'a HashMap<String, MonoPropHint>,
+    /// Pre-built object literal shapes and shape transitions.
+    pub shapes: &'a LiteralShapeCatalog,
 }
 
 /// Target metadata for a candidate inlineable JS function.
@@ -68,21 +65,25 @@ pub struct MonoPropHint {
 }
 
 #[derive(Clone)]
-struct VarBinding {
-    val: ValId,
-    ty: SsaType,
+pub(super) struct VarBinding {
+    pub(super) val: ValId,
+    pub(super) ty: SsaType,
     /// When `Some`, this variable is known to hold a guarded `TypedArray` of `kind`.
-    ta_kind: Option<TypedArrayKind>,
+    pub(super) ta_kind: Option<TypedArrayKind>,
     /// When `Some`, this variable is known to hold a guarded dense `Array` of `elem_kind`.
-    arr_elem_kind: Option<u8>,
+    pub(super) arr_elem_kind: Option<u8>,
     /// When `Some`, this variable is known to hold an ordinary object of `ShapeId`.
-    obj_shape: Option<ShapeId>,
+    pub(super) obj_shape: Option<ShapeId>,
     /// Guarded `GcRef` `U32` value corresponding to `ta_kind` / `arr_elem_kind` / `obj_shape`.
-    guarded_ref: Option<ValId>,
+    pub(super) guarded_ref: Option<ValId>,
+    /// When `Some`, a dense boxed array whose elements were initialized with uniform `ShapeId`.
+    pub(super) elem_obj_shape: Option<ShapeId>,
+    /// Unchecked shape hint (e.g. from reading an element of a uniform-shape boxed array).
+    pub(super) hint_shape: Option<ShapeId>,
 }
 
 impl VarBinding {
-    fn plain(val: ValId, ty: SsaType) -> Self {
+    pub(super) fn plain(val: ValId, ty: SsaType) -> Self {
         Self {
             val,
             ty,
@@ -90,6 +91,8 @@ impl VarBinding {
             arr_elem_kind: None,
             obj_shape: None,
             guarded_ref: None,
+            elem_obj_shape: None,
+            hint_shape: None,
         }
     }
 }
@@ -107,11 +110,11 @@ struct LoopTargets {
     continue_incomings: Vec<(BlockId, Vec<ValId>)>,
 }
 
-struct InlineFrame {
-    return_bb: BlockId,
-    return_incomings: Vec<(BlockId, ValId, SsaType)>,
-    saved_vars: HashMap<String, VarBinding>,
-    saved_consts: HashSet<String>,
+pub(super) struct InlineFrame {
+    pub(super) return_bb: BlockId,
+    pub(super) return_incomings: Vec<(BlockId, ValId, SsaType)>,
+    pub(super) saved_vars: HashMap<String, VarBinding>,
+    pub(super) saved_consts: HashSet<String>,
 }
 
 enum EvalMemberProp<'a> {
@@ -144,6 +147,9 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
         loops: Vec::new(),
         inline_stack: Vec::new(),
         stmt_counter: 0,
+        has_fast_math_guard: false,
+        has_fast_ta_guard: false,
+        has_fast_array_guard: false,
     };
 
     // Bind formal parameters and speculatively unbox based on feedback.
@@ -210,6 +216,8 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
                 arr_elem_kind: None,
                 obj_shape: None,
                 guarded_ref: Some(ta_ref),
+                elem_obj_shape: None,
+                hint_shape: None,
             }
         } else if tf.is_always_dense_array()
             && let Some(elem_kind) = arr_hint
@@ -231,6 +239,8 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
                 arr_elem_kind: Some(elem_kind),
                 obj_shape: None,
                 guarded_ref: Some(arr_ref),
+                elem_obj_shape: None,
+                hint_shape: None,
             }
         } else {
             VarBinding::plain(raw_param, SsaType::Any)
@@ -258,55 +268,75 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
     Some(b.ssa)
 }
 
-struct Builder<'a> {
-    ssa: SsaFunc,
-    ctx: &'a BuildContext<'a>,
-    cur_bb: BlockId,
-    terminated: bool,
-    vars: HashMap<String, VarBinding>,
-    const_vars: HashSet<String>,
-    self_name: Option<String>,
+pub(super) struct Builder<'a> {
+    pub(super) ssa: SsaFunc,
+    pub(super) ctx: &'a BuildContext<'a>,
+    pub(super) cur_bb: BlockId,
+    pub(super) terminated: bool,
+    pub(super) vars: HashMap<String, VarBinding>,
+    pub(super) const_vars: HashSet<String>,
+    pub(super) self_name: Option<String>,
     is_strict: bool,
     loops: Vec<LoopTargets>,
-    inline_stack: Vec<InlineFrame>,
+    pub(super) inline_stack: Vec<InlineFrame>,
     stmt_counter: u32,
+    has_fast_math_guard: bool,
+    has_fast_ta_guard: bool,
+    has_fast_array_guard: bool,
 }
 
 impl<'a> Builder<'a> {
-    fn emit(&mut self, ty: SsaType, op: SsaOp) -> ValId {
+    pub(super) fn emit(&mut self, ty: SsaType, op: SsaOp) -> ValId {
         self.ssa.emit(self.cur_bb, ty, op)
     }
 
-    fn terminate(&mut self, term: SsaTerm) {
+    pub(super) fn terminate(&mut self, term: SsaTerm) {
         if !self.terminated {
             self.ssa.set_term(self.cur_bb, term);
             self.terminated = true;
         }
     }
 
-    fn switch_block(&mut self, bb: BlockId) {
+    pub(super) fn switch_block(&mut self, bb: BlockId) {
         self.cur_bb = bb;
         self.terminated = false;
     }
 
-    fn make_deopt(&mut self, reason: u32) -> DeoptId {
+    pub(super) fn make_deopt(&mut self, reason: u32) -> DeoptId {
         let mut locals: Vec<(String, ValId)> =
             self.vars.iter().map(|(k, v)| (k.clone(), v.val)).collect();
         locals.sort_by(|a, b| a.0.cmp(&b.0));
         self.ssa.add_deopt(reason, self.stmt_counter, locals)
     }
 
-    fn ensure_fast_math_guard(&mut self) {
-        let d = self.make_deopt(deopt_reason::CALLEE);
-        self.emit(SsaType::Bool, SsaOp::GuardFastMathValid { deopt: d });
+    pub(super) fn ensure_fast_math_guard(&mut self) {
+        if !self.has_fast_math_guard {
+            self.has_fast_math_guard = true;
+            let d = self.ssa.add_deopt(deopt_reason::CALLEE, 0, Vec::new());
+            self.ssa
+                .emit_entry_guard(SsaOp::GuardFastMathValid { deopt: d });
+        }
     }
 
     fn ensure_fast_ta_guard(&mut self) {
-        let d = self.make_deopt(deopt_reason::TYPED_ARRAY);
-        self.emit(SsaType::Bool, SsaOp::GuardFastTaValid { deopt: d });
+        if !self.has_fast_ta_guard {
+            self.has_fast_ta_guard = true;
+            let d = self.ssa.add_deopt(deopt_reason::TYPED_ARRAY, 0, Vec::new());
+            self.ssa
+                .emit_entry_guard(SsaOp::GuardFastTaValid { deopt: d });
+        }
     }
 
-    fn coerce_to(&mut self, val: ValId, from: SsaType, to: SsaType) -> Option<ValId> {
+    pub(super) fn ensure_fast_array_guard(&mut self) {
+        if !self.has_fast_array_guard {
+            self.has_fast_array_guard = true;
+            let d = self.ssa.add_deopt(deopt_reason::DENSE_ARRAY, 0, Vec::new());
+            self.ssa
+                .emit_entry_guard(SsaOp::GuardFastArrayValid { deopt: d });
+        }
+    }
+
+    pub(super) fn coerce_to(&mut self, val: ValId, from: SsaType, to: SsaType) -> Option<ValId> {
         if from == to {
             return Some(val);
         }
@@ -353,7 +383,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn coerce_i32_bitwise(&mut self, val: ValId, ty: SsaType) -> Option<ValId> {
+    pub(super) fn coerce_i32_bitwise(&mut self, val: ValId, ty: SsaType) -> Option<ValId> {
         match ty {
             SsaType::Int32 => Some(val),
             SsaType::Float64 => Some(self.emit(SsaType::Int32, SsaOp::F64ToI32Trunc(val))),
@@ -365,7 +395,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn lower_stmts(&mut self, stmts: &[Stmt]) -> Option<()> {
+    pub(super) fn lower_stmts(&mut self, stmts: &[Stmt]) -> Option<()> {
         for s in stmts {
             if self.terminated {
                 break;
@@ -885,7 +915,7 @@ impl<'a> Builder<'a> {
         None
     }
 
-    fn lower_expr_binding(&mut self, expr: &Expr) -> Option<VarBinding> {
+    pub(super) fn lower_expr_binding(&mut self, expr: &Expr) -> Option<VarBinding> {
         match expr {
             Expr::Number(n) => {
                 let i = *n as i32;
@@ -934,6 +964,8 @@ impl<'a> Builder<'a> {
                 }
                 last
             }
+            Expr::Object(props) => self.lower_object_lit(props),
+            Expr::Array(elems) => self.lower_array_lit(elems),
             Expr::Member {
                 obj,
                 prop,
@@ -1186,7 +1218,13 @@ impl<'a> Builder<'a> {
                     let rv = self.lower_expr_binding(value)?;
                     self.lower_binop_values(bin, cur, rv, None)?
                 };
-                self.lower_member_set_eval(&ob, &eval_prop, &rhs)?;
+                let new_shape = self.lower_member_set_eval(&ob, &eval_prop, &rhs)?;
+                if let Some(ns) = new_shape
+                    && let Expr::Ident(vname) = obj.as_ref()
+                    && let Some(vb) = self.vars.get_mut(vname)
+                {
+                    vb.obj_shape = Some(ns);
+                }
                 Some(rhs)
             }
             _ => None,
@@ -1373,12 +1411,31 @@ impl<'a> Builder<'a> {
                         return Some(VarBinding::plain(len_i32, SsaType::Int32));
                     }
                 }
-                // Monomorphic own property load guided by `PropSiteFeedback`.
-                let hint = self.ctx.mono_props.get(*pname)?;
-                if (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0 {
+                // Own property load: prefer known/hinted `ShapeId` from literal
+                // shape catalog, falling back to `PropSiteFeedback` `mono_props`.
+                let prop_info = ob
+                    .obj_shape
+                    .or(ob.hint_shape)
+                    .and_then(|sid| {
+                        self.ctx
+                            .shapes
+                            .shape_props
+                            .get(&sid)
+                            .and_then(|m| m.get(*pname))
+                            .map(|&(slot, is_inline, writable)| MonoPropHint {
+                                shape: sid,
+                                slot,
+                                is_inline,
+                                writable,
+                            })
+                    })
+                    .or_else(|| self.ctx.mono_props.get(*pname).copied())?;
+                if (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0
+                    && ob.obj_shape != Some(prop_info.shape)
+                {
                     return None;
                 }
-                let obj_ref = if ob.obj_shape == Some(hint.shape)
+                let obj_ref = if ob.obj_shape == Some(prop_info.shape)
                     && let Some(r) = ob.guarded_ref
                 {
                     r
@@ -1388,7 +1445,7 @@ impl<'a> Builder<'a> {
                         SsaType::ObjRef,
                         SsaOp::GuardShape {
                             obj: ob.val,
-                            shape: hint.shape,
+                            shape: prop_info.shape,
                             deopt: d,
                         },
                     )
@@ -1397,9 +1454,9 @@ impl<'a> Builder<'a> {
                     SsaType::Any,
                     SsaOp::LoadObjProp {
                         obj_ref,
-                        shape: hint.shape,
-                        slot: hint.slot,
-                        is_inline: hint.is_inline,
+                        shape: prop_info.shape,
+                        slot: prop_info.slot,
+                        is_inline: prop_info.is_inline,
                         prop_name: (*pname).to_owned(),
                     },
                 );
@@ -1472,7 +1529,9 @@ impl<'a> Builder<'a> {
                     } else {
                         v
                     };
-                    return Some(VarBinding::plain(out_v, elem_ty));
+                    let mut res = VarBinding::plain(out_v, elem_ty);
+                    res.hint_shape = ob.elem_obj_shape;
+                    return Some(res);
                 }
                 None
             }
@@ -1484,11 +1543,60 @@ impl<'a> Builder<'a> {
         ob: &VarBinding,
         prop: &EvalMemberProp<'_>,
         rhs: &VarBinding,
-    ) -> Option<()> {
+    ) -> Option<Option<ShapeId>> {
         match prop {
             EvalMemberProp::Named(pname) => {
-                let hint = self.ctx.mono_props.get(*pname)?;
-                if !hint.writable || (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0 {
+                // Shape-transition store (`obj.newProp = val`) on a known literal shape.
+                if let Some(sid) = ob.obj_shape
+                    && let Some(obj_ref) = ob.guarded_ref
+                    && !self
+                        .ctx
+                        .shapes
+                        .shape_props
+                        .get(&sid)
+                        .is_some_and(|m| m.contains_key(*pname))
+                    && let Some(&(to_shape, slot, to_inline)) = self
+                        .ctx
+                        .shapes
+                        .shape_transitions
+                        .get(&(sid, (*pname).to_owned()))
+                {
+                    let boxed = self.coerce_to(rhs.val, rhs.ty, SsaType::Any)?;
+                    self.emit(
+                        SsaType::Bool,
+                        SsaOp::StoreObjPropTransition {
+                            obj_ref,
+                            from_shape: sid,
+                            to_shape,
+                            slot,
+                            is_inline: to_inline,
+                            prop_name: (*pname).to_owned(),
+                            val: boxed,
+                        },
+                    );
+                    return Some(Some(to_shape));
+                }
+                let hint = ob
+                    .obj_shape
+                    .or(ob.hint_shape)
+                    .and_then(|sid| {
+                        self.ctx
+                            .shapes
+                            .shape_props
+                            .get(&sid)
+                            .and_then(|m| m.get(*pname))
+                            .map(|&(slot, is_inline, writable)| MonoPropHint {
+                                shape: sid,
+                                slot,
+                                is_inline,
+                                writable,
+                            })
+                    })
+                    .or_else(|| self.ctx.mono_props.get(*pname).copied())?;
+                if !hint.writable
+                    || ((self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0
+                        && ob.obj_shape != Some(hint.shape))
+                {
                     return None;
                 }
                 let obj_ref = if ob.obj_shape == Some(hint.shape)
@@ -1518,7 +1626,7 @@ impl<'a> Builder<'a> {
                         val: boxed,
                     },
                 );
-                Some(())
+                Some(None)
             }
             EvalMemberProp::Computed(ib) => {
                 if let Some(kind) = ob.ta_kind
@@ -1552,7 +1660,7 @@ impl<'a> Builder<'a> {
                             val: store_val,
                         },
                     );
-                    return Some(());
+                    return Some(None);
                 }
                 if let Some(elem_kind) = ob.arr_elem_kind
                     && let Some(arr_ref) = ob.guarded_ref
@@ -1603,291 +1711,10 @@ impl<'a> Builder<'a> {
                             val: store_val,
                         },
                     );
-                    return Some(());
+                    return Some(None);
                 }
                 None
             }
-        }
-    }
-
-    fn lower_call(&mut self, callee: &Expr, args: &[crate::ast::CallArg]) -> Option<VarBinding> {
-        let mut arg_exprs = Vec::with_capacity(args.len());
-        for a in args {
-            match a {
-                crate::ast::CallArg::Expr(e) => arg_exprs.push(e),
-                crate::ast::CallArg::Spread(_) => return None,
-            }
-        }
-
-        // 1. Intrinsic `Math.*` calls (`imul`, `sqrt`, `abs`, `floor`, `ceil`, `trunc`, `min`, `max`).
-        if let Expr::Member {
-            obj,
-            prop: MemberProp::Named(mname),
-            optional: false,
-        } = callee
-            && let Expr::Ident(oname) = obj.as_ref()
-            && oname == "Math"
-            && !self.vars.contains_key("Math")
-        {
-            return self.lower_math_call(mname, &arg_exprs);
-        }
-
-        // 2. Direct self-recursion or feedback-guided speculative inlining of named callees.
-        if let Expr::Ident(cname) = callee {
-            // Self-recursive direct fast call (preserves O(depth) code size, avoids infinite inline).
-            if self.self_name.as_deref() == Some(cname.as_str())
-                && self.inline_stack.is_empty()
-                && !self.vars.contains_key(cname)
-                && arg_exprs.len() == self.ssa.param_count as usize
-            {
-                let target = self
-                    .ctx
-                    .callees_by_id
-                    .get(&(self.ctx.script_id, self.ctx.func_idx))
-                    .or_else(|| self.ctx.callees_by_name.get(cname))?;
-                if !target.immutable_binding {
-                    let (global_obj_ref, proto_epoch, slot) = target.global_slot?;
-                    let d = self.make_deopt(deopt_reason::CALLEE);
-                    self.emit(
-                        SsaType::Bool,
-                        SsaOp::GuardGlobalCallee {
-                            global_obj_ref,
-                            proto_epoch,
-                            slot,
-                            expected_table_slot: target.table_slot,
-                            deopt: d,
-                        },
-                    );
-                }
-                let mut lowered = Vec::with_capacity(arg_exprs.len());
-                for ae in arg_exprs {
-                    let b = self.lower_expr_binding(ae)?;
-                    lowered.push(self.coerce_to(b.val, b.ty, SsaType::Any)?);
-                }
-                let ret = self.emit(SsaType::Any, SsaOp::CallSelfFast { args: lowered });
-                return Some(VarBinding::plain(ret, SsaType::Any));
-            }
-
-            // Speculative inlining of a monomorphic sibling / feedback callee.
-            if self.inline_stack.len() < MAX_INLINE_DEPTH
-                && let Some(target) = self.resolve_inline_callee(cname)
-                && is_ssa_eligible(&target.ast)
-                && !ast_contains_this(&target.ast.body)
-                && count_ast_nodes(&target.ast.body) <= MAX_INLINE_NODES
-                && target.ast.name.as_deref() != self.self_name.as_deref()
-            {
-                return self.inline_callee(cname, &target, &arg_exprs);
-            }
-        }
-        None
-    }
-
-    fn resolve_inline_callee(&self, cname: &str) -> Option<CalleeTarget> {
-        // When `cname` is a local variable/parameter, only resolve via monomorphic
-        // `CallSiteFeedback` (and always guard via `GuardCallee` in `inline_callee`).
-        if !self.vars.contains_key(cname)
-            && let Some(t) = self.ctx.callees_by_name.get(cname)
-        {
-            return Some(t.clone());
-        }
-        // Fallback: check monomorphic `CallSiteFeedback` entries for a matching target.
-        for fb in self.ctx.feedback.call_sites.values() {
-            if let CallSiteFeedback::Mono {
-                script_id,
-                func_idx,
-                ..
-            } = *fb
-                && let Some(t) = self.ctx.callees_by_id.get(&(script_id, func_idx))
-                && t.ast.name.as_deref() == Some(cname)
-            {
-                return Some(t.clone());
-            }
-        }
-        None
-    }
-
-    fn inline_callee(
-        &mut self,
-        cname: &str,
-        target: &CalleeTarget,
-        arg_exprs: &[&Expr],
-    ) -> Option<VarBinding> {
-        let mut evaluated_args = Vec::with_capacity(arg_exprs.len());
-        for ae in arg_exprs {
-            evaluated_args.push(self.lower_expr_binding(ae)?);
-        }
-
-        // Cross-function speculative inlining is ALWAYS guarded:
-        // - If `cname` is a local binding, guard its boxed `Any` value with `GuardCallee`.
-        // - Otherwise, guard the global slot with `GuardGlobalCallee` (or allow
-        //   `target.immutable_binding` only for pure unit tests with synthetic immutable callees).
-        if let Some(cb) = self.vars.get(cname).cloned() {
-            let boxed = self.coerce_to(cb.val, cb.ty, SsaType::Any)?;
-            let d = self.make_deopt(deopt_reason::CALLEE);
-            self.emit(
-                SsaType::Bool,
-                SsaOp::GuardCallee {
-                    callee: boxed,
-                    expected_table_slot: target.table_slot,
-                    deopt: d,
-                },
-            );
-        } else if !target.immutable_binding {
-            let (global_obj_ref, proto_epoch, slot) = target.global_slot?;
-            let d = self.make_deopt(deopt_reason::CALLEE);
-            self.emit(
-                SsaType::Bool,
-                SsaOp::GuardGlobalCallee {
-                    global_obj_ref,
-                    proto_epoch,
-                    slot,
-                    expected_table_slot: target.table_slot,
-                    deopt: d,
-                },
-            );
-        }
-
-        let return_bb = self.ssa.new_block(false);
-        let saved_vars = std::mem::take(&mut self.vars);
-        let saved_consts = std::mem::take(&mut self.const_vars);
-        self.inline_stack.push(InlineFrame {
-            return_bb,
-            return_incomings: Vec::new(),
-            saved_vars,
-            saved_consts,
-        });
-
-        // Bind callee parameters directly to caller's unboxed `VarBinding`s!
-        let undef = self.emit(SsaType::Any, SsaOp::ConstBits(JsValue::UNDEFINED.to_bits()));
-        for (i, pat) in target.ast.params.iter().enumerate() {
-            let Pattern::Ident(pname) = pat else {
-                let frame = self.inline_stack.pop().unwrap();
-                self.vars = frame.saved_vars;
-                self.const_vars = frame.saved_consts;
-                return None;
-            };
-            let binding = evaluated_args
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| VarBinding::plain(undef, SsaType::Any));
-            self.vars.insert(pname.clone(), binding);
-        }
-
-        let mut hoisted = HashSet::default();
-        collect_var_decls(&target.ast.body, &mut hoisted);
-        for vn in hoisted {
-            self.vars
-                .entry(vn)
-                .or_insert_with(|| VarBinding::plain(undef, SsaType::Any));
-        }
-
-        let res = self.lower_stmts(&target.ast.body);
-        if res.is_none() {
-            let frame = self.inline_stack.pop().unwrap();
-            self.vars = frame.saved_vars;
-            self.const_vars = frame.saved_consts;
-            return None;
-        }
-        if !self.terminated {
-            let from_bb = self.cur_bb;
-            self.inline_stack
-                .last_mut()
-                .unwrap()
-                .return_incomings
-                .push((from_bb, undef, SsaType::Any));
-            self.terminate(SsaTerm::Jump {
-                target: return_bb,
-                args: vec![undef],
-            });
-        }
-
-        let frame = self.inline_stack.pop().unwrap();
-        self.vars = frame.saved_vars;
-        self.const_vars = frame.saved_consts;
-        self.ssa.inlined_calls += 1;
-
-        let mut unified_ty: Option<SsaType> = None;
-        for &(_, _, ty) in &frame.return_incomings {
-            unified_ty = Some(unify_ssa_types(unified_ty, Some(ty)));
-        }
-        let ret_ty = unified_ty.unwrap_or(SsaType::Any);
-        for (from_bb, val, ty) in frame.return_incomings {
-            if ty != ret_ty {
-                self.switch_block(from_bb);
-                let coerced = self.coerce_to(val, ty, ret_ty)?;
-                self.ssa.set_term(
-                    from_bb,
-                    SsaTerm::Jump {
-                        target: return_bb,
-                        args: vec![coerced],
-                    },
-                );
-            }
-        }
-
-        self.switch_block(return_bb);
-        let ret_val = self.ssa.add_block_param(return_bb, ret_ty);
-        Some(VarBinding::plain(ret_val, ret_ty))
-    }
-
-    fn lower_math_call(&mut self, method: &str, args: &[&Expr]) -> Option<VarBinding> {
-        self.ensure_fast_math_guard();
-        match (method, args) {
-            ("imul", [a, b]) => {
-                let av = self.lower_expr_binding(a)?;
-                let bv = self.lower_expr_binding(b)?;
-                let ai = self.coerce_i32_bitwise(av.val, av.ty)?;
-                let bi = self.coerce_i32_bitwise(bv.val, bv.ty)?;
-                let r = self.emit(SsaType::Int32, SsaOp::I32Mul(ai, bi));
-                Some(VarBinding::plain(r, SsaType::Int32))
-            }
-            ("sqrt", [a]) => {
-                let av = self.lower_expr_binding(a)?;
-                let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
-                let r = self.emit(SsaType::Float64, SsaOp::F64Sqrt(af));
-                Some(VarBinding::plain(r, SsaType::Float64))
-            }
-            ("abs", [a]) => {
-                let av = self.lower_expr_binding(a)?;
-                let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
-                let r = self.emit(SsaType::Float64, SsaOp::F64Abs(af));
-                Some(VarBinding::plain(r, SsaType::Float64))
-            }
-            ("floor", [a]) => {
-                let av = self.lower_expr_binding(a)?;
-                let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
-                let r = self.emit(SsaType::Float64, SsaOp::F64Floor(af));
-                Some(VarBinding::plain(r, SsaType::Float64))
-            }
-            ("ceil", [a]) => {
-                let av = self.lower_expr_binding(a)?;
-                let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
-                let r = self.emit(SsaType::Float64, SsaOp::F64Ceil(af));
-                Some(VarBinding::plain(r, SsaType::Float64))
-            }
-            ("trunc", [a]) => {
-                let av = self.lower_expr_binding(a)?;
-                let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
-                let r = self.emit(SsaType::Float64, SsaOp::F64Trunc(af));
-                Some(VarBinding::plain(r, SsaType::Float64))
-            }
-            ("min", [a, b]) => {
-                let av = self.lower_expr_binding(a)?;
-                let bv = self.lower_expr_binding(b)?;
-                let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
-                let bf = self.coerce_to(bv.val, bv.ty, SsaType::Float64)?;
-                let r = self.emit(SsaType::Float64, SsaOp::F64Min(af, bf));
-                Some(VarBinding::plain(r, SsaType::Float64))
-            }
-            ("max", [a, b]) => {
-                let av = self.lower_expr_binding(a)?;
-                let bv = self.lower_expr_binding(b)?;
-                let af = self.coerce_to(av.val, av.ty, SsaType::Float64)?;
-                let bf = self.coerce_to(bv.val, bv.ty, SsaType::Float64)?;
-                let r = self.emit(SsaType::Float64, SsaOp::F64Max(af, bf));
-                Some(VarBinding::plain(r, SsaType::Float64))
-            }
-            _ => None,
         }
     }
 }

@@ -70,7 +70,9 @@ pub enum AliasClass {
     ArrayData,
     /// Dense JS `Array` header (`ptr`, `len`, `elem_kind`; mutated by push/pop/resize/calls).
     ArrayHeader,
-    /// Runtime global validity flags (`fast_math_valid`, `fast_ta_valid`),
+    /// Mutation of both dense JS `Array` header and element data (e.g. `ArrayPush`).
+    ArrayMut,
+    /// Runtime global validity flags (`fast_math_valid`, `fast_ta_valid`, `fast_array_proto`),
     /// mutated only by generic heap/prototype effects (`HeapAny`), never by
     /// element or own-property stores.
     RuntimeFlags,
@@ -108,6 +110,11 @@ impl AliasClass {
             | (Self::TypedArrayHeader, Self::TypedArrayHeader)
             | (Self::ArrayData, Self::ArrayData)
             | (Self::ArrayHeader, Self::ArrayHeader)
+            | (Self::ArrayMut, Self::ArrayMut)
+            | (Self::ArrayMut, Self::ArrayData)
+            | (Self::ArrayData, Self::ArrayMut)
+            | (Self::ArrayMut, Self::ArrayHeader)
+            | (Self::ArrayHeader, Self::ArrayMut)
             | (Self::RuntimeFlags, Self::RuntimeFlags) => true,
             _ => false,
         }
@@ -229,6 +236,9 @@ pub enum SsaOp {
     GuardFastTaValid {
         deopt: DeoptId,
     },
+    GuardFastArrayValid {
+        deopt: DeoptId,
+    },
     /// Deopts if a boxed `JsValue` loaded from `ARRAY_ELEM_BOXED` is `JsValue::EMPTY` (hole);
     /// returns `val` on fast path or falls back to `get_property_val(arr_ref, idx)` in deopt.
     GuardNotHole {
@@ -242,6 +252,8 @@ pub enum SsaOp {
     BoxI32(ValId),
     BoxF64(ValId),
     BoxBool(ValId),
+    /// Boxes a guarded `ObjRef` (`u32`) into a NaN-boxed `JsValue` (`TAG_OBJECT`).
+    BoxObj(ValId),
     I32ToF64(ValId),
     /// JavaScript `ToInt32` (`| 0`) truncation of `f64` -> `i32`.
     F64ToI32Trunc(ValId),
@@ -291,6 +303,7 @@ pub enum SsaOp {
     F64Floor(ValId),
     F64Ceil(ValId),
     F64Trunc(ValId),
+    F64Round(ValId),
 
     // --- Comparisons & boolean logic ---
     I32Cmp {
@@ -321,6 +334,32 @@ pub enum SsaOp {
         slot: u16,
         is_inline: bool,
         prop_name: String,
+        val: ValId,
+    },
+    /// Adds a new own data property to an object, advancing `from_shape` -> `to_shape`.
+    StoreObjPropTransition {
+        obj_ref: ValId,
+        from_shape: ShapeId,
+        to_shape: ShapeId,
+        slot: u16,
+        is_inline: bool,
+        prop_name: String,
+        val: ValId,
+    },
+    /// Allocates an ordinary JS object with pre-built `shape` and initial boxed `slots`.
+    AllocObj {
+        shape: ShapeId,
+        slots: Vec<ValId>,
+    },
+    /// Allocates a dense JS `Array` of `elem_kind` initialized with `elems`.
+    AllocArr {
+        elem_kind: u8,
+        elems: Vec<ValId>,
+    },
+    /// Single-element `Array.prototype.push(val)` on a guarded dense `Array`.
+    ArrayPush {
+        arr_ref: ValId,
+        elem_kind: u8,
         val: ValId,
     },
     LoadTaPtr {
@@ -387,14 +426,15 @@ impl SsaOp {
                 AliasClass::TypedArrayHeader
             }
             Self::LoadTaElem { .. } => AliasClass::TypedArrayData,
-            Self::LoadArrPtr { .. } | Self::LoadArrLen { .. } | Self::GuardDenseArray { .. } => {
-                AliasClass::ArrayHeader
-            }
+            Self::LoadArrPtr { .. }
+            | Self::LoadArrLen { .. }
+            | Self::GuardDenseArray { .. }
+            | Self::ArrayPush { .. } => AliasClass::ArrayHeader,
             Self::LoadArrElem { .. } => AliasClass::ArrayData,
-            Self::GuardShape { .. } => AliasClass::ObjShape,
-            Self::GuardFastMathValid { .. } | Self::GuardFastTaValid { .. } => {
-                AliasClass::RuntimeFlags
-            }
+            Self::GuardShape { .. } | Self::StoreObjPropTransition { .. } => AliasClass::ObjShape,
+            Self::GuardFastMathValid { .. }
+            | Self::GuardFastTaValid { .. }
+            | Self::GuardFastArrayValid { .. } => AliasClass::RuntimeFlags,
             Self::GuardGlobalCallee { slot, .. } => AliasClass::GlobalSlot { slot },
             Self::CallSelfFast { .. } => AliasClass::HeapAny,
             _ => AliasClass::None,
@@ -406,8 +446,10 @@ impl SsaOp {
     pub const fn write_alias(&self) -> AliasClass {
         match *self {
             Self::StoreObjProp { shape, slot, .. } => AliasClass::ObjProp { shape, slot },
+            Self::StoreObjPropTransition { .. } => AliasClass::ObjShape,
             Self::StoreTaElem { .. } => AliasClass::TypedArrayData,
             Self::StoreArrElem { .. } => AliasClass::ArrayData,
+            Self::ArrayPush { .. } => AliasClass::ArrayMut,
             Self::CallSelfFast { .. } => AliasClass::HeapAny,
             _ => AliasClass::None,
         }
@@ -431,12 +473,17 @@ impl SsaOp {
                 | Self::GuardLoopBound { .. }
                 | Self::GuardFastMathValid { .. }
                 | Self::GuardFastTaValid { .. }
+                | Self::GuardFastArrayValid { .. }
                 | Self::GuardNotHole { .. }
                 | Self::I32AddChecked { .. }
                 | Self::I32SubChecked { .. }
                 | Self::I32MulChecked { .. }
                 | Self::BoundsCheck { .. }
                 | Self::StoreObjProp { .. }
+                | Self::StoreObjPropTransition { .. }
+                | Self::AllocObj { .. }
+                | Self::AllocArr { .. }
+                | Self::ArrayPush { .. }
                 | Self::StoreTaElem { .. }
                 | Self::StoreArrElem { .. }
                 | Self::CallSelfFast { .. }
@@ -467,9 +514,11 @@ impl SsaOp {
                 | Self::GuardLoopBound { .. }
                 | Self::GuardFastMathValid { .. }
                 | Self::GuardFastTaValid { .. }
+                | Self::GuardFastArrayValid { .. }
                 | Self::BoxI32(_)
                 | Self::BoxF64(_)
                 | Self::BoxBool(_)
+                | Self::BoxObj(_)
                 | Self::I32ToF64(_)
                 | Self::F64ToI32Trunc(_)
                 | Self::I32ToU32(_)
@@ -497,6 +546,7 @@ impl SsaOp {
                 | Self::F64Floor(_)
                 | Self::F64Ceil(_)
                 | Self::F64Trunc(_)
+                | Self::F64Round(_)
                 | Self::I32Cmp { .. }
                 | Self::F64Cmp { .. }
                 | Self::F64IsTruthy(_)
@@ -521,6 +571,7 @@ impl SsaOp {
             | Self::BlockParam(_)
             | Self::GuardFastMathValid { .. }
             | Self::GuardFastTaValid { .. }
+            | Self::GuardFastArrayValid { .. }
             | Self::GuardGlobalCallee { .. }
             | Self::LoopTickCheck => {}
             Self::GuardInt32 { val, .. }
@@ -530,6 +581,7 @@ impl SsaOp {
             | Self::BoxI32(val)
             | Self::BoxF64(val)
             | Self::BoxBool(val)
+            | Self::BoxObj(val)
             | Self::I32ToF64(val)
             | Self::F64ToI32Trunc(val)
             | Self::I32ToU32(val)
@@ -541,6 +593,7 @@ impl SsaOp {
             | Self::F64Floor(val)
             | Self::F64Ceil(val)
             | Self::F64Trunc(val)
+            | Self::F64Round(val)
             | Self::F64IsTruthy(val)
             | Self::BoolNot(val)
             | Self::LoopTickCheckIv(val) => f(*val),
@@ -585,9 +638,22 @@ impl SsaOp {
                 f(*rhs);
             }
             Self::LoadObjProp { obj_ref, .. } => f(*obj_ref),
-            Self::StoreObjProp { obj_ref, val, .. } => {
+            Self::StoreObjProp { obj_ref, val, .. }
+            | Self::StoreObjPropTransition { obj_ref, val, .. }
+            | Self::ArrayPush {
+                arr_ref: obj_ref,
+                val,
+                ..
+            } => {
                 f(*obj_ref);
                 f(*val);
+            }
+            Self::AllocObj { slots: args, .. }
+            | Self::AllocArr { elems: args, .. }
+            | Self::CallSelfFast { args } => {
+                for &a in args {
+                    f(a);
+                }
             }
             Self::LoadTaPtr { ta_ref } | Self::LoadTaLen { ta_ref } => f(*ta_ref),
             Self::LoadArrPtr { arr_ref } | Self::LoadArrLen { arr_ref } => f(*arr_ref),
@@ -630,11 +696,6 @@ impl SsaOp {
                 f(*idx);
                 f(*val);
             }
-            Self::CallSelfFast { args } => {
-                for &a in args {
-                    f(a);
-                }
-            }
         }
     }
 
@@ -650,6 +711,7 @@ impl SsaOp {
             | Self::BlockParam(_)
             | Self::GuardFastMathValid { .. }
             | Self::GuardFastTaValid { .. }
+            | Self::GuardFastArrayValid { .. }
             | Self::GuardGlobalCallee { .. }
             | Self::LoopTickCheck => {}
             Self::GuardInt32 { val, .. }
@@ -659,6 +721,7 @@ impl SsaOp {
             | Self::BoxI32(val)
             | Self::BoxF64(val)
             | Self::BoxBool(val)
+            | Self::BoxObj(val)
             | Self::I32ToF64(val)
             | Self::F64ToI32Trunc(val)
             | Self::I32ToU32(val)
@@ -670,6 +733,7 @@ impl SsaOp {
             | Self::F64Floor(val)
             | Self::F64Ceil(val)
             | Self::F64Trunc(val)
+            | Self::F64Round(val)
             | Self::F64IsTruthy(val)
             | Self::BoolNot(val)
             | Self::LoopTickCheckIv(val) => *val = f(*val),
@@ -714,9 +778,22 @@ impl SsaOp {
                 *rhs = f(*rhs);
             }
             Self::LoadObjProp { obj_ref, .. } => *obj_ref = f(*obj_ref),
-            Self::StoreObjProp { obj_ref, val, .. } => {
+            Self::StoreObjProp { obj_ref, val, .. }
+            | Self::StoreObjPropTransition { obj_ref, val, .. }
+            | Self::ArrayPush {
+                arr_ref: obj_ref,
+                val,
+                ..
+            } => {
                 *obj_ref = f(*obj_ref);
                 *val = f(*val);
+            }
+            Self::AllocObj { slots: args, .. }
+            | Self::AllocArr { elems: args, .. }
+            | Self::CallSelfFast { args } => {
+                for a in args {
+                    *a = f(*a);
+                }
             }
             Self::LoadTaPtr { ta_ref } | Self::LoadTaLen { ta_ref } => *ta_ref = f(*ta_ref),
             Self::LoadArrPtr { arr_ref } | Self::LoadArrLen { arr_ref } => *arr_ref = f(*arr_ref),
@@ -758,11 +835,6 @@ impl SsaOp {
                 *ptr = f(*ptr);
                 *idx = f(*idx);
                 *val = f(*val);
-            }
-            Self::CallSelfFast { args } => {
-                for a in args {
-                    *a = f(*a);
-                }
             }
         }
     }
@@ -930,6 +1002,23 @@ impl SsaFunc {
         self.blocks[bb.0 as usize]
             .insts
             .push(SsaInst { id, ty, op });
+        id
+    }
+
+    /// Prepends a zero-operand pure-prefix runtime-flag guard to entry `bb0` so
+    /// it always executes before any heap side effect and restarts cleanly on
+    /// deopt even when the intrinsic/method call appears after a loop or store.
+    pub fn emit_entry_guard(&mut self, op: SsaOp) -> ValId {
+        let id = ValId(self.next_val);
+        self.next_val += 1;
+        self.blocks[0].insts.insert(
+            0,
+            SsaInst {
+                id,
+                ty: SsaType::Bool,
+                op,
+            },
+        );
         id
     }
 

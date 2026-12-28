@@ -13,13 +13,16 @@
 //! 4. `deopt`: pure-prefix entry restart, post-effect mid-function general-JS
 //!    SSA continuation, and native frame-pointer `user_stack_maps` GC walker.
 
+pub mod agg;
 mod ast_scan;
 pub mod build;
+mod build_calls;
 pub mod deopt;
 pub mod ir;
 pub mod lower;
 pub mod opt;
 
+pub use agg::LiteralShapeCatalog;
 pub(crate) use ast_scan::{collect_direct_callees_in_stmt, is_ssa_ast_retainable};
 pub use build::{BuildContext, CalleeTarget, MonoPropHint, build_ssa_func};
 pub use deopt::{
@@ -100,6 +103,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            shapes: &LiteralShapeCatalog::default(),
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -154,6 +158,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            shapes: &LiteralShapeCatalog::default(),
         };
 
         let mut ssa = build_ssa_func(&outer, &ctx).expect("build SSA with inlining");
@@ -219,6 +224,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            shapes: &LiteralShapeCatalog::default(),
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for TypedArray + mono prop");
@@ -309,6 +315,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            shapes: &LiteralShapeCatalog::default(),
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for dense Array");
@@ -367,6 +374,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            shapes: &LiteralShapeCatalog::default(),
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -448,6 +456,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            shapes: &LiteralShapeCatalog::default(),
         };
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
         optimize_ssa_func(&mut ssa);
@@ -1135,5 +1144,152 @@ mod tests {
         .expect("deopt after global rebind");
         let expected_rebound = 11i32.wrapping_mul(0x27d4_eb2d_u32 as i32).to_string();
         assert_eq!(rt.format_display(r2), expected_rebound);
+    }
+
+    #[test]
+    fn ssa_aggregates_array_push_math_round_and_sieve_bce_soundness() {
+        let mut rt = crate::runtime::Runtime::new();
+        rt.heap.gc_stress = true;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function makeAndMutate(n) {
+                const o = { a: 1, b: 2, c: 3 };
+                o.d = n;
+                o.e = n + 1;
+                let s = 0;
+                for (let i = 0; i < 8; i++) {
+                    o.a = i;
+                    s += o.a + o.b + o.c + o.d + o.e;
+                }
+                return s;
+            }
+            function makeBodies(steps) {
+                const bodies = [
+                    { x: 0.0, y: 0.0, z: 0.0, vx: 0.1, vy: 0.2, vz: 0.3, m: 1.0 },
+                    { x: 1.0, y: 2.0, z: 3.0, vx: -0.1, vy: 0.0, vz: 0.1, m: 2.0 },
+                ];
+                for (let s = 0; s < steps; s++) {
+                    for (let i = 0; i < 2; i++) {
+                        bodies[i].x += bodies[i].vx;
+                        bodies[i].y += bodies[i].vy;
+                    }
+                }
+                return Math.round((bodies[0].x + bodies[1].x) * 100);
+            }
+            function roundVal(x) {
+                return Math.round(x);
+            }
+            function sievePush(limit) {
+                const isPrime = [];
+                for (let i = 0; i <= limit; i++) isPrime.push(1);
+                isPrime[0] = 0;
+                isPrime[1] = 0;
+                for (let p = 2; p * p <= 100; p++) {
+                    if (isPrime[p] !== 0) {
+                        for (let m = p * p; m <= 100; m += p) {
+                            isPrime[m] = 0;
+                        }
+                    }
+                }
+                let count = 0;
+                for (let i = 2; i <= limit; i++) {
+                    if (isPrime[i] !== 0) count++;
+                }
+                return count;
+            }
+            for (let k = 0; k < 6; k++) {
+                makeAndMutate(5);
+                makeBodies(4);
+                roundVal(1.5);
+                sievePush(100);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        force_tier2_all(&mut rt);
+
+        let names: Vec<String> = rt
+            .ssa_tier2_metas
+            .values()
+            .map(|m| m.ssa_func.name.clone())
+            .collect();
+        for expected in ["makeAndMutate", "makeBodies", "roundVal", "sievePush"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "expected `{expected}` to compile to Tier-2 SSA, got: {names:?}"
+            );
+        }
+
+        // Verify exact execution under `gc_stress = true`.
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            "makeAndMutate(5) + '|' + makeBodies(4) + '|' + sievePush(100)",
+            false,
+        )
+        .expect("eval aggregates");
+        // sum_{i=0..8} (i + 2 + 3 + 5 + 6) = 28 + 8*16 = 156
+        // bodies[0].x = 0.4, bodies[1].x = 0.6 -> round(100) = 100
+        // primes <= 100 = 25
+        assert_eq!(rt.format_display(r), "156|100|25");
+
+        // Verify exact ECMA-262 Math.round edge cases including `-0.0` and `0.49999999999999994`.
+        let r_round = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            [
+                Object.is(roundVal(-0.0), -0),
+                Object.is(roundVal(-0.5), -0),
+                Object.is(roundVal(-0.2), -0),
+                Object.is(roundVal(0.0), 0),
+                roundVal(0.49999999999999994) === 0,
+                roundVal(0.5) === 1,
+                roundVal(-0.5000000000000001) === -1,
+                Number.isNaN(roundVal(NaN)),
+                roundVal(Infinity) === Infinity,
+                roundVal(-Infinity) === -Infinity,
+                roundVal(4503599627370497) === 4503599627370497
+            ].join(',')
+            "#,
+            false,
+        )
+        .expect("eval Math.round edge cases");
+        assert_eq!(
+            rt.format_display(r_round),
+            "true,true,true,true,true,true,true,true,true,true,true"
+        );
+
+        // Adversarial mid-function deopt #1: `sievePush(10)` triggers `GuardLoopBound(101, len=11)`
+        // after `AllocArr` + `ArrayPush`, resuming cleanly via general-JS SSA continuation.
+        let r_deopt1 = crate::compiler::eval_script_source(&mut rt, "sievePush(10)", false)
+            .expect("mid-deopt sievePush(10)");
+        assert_eq!(rt.format_display(r_deopt1), "4");
+
+        // Adversarial mid-function deopt #2: `makeAndMutate` with non-numeric argument forces
+        // mid-function `GuardNumber` deopt after `AllocObj` + `StoreObjPropTransition`.
+        let r_deopt2 = crate::compiler::eval_script_source(&mut rt, "makeAndMutate('x')", false)
+            .expect("mid-deopt makeAndMutate('x')");
+        assert_eq!(
+            rt.format_display(r_deopt2),
+            "05xx16xx17xx18xx19xx110xx111xx112xx1"
+        );
+
+        // Adversarial deopt #3: monkey-patching `Array.prototype.push` invalidates
+        // `GuardFastArrayValid` and executes the patched method.
+        let r_deopt3 = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            let pushCalls = 0;
+            const origPush = Array.prototype.push;
+            Array.prototype.push = function(v) { pushCalls++; return origPush.call(this, v); };
+            const c = sievePush(20);
+            Array.prototype.push = origPush;
+            c + '|' + pushCalls;
+            "#,
+            false,
+        )
+        .expect("Array.prototype.push deopt");
+        assert_eq!(rt.format_display(r_deopt3), "8|21");
     }
 }

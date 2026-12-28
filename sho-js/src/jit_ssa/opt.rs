@@ -143,7 +143,8 @@ pub fn optimize_ssa_func(func: &mut SsaFunc) -> bool {
         for inst in &b.insts {
             if let SsaOp::GuardGlobalCallee { deopt, .. }
             | SsaOp::GuardCallee { deopt, .. }
-            | SsaOp::GuardFastMathValid { deopt } = inst.op
+            | SsaOp::GuardFastMathValid { deopt }
+            | SsaOp::GuardFastArrayValid { deopt } = inst.op
                 && let Some(snap) = func.deopts.get(deopt.0 as usize)
                 && !snap.is_pure_prefix
             {
@@ -165,8 +166,10 @@ enum GuardKey {
     TaLen(ValId),
     ArrPtr(ValId),
     ArrLen(ValId),
+    ObjProp(ValId, ShapeId, u16),
     FastMath,
     FastTa,
+    FastArray,
     GlobalCallee(u32, u32, u16, u32),
 }
 
@@ -180,11 +183,23 @@ impl GuardKey {
 /// dominating guards, folding constant `i32`/`f64` ops, and rewriting uses.
 pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
     let dom = DomTree::compute(func);
-    let func_has_heap_any_write = func.blocks.iter().any(|b| {
-        b.insts
-            .iter()
-            .any(|i| i.op.write_alias() == AliasClass::HeapAny)
-    });
+    let mut func_has_heap_any_write = false;
+    let mut func_has_obj_shape_write = false;
+    let mut func_has_arr_mut_write = false;
+    let mut written_obj_props: HashSet<(ShapeId, u16)> = HashSet::default();
+    for b in &func.blocks {
+        for i in &b.insts {
+            match i.op.write_alias() {
+                AliasClass::HeapAny => func_has_heap_any_write = true,
+                AliasClass::ObjShape => func_has_obj_shape_write = true,
+                AliasClass::ArrayMut => func_has_arr_mut_write = true,
+                AliasClass::ObjProp { shape, slot } => {
+                    written_obj_props.insert((shape, slot));
+                }
+                _ => {}
+            }
+        }
+    }
 
     // Track defining op per ValId for box/unbox cancellation & constant folding.
     let mut defs: HashMap<ValId, (BlockId, SsaOp)> = HashMap::default();
@@ -206,11 +221,26 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
         let bb_idx = bb.0 as usize;
         let mut new_insts: Vec<SsaInst> = Vec::with_capacity(func.blocks[bb_idx].insts.len());
 
-        // If the function contains any `HeapAny` write (e.g. a call), only
-        // deduplicate heap-dependent guards within the same basic block before
-        // any `HeapAny` write.
+        // Restrict heap-dependent deduplication across blocks when writes exist.
         if func_has_heap_any_write {
             seen_guards.retain(|k, _| !k.is_heap_dependent());
+        } else {
+            if func_has_obj_shape_write {
+                seen_guards.retain(|k, _| {
+                    !matches!(
+                        k,
+                        GuardKey::Shape(..) | GuardKey::ObjProp(..) | GuardKey::GlobalCallee(..)
+                    )
+                });
+            }
+            if func_has_arr_mut_write {
+                seen_guards.retain(|k, _| !matches!(k, GuardKey::ArrPtr(_) | GuardKey::ArrLen(_)));
+            }
+            if !written_obj_props.is_empty() {
+                seen_guards.retain(|k, _| {
+                    !matches!(k, GuardKey::ObjProp(_, s, sl) if written_obj_props.contains(&(*s, *sl)))
+                });
+            }
         }
 
         let insts = std::mem::take(&mut func.blocks[bb_idx].insts);
@@ -237,6 +267,29 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                         inst.op = SsaOp::I32ToF64(inner);
                     }
                 }
+                SsaOp::GuardShape { obj, shape, .. } => {
+                    if !func_has_obj_shape_write
+                        && !func_has_heap_any_write
+                        && let Some((_, SsaOp::BoxObj(inner))) = defs.get(obj)
+                        && let Some((_, SsaOp::AllocObj { shape: alloc_s, .. })) = defs.get(inner)
+                        && alloc_s == shape
+                    {
+                        let inner = resolve(*inner, &replacements);
+                        replacements.insert(inst.id, inner);
+                        continue;
+                    }
+                }
+                SsaOp::GuardDenseArray { obj, elem_kind, .. } => {
+                    if !func_has_heap_any_write
+                        && let Some((_, SsaOp::BoxObj(inner))) = defs.get(obj)
+                        && let Some((_, SsaOp::AllocArr { elem_kind: ak, .. })) = defs.get(inner)
+                        && ak == elem_kind
+                    {
+                        let inner = resolve(*inner, &replacements);
+                        replacements.insert(inst.id, inner);
+                        continue;
+                    }
+                }
                 SsaOp::F64ToI32Trunc(val) => {
                     if let Some((_, SsaOp::I32ToF64(inner))) = defs.get(val) {
                         let inner = resolve(*inner, &replacements);
@@ -260,7 +313,7 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 _ => {}
             }
 
-            // 2. Deduplicate dominating identical guards (respecting `HeapAny` writes).
+            // 2. Deduplicate dominating identical guards and forward intra-block `ObjProp` loads.
             let guard_key = match inst.op {
                 SsaOp::GuardInt32 { val, .. } => Some(GuardKey::Int32(val)),
                 SsaOp::GuardNumber { val, .. } => Some(GuardKey::Number(val)),
@@ -273,8 +326,15 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 SsaOp::LoadTaLen { ta_ref } => Some(GuardKey::TaLen(ta_ref)),
                 SsaOp::LoadArrPtr { arr_ref } => Some(GuardKey::ArrPtr(arr_ref)),
                 SsaOp::LoadArrLen { arr_ref } => Some(GuardKey::ArrLen(arr_ref)),
+                SsaOp::LoadObjProp {
+                    obj_ref,
+                    shape,
+                    slot,
+                    ..
+                } => Some(GuardKey::ObjProp(obj_ref, shape, slot)),
                 SsaOp::GuardFastMathValid { .. } => Some(GuardKey::FastMath),
                 SsaOp::GuardFastTaValid { .. } => Some(GuardKey::FastTa),
+                SsaOp::GuardFastArrayValid { .. } => Some(GuardKey::FastArray),
                 SsaOp::GuardGlobalCallee {
                     global_obj_ref,
                     proto_epoch,
@@ -290,8 +350,20 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 _ => None,
             };
             if let Some(gk) = guard_key {
+                let block_only = match gk {
+                    GuardKey::ObjProp(_, s, sl) => {
+                        func_has_heap_any_write
+                            || func_has_obj_shape_write
+                            || written_obj_props.contains(&(s, sl))
+                    }
+                    GuardKey::ArrPtr(_) | GuardKey::ArrLen(_) => {
+                        func_has_heap_any_write || func_has_arr_mut_write
+                    }
+                    GuardKey::Shape(..) => func_has_heap_any_write || func_has_obj_shape_write,
+                    _ => gk.is_heap_dependent() && func_has_heap_any_write,
+                };
                 let can_dedup = seen_guards.get(&gk).is_some_and(|&(def_bb, _)| {
-                    if gk.is_heap_dependent() && func_has_heap_any_write {
+                    if block_only {
                         def_bb == bb
                     } else {
                         dom.dominates(def_bb, bb)
@@ -304,11 +376,40 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 }
                 seen_guards.insert(gk, (bb, inst.id));
             }
-            let wa = inst.op.write_alias();
-            if wa == AliasClass::HeapAny {
-                seen_guards.retain(|k, _| !k.is_heap_dependent());
-            } else if matches!(wa, AliasClass::ObjProp { .. } | AliasClass::ObjShape) {
-                seen_guards.retain(|k, _| !matches!(k, GuardKey::GlobalCallee(..)));
+            match &inst.op {
+                SsaOp::StoreObjProp {
+                    obj_ref,
+                    shape,
+                    slot,
+                    val,
+                    ..
+                } => {
+                    let (or, s, sl, v) = (*obj_ref, *shape, *slot, *val);
+                    seen_guards.retain(|k, _| {
+                        !matches!(k, GuardKey::GlobalCallee(..))
+                            && !matches!(k, GuardKey::ObjProp(_, ks, ksl) if *ks == s && *ksl == sl)
+                    });
+                    // Store-to-load forwarding for immediate reloads of the same object & slot.
+                    seen_guards.insert(GuardKey::ObjProp(or, s, sl), (bb, v));
+                }
+                SsaOp::StoreObjPropTransition { .. } => {
+                    seen_guards.retain(|k, _| {
+                        !matches!(
+                            k,
+                            GuardKey::Shape(..)
+                                | GuardKey::ObjProp(..)
+                                | GuardKey::GlobalCallee(..)
+                        )
+                    });
+                }
+                SsaOp::ArrayPush { .. } => {
+                    seen_guards
+                        .retain(|k, _| !matches!(k, GuardKey::ArrPtr(_) | GuardKey::ArrLen(_)));
+                }
+                _ if inst.op.write_alias() == AliasClass::HeapAny => {
+                    seen_guards.retain(|k, _| !k.is_heap_dependent());
+                }
+                _ => {}
             }
 
             // 3. Constant folding for unboxed i32 and f64 operations.
@@ -665,6 +766,7 @@ fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::GuardLoopBound { deopt, .. }
         | SsaOp::GuardFastMathValid { deopt }
         | SsaOp::GuardFastTaValid { deopt }
+        | SsaOp::GuardFastArrayValid { deopt }
         | SsaOp::GuardNotHole { deopt, .. }
         | SsaOp::I32AddChecked { deopt, .. }
         | SsaOp::I32SubChecked { deopt, .. }
@@ -907,7 +1009,10 @@ pub fn opt_licm(func: &mut SsaFunc) {
 /// single `GuardLoopBound` check into the preheader).
 pub fn opt_bce(func: &mut SsaFunc) {
     let dom = DomTree::compute(func);
-    let loops = find_natural_loops(func, &dom);
+    let mut loops = find_natural_loops(func, &dom);
+    // Process outermost loops first so outer induction variables populate
+    // `proven_nonneg_ivs` / `proven_pos_ivs` for inner loops (`j = i + 1`, `m = p * p`).
+    loops.sort_by_key(|lp| (std::cmp::Reverse(lp.blocks.len()), lp.header.0));
 
     // Map ValId -> SsaOp for quick structural inspection.
     let mut defs: HashMap<ValId, SsaOp> = HashMap::default();
@@ -916,6 +1021,10 @@ pub fn opt_bce(func: &mut SsaFunc) {
             defs.insert(inst.id, inst.op.clone());
         }
     }
+
+    let mut proven_nonneg_ivs: HashSet<ValId> = HashSet::default();
+    let mut proven_pos_ivs: HashSet<ValId> = HashSet::default();
+    let mut proven_max_bound: HashMap<ValId, i32> = HashMap::default();
 
     for lp in loops {
         let header_blk = &func.blocks[lp.header.0 as usize];
@@ -932,15 +1041,28 @@ pub fn opt_bce(func: &mut SsaFunc) {
             continue;
         }
 
-        // Check header branch condition: `I32Cmp { cc: Lt, lhs: iv_val, rhs: limit }`.
-        let Some(SsaOp::I32Cmp {
-            cc: CmpOp::Lt,
-            lhs: iv_val,
-            rhs: limit_val,
-        }) = defs.get(&cond).cloned()
-        else {
-            continue;
+        // Check header branch condition:
+        // - Direct counted loop: `I32Cmp { cc: Lt | Le, lhs: iv_val, rhs: limit }`
+        // - Quadratic-bound loop (`for (let p = 2; p * p <= N; p++)`):
+        //   `I32Cmp { cc: Lt | Le, lhs: I32MulChecked { lhs: p, rhs: p }, rhs: ConstI32(lim >= 0) }`
+        let (cmp_cc, iv_val, limit_val, is_square_bound) = match defs.get(&cond).cloned() {
+            Some(SsaOp::I32Cmp {
+                cc: cc @ (CmpOp::Lt | CmpOp::Le),
+                lhs,
+                rhs,
+            }) => {
+                if let Some(SsaOp::I32MulChecked { lhs: a, rhs: b, .. }) = defs.get(&lhs)
+                    && a == b
+                    && matches!(defs.get(&rhs), Some(SsaOp::ConstI32(lim)) if *lim >= 0)
+                {
+                    (cc, *a, rhs, true)
+                } else {
+                    (cc, lhs, rhs, false)
+                }
+            }
+            _ => continue,
         };
+        let is_le = cmp_cc == CmpOp::Le;
 
         // Locate `iv_val` among `header` block parameters (must be `Int32`).
         let Some(p_idx) = header_blk
@@ -951,7 +1073,10 @@ pub fn opt_bce(func: &mut SsaFunc) {
             continue;
         };
 
-        // Verify initial value from preheader is `ConstI32(c >= 0)`.
+        // Verify initial value from preheader is provably `>= 0`:
+        // - `ConstI32(c >= 0)`, OR
+        // - `outer_iv + ConstI32(k >= 0)` (e.g. `j = i + 1`), OR
+        // - `outer_iv * outer_iv` (e.g. `m = p * p`).
         let init_val = match &func.blocks[lp.preheader.0 as usize].term {
             SsaTerm::Jump { args, .. } => args.get(p_idx).copied(),
             _ => None,
@@ -959,12 +1084,39 @@ pub fn opt_bce(func: &mut SsaFunc) {
         let Some(init_val) = init_val else {
             continue;
         };
-        let Some(&SsaOp::ConstI32(init_const)) = defs.get(&init_val) else {
-            continue;
+        let (init_const_opt, init_is_pos) = match defs.get(&init_val) {
+            Some(&SsaOp::ConstI32(c)) if c >= 0 => (Some(c), c > 0),
+            Some(SsaOp::I32Add(a, b))
+            | Some(SsaOp::I32AddNoOvf(a, b))
+            | Some(SsaOp::I32AddChecked { lhs: a, rhs: b, .. }) => {
+                let ok_ab = proven_nonneg_ivs.contains(a)
+                    && matches!(defs.get(b), Some(SsaOp::ConstI32(k)) if *k >= 0);
+                let ok_ba = proven_nonneg_ivs.contains(b)
+                    && matches!(defs.get(a), Some(SsaOp::ConstI32(k)) if *k >= 0);
+                if ok_ab || ok_ba {
+                    let k = if ok_ab {
+                        match defs.get(b) {
+                            Some(SsaOp::ConstI32(k)) => *k,
+                            _ => 0,
+                        }
+                    } else {
+                        match defs.get(a) {
+                            Some(SsaOp::ConstI32(k)) => *k,
+                            _ => 0,
+                        }
+                    };
+                    (None, k > 0)
+                } else {
+                    continue;
+                }
+            }
+            Some(SsaOp::I32Mul(a, b)) | Some(SsaOp::I32MulChecked { lhs: a, rhs: b, .. })
+                if a == b && proven_nonneg_ivs.contains(a) =>
+            {
+                (None, proven_pos_ivs.contains(a))
+            }
+            _ => continue,
         };
-        if init_const < 0 {
-            continue;
-        }
 
         // Collect all ValIds defined inside the loop.
         let mut defined_in_loop: HashSet<ValId> = HashSet::default();
@@ -981,10 +1133,12 @@ pub fn opt_bce(func: &mut SsaFunc) {
             continue;
         }
 
-        // Verify every back-edge into `header` passes `iv_val + 1` (possibly via
-        // a trivial forwarding block param in `cont_bb`!).
+        // Verify every back-edge into `header` passes `iv_val + step` where
+        // `step` is `ConstI32(1)` or a loop-invariant proven-positive value.
         let mut checked_inc_id: Option<ValId> = None;
         let mut step_inc_id: Option<ValId> = None;
+        let mut var_step_val: Option<ValId> = None;
+        let mut is_unit_step = true;
         let mut step_ok = !lp.tails.is_empty();
         for &tail in &lp.tails {
             let back_val = match &func.blocks[tail.0 as usize].term {
@@ -1010,7 +1164,6 @@ pub fn opt_bce(func: &mut SsaFunc) {
                 step_ok = false;
                 break;
             };
-            // Resolve through single-step `cont_bb` block param if `cont_bb` forwards `iv_val`.
             let is_iv_alias = |v: ValId| -> bool {
                 if v == iv_val {
                     return true;
@@ -1053,6 +1206,11 @@ pub fn opt_bce(func: &mut SsaFunc) {
                 false
             };
             let is_one = |v: ValId| matches!(defs.get(&v), Some(SsaOp::ConstI32(1)));
+            let is_pos_inv = |v: ValId| {
+                !defined_in_loop.contains(&v)
+                    && (proven_pos_ivs.contains(&v)
+                        || matches!(defs.get(&v), Some(SsaOp::ConstI32(c)) if *c > 0))
+            };
             match defs.get(&bv) {
                 Some(SsaOp::I32Add(a, b)) | Some(SsaOp::I32AddNoOvf(a, b))
                     if (is_iv_alias(*a) && is_one(*b)) || (is_iv_alias(*b) && is_one(*a)) =>
@@ -1066,6 +1224,14 @@ pub fn opt_bce(func: &mut SsaFunc) {
                     checked_inc_id = Some(bv);
                     step_inc_id = Some(bv);
                 }
+                Some(SsaOp::I32AddChecked { lhs, rhs, .. })
+                    if (is_iv_alias(*lhs) && is_pos_inv(*rhs))
+                        || (is_iv_alias(*rhs) && is_pos_inv(*lhs)) =>
+                {
+                    checked_inc_id = Some(bv);
+                    var_step_val = Some(if is_iv_alias(*lhs) { *rhs } else { *lhs });
+                    is_unit_step = false;
+                }
                 _ => {
                     step_ok = false;
                     break;
@@ -1076,14 +1242,50 @@ pub fn opt_bce(func: &mut SsaFunc) {
             continue;
         }
 
-        // Proved `0 <= iv_val < limit_val` throughout `body_bb`-dominated loop blocks!
-        // 1. Downgrade `I32AddChecked(iv, 1)` to `I32AddNoOvf(iv, 1)` (unchecked in
-        //    Cranelift, exact `op_add` in mid-function deopt), and replace stack-counter
-        //    `LoopTickCheck` with register-only `LoopTickCheckIv(next_iv)` (so `iv == 0`
-        //    does not spuriously trigger `js_rt_loop_check` on iteration 0!). If the
-        //    loop is provably bounded to `< 4096` iterations (`0 <= init < limit <= 4095`),
-        //    `(next_iv & 4095) == 0` can never fire, so elide the check entirely.
-        if let Some(inc_id) = checked_inc_id {
+        // Proved `0 <= iv_val < limit_val` (or `<= limit_val` when `is_le`, or
+        // `iv_val <= isqrt(limit_val)` when `is_square_bound`)!
+        proven_nonneg_ivs.insert(iv_val);
+        if init_is_pos {
+            proven_pos_ivs.insert(iv_val);
+        }
+        let max_iv_const = match defs.get(&limit_val) {
+            Some(SsaOp::ConstI32(lim)) if *lim >= 0 => {
+                if is_square_bound {
+                    Some((*lim as f64).sqrt() as i32)
+                } else if is_le {
+                    Some(*lim)
+                } else {
+                    Some(lim.saturating_sub(1))
+                }
+            }
+            _ => None,
+        };
+        if let Some(m) = max_iv_const {
+            proven_max_bound.insert(iv_val, m);
+        }
+
+        // 1. Downgrade `I32AddChecked(iv, step)` to `I32AddNoOvf` whenever
+        //    `iv + step` provably fits in `i32`, and upgrade/elide `LoopTickCheck`.
+        let unit_inc_safe = is_unit_step
+            && (is_square_bound
+                || !is_le
+                || matches!(defs.get(&limit_val), Some(SsaOp::ConstI32(c)) if *c < i32::MAX));
+        let var_inc_safe = !is_unit_step
+            && max_iv_const.is_some_and(|m| {
+                let step_max = var_step_val.and_then(|sv| {
+                    proven_max_bound
+                        .get(&sv)
+                        .copied()
+                        .or_else(|| match defs.get(&sv) {
+                            Some(SsaOp::ConstI32(c)) if *c > 0 => Some(*c),
+                            _ => None,
+                        })
+                });
+                step_max.is_some_and(|sm| i64::from(m) + i64::from(sm) <= i64::from(i32::MAX))
+            });
+        if (unit_inc_safe || var_inc_safe)
+            && let Some(inc_id) = checked_inc_id
+        {
             for &bb in &lp.blocks {
                 for inst in &mut func.blocks[bb.0 as usize].insts {
                     if inst.id == inc_id
@@ -1095,32 +1297,51 @@ pub fn opt_bce(func: &mut SsaFunc) {
                 }
             }
         }
-        let short_const_loop = matches!(
-            defs.get(&limit_val),
-            Some(SsaOp::ConstI32(lim)) if *lim > init_const && *lim < 4096
-        );
-        let check_iv = step_inc_id.unwrap_or(iv_val);
-        for &tail in &lp.tails {
-            if short_const_loop {
-                func.blocks[tail.0 as usize].insts.retain(|inst| {
-                    !matches!(inst.op, SsaOp::LoopTickCheck | SsaOp::LoopTickCheckIv(_))
-                });
-            } else {
-                for inst in &mut func.blocks[tail.0 as usize].insts {
-                    if matches!(inst.op, SsaOp::LoopTickCheck) {
-                        inst.op = SsaOp::LoopTickCheckIv(check_iv);
+        let short_const_loop = unit_inc_safe && max_iv_const.is_some_and(|m| m < 4095);
+        if unit_inc_safe {
+            let check_iv = step_inc_id.unwrap_or(iv_val);
+            for &tail in &lp.tails {
+                if short_const_loop {
+                    func.blocks[tail.0 as usize].insts.retain(|inst| {
+                        !matches!(inst.op, SsaOp::LoopTickCheck | SsaOp::LoopTickCheckIv(_))
+                    });
+                } else {
+                    for inst in &mut func.blocks[tail.0 as usize].insts {
+                        if matches!(inst.op, SsaOp::LoopTickCheck) {
+                            inst.op = SsaOp::LoopTickCheckIv(check_iv);
+                        }
                     }
                 }
             }
         }
 
-        // Check if `limit_val` is directly `U32ToI32(limit_len_u32)`, or a constant > init_const.
-        let limit_exact_len_u32 = match defs.get(&limit_val) {
-            Some(SsaOp::U32ToI32(u)) => Some(*u),
-            _ => None,
+        let excl_limit_opt = if is_square_bound {
+            max_iv_const
+                .filter(|&m| m < i32::MAX)
+                .map(|m| func.emit(lp.preheader, SsaType::Int32, SsaOp::ConstI32(m + 1)))
+        } else if !is_le {
+            Some(limit_val)
+        } else if let Some(SsaOp::ConstI32(lim)) = defs.get(&limit_val)
+            && *lim >= 0
+            && *lim < i32::MAX
+        {
+            Some(func.emit(lp.preheader, SsaType::Int32, SsaOp::ConstI32(*lim + 1)))
+        } else {
+            None
         };
-        let guaranteed_non_empty =
-            matches!(defs.get(&limit_val), Some(SsaOp::ConstI32(c)) if *c > init_const);
+        let limit_exact_len_u32 = if !is_le && !is_square_bound {
+            match defs.get(&limit_val) {
+                Some(SsaOp::U32ToI32(u)) => Some(*u),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let guaranteed_non_empty = !is_le
+            && !is_square_bound
+            && init_const_opt.is_some_and(
+                |ic| matches!(defs.get(&limit_val), Some(SsaOp::ConstI32(c)) if *c > ic),
+            );
 
         // 2. Eliminate `GuardGeZeroI32(iv_val)` and `BoundsCheck(I32ToU32(iv_val | base+iv_val), len)`
         //    in blocks of `lp` dominated by `body_bb` (only hoisting preheader guards from
@@ -1241,14 +1462,16 @@ pub fn opt_bce(func: &mut SsaFunc) {
                         }
                         // Only hoist `GuardLoopBound` for unconditional accesses (dominating
                         // all tails) so conditional `if (i < len) a[i]` never spuriously deopts.
-                        if lp.tails.iter().all(|&t| dom.dominates(bb, t)) {
+                        if lp.tails.iter().all(|&t| dom.dominates(bb, t))
+                            && let Some(excl_lim) = excl_limit_opt
+                        {
                             if hoisted_bounds.insert(len) {
                                 let d = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
                                 func.emit(
                                     lp.preheader,
                                     SsaType::Bool,
                                     SsaOp::GuardLoopBound {
-                                        limit_i32: limit_val,
+                                        limit_i32: excl_lim,
                                         len_u32: len,
                                         deopt: d,
                                     },

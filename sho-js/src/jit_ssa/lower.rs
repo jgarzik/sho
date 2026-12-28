@@ -23,7 +23,7 @@ use shoken::jit::cranelift_codegen::binemit::Reloc;
 use shoken::jit::cranelift_codegen::control::ControlPlane;
 use shoken::jit::cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use shoken::jit::cranelift_codegen::ir::immediates::Ieee64;
-use shoken::jit::cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
+use shoken::jit::cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use shoken::jit::cranelift_codegen::ir::{
     AbiParam, AliasRegionData, Block, BlockArg, ExtFuncData, ExternalName, FuncRef, InstBuilder,
     MemFlagsData, Signature, StackSlot, StackSlotData, StackSlotKind, Type, UserExternalName,
@@ -35,21 +35,23 @@ use shoken::jit::{CodeArena, CodeOffset, x86_64_v3_speed_isa};
 
 use crate::fxhash::FxHashMap as HashMap;
 use crate::gc::{
-    ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, OBJ_KIND_ARRAY, OBJ_KIND_TYPED_ARRAY,
-    OBJ_OFF_ARRAY_ELEM_KIND, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_FN_TABLE_SLOT,
-    OBJ_OFF_FROZEN_ELEMENTS, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_IS_PROTO,
-    OBJ_OFF_KIND_TAG, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE,
-    OBJ_OFF_SLOTS_LEN, OBJ_OFF_TA_DATA_PTR, OBJ_OFF_TA_KIND, OBJ_OFF_TA_LIVE_LEN, OBJ_SLOT_SHIFT,
-    RT_OFF_CALL_DEPTH, RT_OFF_FAST_MATH_VALID, RT_OFF_FAST_TA_VALID, RT_OFF_GLOBAL_OBJ,
-    RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_SHADOW_PTR, RT_OFF_SSA_EXIT_FRAME,
-    TypedArrayKind,
+    ARRAY_ELEM_BOXED, OBJ_KIND_ARRAY, OBJ_KIND_TYPED_ARRAY, OBJ_OFF_ARRAY_ELEM_KIND,
+    OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_FN_TABLE_SLOT, OBJ_OFF_FROZEN_ELEMENTS,
+    OBJ_OFF_FUNC_TAG, OBJ_OFF_IS_PROTO, OBJ_OFF_KIND_TAG, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR,
+    OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN, OBJ_OFF_TA_DATA_PTR, OBJ_OFF_TA_KIND,
+    OBJ_OFF_TA_LIVE_LEN, RT_OFF_CALL_DEPTH, RT_OFF_FAST_ARRAY_PROTO, RT_OFF_FAST_MATH_VALID,
+    RT_OFF_FAST_TA_VALID, RT_OFF_GLOBAL_OBJ, RT_OFF_PROTO_EPOCH, RT_OFF_SHADOW_PTR,
+    RT_OFF_SSA_EXIT_FRAME,
+};
+use crate::jit_ssa::agg::{
+    self, box_for_deopt, emit_box_f64, emit_gc_write_barrier, emit_js_f64_to_i32,
+    emit_load_arr_elem, emit_load_ta_elem, emit_obj_ptr, emit_store_arr_elem, emit_store_ta_elem,
 };
 use crate::jit_ssa::deopt::SsaStackMapEntry;
 use crate::jit_ssa::ir::{CmpOp, DeoptId, SsaFunc, SsaOp, SsaTerm, SsaType, ValId};
 use crate::rt_abi::RtFn;
 use crate::value::{
-    TAG_OBJECT, V_BOOL_FALSE, V_CANON_NAN, V_EMPTY, V_GC_LO, V_GC_RANGE, V_I32_LO, V_INT_BIAS,
-    V_INT_LO, V_TAG_BASE, V_UNDEFINED,
+    TAG_OBJECT, V_BOOL_FALSE, V_EMPTY, V_I32_LO, V_INT_BIAS, V_INT_LO, V_TAG_BASE, V_UNDEFINED,
 };
 
 /// Maximum recursion depth for direct Tier-2 SSA `CallSelfFast` calls.
@@ -86,6 +88,7 @@ struct AliasFlags {
     ta_data: MemFlagsData,
     arr_header: MemFlagsData,
     arr_data: MemFlagsData,
+    obj_props: HashMap<u16, MemFlagsData>,
 }
 
 impl AliasFlags {
@@ -110,15 +113,18 @@ impl AliasFlags {
             ta_data,
             arr_header,
             arr_data,
+            obj_props: HashMap::default(),
         }
     }
 
-    fn obj_prop(fb: &mut FunctionBuilder<'_>, slot: u16) -> MemFlagsData {
-        let ar = fb.func.dfg.alias_regions.insert(AliasRegionData {
-            user_id: 1000 + u32::from(slot),
-            description: Cow::Borrowed("obj_prop"),
-        });
-        MemFlagsData::trusted().with_alias_region(Some(ar))
+    fn obj_prop(&mut self, fb: &mut FunctionBuilder<'_>, slot: u16) -> MemFlagsData {
+        *self.obj_props.entry(slot).or_insert_with(|| {
+            let ar = fb.func.dfg.alias_regions.insert(AliasRegionData {
+                user_id: 1000 + u32::from(slot),
+                description: Cow::Borrowed("obj_prop"),
+            });
+            MemFlagsData::trusted().with_alias_region(Some(ar))
+        })
     }
 }
 
@@ -128,8 +134,12 @@ const FN_TRAMP_DEOPT_ENTRY: u32 = 1;
 const FN_TRAMP_DEOPT_MID: u32 = 2;
 const FN_TRAMP_BARRIER: u32 = 3;
 const FN_TRAMP_OVERFLOW: u32 = 4;
-const FN_SSA_FAST: u32 = 5;
-const FN_SSA_STD: u32 = 6;
+const FN_TRAMP_ALLOC_OBJ: u32 = 5;
+const FN_TRAMP_ALLOC_ARR: u32 = 6;
+const FN_TRAMP_ARR_PUSH: u32 = 7;
+const FN_TRAMP_OBJ_TRANS: u32 = 8;
+const FN_SSA_FAST: u32 = 9;
+const FN_SSA_STD: u32 = 10;
 
 struct PendingReloc {
     site_off: usize,
@@ -155,7 +165,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
     let mut ctrl = ControlPlane::default();
 
     let mut code = Vec::with_capacity(4096);
-    let mut func_offsets = [0usize; 7];
+    let mut func_offsets = [0usize; 11];
     let mut relocs: Vec<PendingReloc> = Vec::new();
     let mut got_relocs: Vec<(usize, i64, u16)> = Vec::new();
     let mut got_rt_fns: Vec<u16> = Vec::new();
@@ -303,7 +313,77 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
     );
     emit_compiled(FN_TRAMP_OVERFLOW, &mut ctx, false)?;
 
-    // 5: Inner fast-ABI JS-SSA function body (with `user_stack_maps`!).
+    // Optional aggregate trampolines emitted only when referenced by `func`.
+    let has_alloc_obj = func.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, SsaOp::AllocObj { .. }))
+    });
+    let has_alloc_arr = func.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, SsaOp::AllocArr { .. }))
+    });
+    let has_arr_push = func.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, SsaOp::ArrayPush { .. }))
+    });
+    let has_obj_trans = func.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, SsaOp::StoreObjPropTransition { .. }))
+    });
+    if has_alloc_obj {
+        build_rt_trampoline(
+            &mut ctx,
+            &mut fb_ctx,
+            FN_TRAMP_ALLOC_OBJ,
+            RtFn::SsaAllocObj,
+            &[I64, I32, I64, I32],
+            Some(I32),
+            fcfg,
+        );
+        emit_compiled(FN_TRAMP_ALLOC_OBJ, &mut ctx, false)?;
+    }
+    if has_alloc_arr {
+        build_rt_trampoline(
+            &mut ctx,
+            &mut fb_ctx,
+            FN_TRAMP_ALLOC_ARR,
+            RtFn::SsaAllocArr,
+            &[I64, I32, I64, I32],
+            Some(I32),
+            fcfg,
+        );
+        emit_compiled(FN_TRAMP_ALLOC_ARR, &mut ctx, false)?;
+    }
+    if has_arr_push {
+        build_rt_trampoline(
+            &mut ctx,
+            &mut fb_ctx,
+            FN_TRAMP_ARR_PUSH,
+            RtFn::SsaArrayPush,
+            &[I64, I32, I32, I64],
+            Some(I32),
+            fcfg,
+        );
+        emit_compiled(FN_TRAMP_ARR_PUSH, &mut ctx, false)?;
+    }
+    if has_obj_trans {
+        build_rt_trampoline(
+            &mut ctx,
+            &mut fb_ctx,
+            FN_TRAMP_OBJ_TRANS,
+            RtFn::SsaObjSetTransition,
+            &[I64, I32, I32, I32, I64],
+            Some(I32),
+            fcfg,
+        );
+        emit_compiled(FN_TRAMP_OBJ_TRANS, &mut ctx, false)?;
+    }
+
+    // 9: Inner fast-ABI JS-SSA function body (with `user_stack_maps`!).
     build_ssa_fast_body(func, compile_id, &mut ctx, &mut fb_ctx, fcfg)?;
     emit_compiled(FN_SSA_FAST, &mut ctx, true)?;
 
@@ -609,7 +689,7 @@ fn build_ssa_fast_body(
     ctx.func.name = UserFuncName::user(0, FN_SSA_FAST);
 
     let mut fb = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-    let flags = AliasFlags::new(&mut fb);
+    let mut flags = AliasFlags::new(&mut fb);
 
     let tramp_loop = import_local_fn(&mut fb, FN_TRAMP_LOOP, &[I64], Some(I32));
     let tramp_deopt_entry = import_local_fn(
@@ -626,6 +706,44 @@ fn build_ssa_fast_body(
     );
     let tramp_barrier = import_local_fn(&mut fb, FN_TRAMP_BARRIER, &[I64, I32], None);
     let tramp_overflow = import_local_fn(&mut fb, FN_TRAMP_OVERFLOW, &[I64], None);
+    let tramp_alloc_obj = import_local_fn(
+        &mut fb,
+        FN_TRAMP_ALLOC_OBJ,
+        &[I64, I32, I64, I32],
+        Some(I32),
+    );
+    let tramp_alloc_arr = import_local_fn(
+        &mut fb,
+        FN_TRAMP_ALLOC_ARR,
+        &[I64, I32, I64, I32],
+        Some(I32),
+    );
+    let tramp_arr_push =
+        import_local_fn(&mut fb, FN_TRAMP_ARR_PUSH, &[I64, I32, I32, I64], Some(I32));
+    let tramp_obj_trans = import_local_fn(
+        &mut fb,
+        FN_TRAMP_OBJ_TRANS,
+        &[I64, I32, I32, I32, I64],
+        Some(I32),
+    );
+
+    // Precompute statically non-GC values (`BoxI32`, `BoxF64`, `BoxBool`, non-GC
+    // `ConstBits`) so property/array stores skip the GC write barrier safely.
+    let mut non_gc_vals: crate::fxhash::FxHashSet<ValId> = crate::fxhash::FxHashSet::default();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            let is_non_gc = match inst.op {
+                SsaOp::BoxI32(_) | SsaOp::BoxF64(_) | SsaOp::BoxBool(_) => true,
+                SsaOp::ConstBits(bits) => crate::value::JsValue::from_bits(bits)
+                    .as_gc_root()
+                    .is_none(),
+                _ => false,
+            };
+            if is_non_gc {
+                non_gc_vals.insert(inst.id);
+            }
+        }
+    }
 
     let mut self_param_tys = Vec::with_capacity(3 + func.param_count as usize);
     self_param_tys.push(I64);
@@ -788,6 +906,8 @@ fn build_ssa_fast_body(
                     let int_bb = fb.create_block();
                     let join_bb = fb.create_block();
                     fb.append_block_param(join_bb, F64);
+                    fb.set_cold_block(check_int_bb);
+                    fb.set_cold_block(int_bb);
                     fb.ins().brif(is_f64, f64_bb, &[], check_int_bb, &[]);
 
                     fb.switch_to_block(f64_bb);
@@ -966,7 +1086,7 @@ fn build_ssa_fast_body(
                     let inline_ptr = fb.ins().iadd_imm_s(g_ptr, i64::from(OBJ_OFF_SLOTS_INLINE));
                     let is_heap = fb.ins().icmp_imm_s(IntCC::NotEqual, heap_ptr, 0);
                     let base = fb.ins().select(is_heap, heap_ptr, inline_ptr);
-                    let pmf = AliasFlags::obj_prop(&mut fb, *slot);
+                    let pmf = flags.obj_prop(&mut fb, *slot);
                     let val = fb.ins().load(I64, pmf, base, i32::from(*slot) * 8);
                     let hi = fb.ins().ushr_imm_s(val, 32);
                     let is_obj = fb.ins().icmp_imm_s(IntCC::Equal, hi, i64::from(TAG_OBJECT));
@@ -1091,6 +1211,20 @@ fn build_ssa_fast_body(
                     fb.switch_to_block(ok_bb);
                     fb.ins().iconst(I8, 1)
                 }
+                SsaOp::GuardFastArrayValid { deopt } => {
+                    let flag = fb.ins().uload8(
+                        I32,
+                        flags.rt_vmctx,
+                        rt_ptr,
+                        RT_OFF_FAST_ARRAY_PROTO as i32,
+                    );
+                    let ok = fb.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
+                    let ok_bb = fb.create_block();
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    fb.ins().brif(ok, ok_bb, &[], dbb, &[]);
+                    fb.switch_to_block(ok_bb);
+                    fb.ins().iconst(I8, 1)
+                }
                 SsaOp::GuardNotHole { val, deopt, .. } => {
                     let v = vals[val];
                     let ok = fb.ins().icmp_imm_s(IntCC::NotEqual, v, V_EMPTY as i64);
@@ -1110,6 +1244,11 @@ fn build_ssa_fast_body(
                 SsaOp::BoxBool(v) => {
                     let ext = fb.ins().uextend(I64, vals[v]);
                     fb.ins().bor_imm_s(ext, V_BOOL_FALSE as i64)
+                }
+                SsaOp::BoxObj(v) => {
+                    let ext = fb.ins().uextend(I64, vals[v]);
+                    let tag = (u64::from(TAG_OBJECT) << 32) as i64;
+                    fb.ins().bor_imm_s(ext, tag)
                 }
                 SsaOp::I32ToF64(v) => fb.ins().fcvt_from_sint(F64, vals[v]),
                 SsaOp::F64ToI32Trunc(v) => emit_js_f64_to_i32(&mut fb, vals[v]),
@@ -1172,6 +1311,7 @@ fn build_ssa_fast_body(
                 SsaOp::F64Floor(a) => fb.ins().floor(vals[a]),
                 SsaOp::F64Ceil(a) => fb.ins().ceil(vals[a]),
                 SsaOp::F64Trunc(a) => fb.ins().trunc(vals[a]),
+                SsaOp::F64Round(a) => agg::emit_f64_round(&mut fb, vals[a]),
 
                 // --- Comparisons & boolean logic ---
                 SsaOp::I32Cmp { cc, lhs, rhs } => {
@@ -1203,24 +1343,11 @@ fn build_ssa_fast_body(
                 SsaOp::BoolNot(v) => fb.ins().icmp_imm_s(IntCC::Equal, vals[v], 0),
 
                 // --- Alias-tagged object, TypedArray, and dense Array memory ops ---
-                SsaOp::LoadObjProp { obj_ref, slot, .. } => {
-                    let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[obj_ref], flags.rt_vmctx);
-                    let heap_ptr = fb.ins().load(
-                        I64,
-                        flags.obj_header,
-                        obj_ptr,
-                        OBJ_OFF_SLOTS_HEAP_PTR as i32,
-                    );
-                    let inline_ptr = fb
-                        .ins()
-                        .iadd_imm_s(obj_ptr, i64::from(OBJ_OFF_SLOTS_INLINE));
-                    let is_heap = fb.ins().icmp_imm_s(IntCC::NotEqual, heap_ptr, 0);
-                    let base = fb.ins().select(is_heap, heap_ptr, inline_ptr);
-                    let pmf = AliasFlags::obj_prop(&mut fb, *slot);
-                    fb.ins().load(I64, pmf, base, i32::from(*slot) * 8)
-                }
-                SsaOp::StoreObjProp {
-                    obj_ref, slot, val, ..
+                SsaOp::LoadObjProp {
+                    obj_ref,
+                    slot,
+                    is_inline,
+                    ..
                 } => {
                     let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[obj_ref], flags.rt_vmctx);
                     let heap_ptr = fb.ins().load(
@@ -1229,24 +1356,122 @@ fn build_ssa_fast_body(
                         obj_ptr,
                         OBJ_OFF_SLOTS_HEAP_PTR as i32,
                     );
-                    let inline_ptr = fb
-                        .ins()
-                        .iadd_imm_s(obj_ptr, i64::from(OBJ_OFF_SLOTS_INLINE));
-                    let is_heap = fb.ins().icmp_imm_s(IntCC::NotEqual, heap_ptr, 0);
-                    let base = fb.ins().select(is_heap, heap_ptr, inline_ptr);
-                    let pmf = AliasFlags::obj_prop(&mut fb, *slot);
+                    let base = if *is_inline {
+                        let inline_ptr = fb
+                            .ins()
+                            .iadd_imm_s(obj_ptr, i64::from(OBJ_OFF_SLOTS_INLINE));
+                        let is_heap = fb.ins().icmp_imm_s(IntCC::NotEqual, heap_ptr, 0);
+                        fb.ins().select(is_heap, heap_ptr, inline_ptr)
+                    } else {
+                        heap_ptr
+                    };
+                    let pmf = flags.obj_prop(&mut fb, *slot);
+                    fb.ins().load(I64, pmf, base, i32::from(*slot) * 8)
+                }
+                SsaOp::StoreObjProp {
+                    obj_ref,
+                    slot,
+                    is_inline,
+                    val,
+                    ..
+                } => {
+                    let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[obj_ref], flags.rt_vmctx);
+                    let heap_ptr = fb.ins().load(
+                        I64,
+                        flags.obj_header,
+                        obj_ptr,
+                        OBJ_OFF_SLOTS_HEAP_PTR as i32,
+                    );
+                    let base = if *is_inline {
+                        let inline_ptr = fb
+                            .ins()
+                            .iadd_imm_s(obj_ptr, i64::from(OBJ_OFF_SLOTS_INLINE));
+                        let is_heap = fb.ins().icmp_imm_s(IntCC::NotEqual, heap_ptr, 0);
+                        fb.ins().select(is_heap, heap_ptr, inline_ptr)
+                    } else {
+                        heap_ptr
+                    };
+                    let pmf = flags.obj_prop(&mut fb, *slot);
                     let stored = vals[val];
                     fb.ins().store(pmf, stored, base, i32::from(*slot) * 8);
-                    emit_gc_write_barrier(
+                    if !non_gc_vals.contains(val) {
+                        emit_gc_write_barrier(
+                            &mut fb,
+                            rt_ptr,
+                            vals[obj_ref],
+                            obj_ptr,
+                            stored,
+                            flags.obj_header,
+                            tramp_barrier,
+                        );
+                    }
+                    fb.ins().iconst(I8, 1)
+                }
+                SsaOp::StoreObjPropTransition {
+                    obj_ref,
+                    to_shape,
+                    slot,
+                    is_inline,
+                    val,
+                    ..
+                } => {
+                    let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[obj_ref], flags.rt_vmctx);
+                    let pmf = flags.obj_prop(&mut fb, *slot);
+                    agg::emit_store_obj_prop_transition(
                         &mut fb,
                         rt_ptr,
                         vals[obj_ref],
                         obj_ptr,
-                        stored,
+                        *to_shape,
+                        *slot,
+                        *is_inline,
+                        vals[val],
+                        non_gc_vals.contains(val),
                         flags.obj_header,
+                        pmf,
+                        tramp_obj_trans,
                         tramp_barrier,
                     );
                     fb.ins().iconst(I8, 1)
+                }
+                SsaOp::AllocObj { shape, slots } => {
+                    let svals: Vec<Value> = slots.iter().map(|s| vals[s]).collect();
+                    agg::emit_alloc_obj(&mut fb, rt_ptr, *shape, &svals, tramp_alloc_obj)
+                }
+                SsaOp::AllocArr { elem_kind, elems } => {
+                    let evals: Vec<Value> = elems.iter().map(|e| vals[e]).collect();
+                    agg::emit_alloc_arr(&mut fb, rt_ptr, *elem_kind, &evals, tramp_alloc_arr)
+                }
+                SsaOp::ArrayPush {
+                    arr_ref,
+                    elem_kind,
+                    val,
+                } => {
+                    let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[arr_ref], flags.rt_vmctx);
+                    let new_len = agg::emit_array_push(
+                        &mut fb,
+                        rt_ptr,
+                        vals[arr_ref],
+                        obj_ptr,
+                        *elem_kind,
+                        vals[val],
+                        non_gc_vals.contains(val),
+                        flags.arr_header,
+                        flags.arr_data,
+                        flags.obj_header,
+                        tramp_arr_push,
+                        tramp_barrier,
+                    );
+                    let is_err = fb.ins().icmp_imm_s(IntCC::SignedLessThan, new_len, 0);
+                    let err_bb = fb.create_block();
+                    let ok_bb = fb.create_block();
+                    fb.set_cold_block(err_bb);
+                    fb.ins().brif(is_err, err_bb, &[], ok_bb, &[]);
+                    fb.switch_to_block(err_bb);
+                    let empty = fb.ins().iconst(I64, V_EMPTY as i64);
+                    fb.ins().return_(&[empty]);
+                    fb.switch_to_block(ok_bb);
+                    new_len
                 }
                 SsaOp::LoadTaPtr { ta_ref } => {
                     let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[ta_ref], flags.rt_vmctx);
@@ -1319,7 +1544,7 @@ fn build_ssa_fast_body(
                         vals[val],
                         flags.arr_data,
                     )?;
-                    if *elem_kind == ARRAY_ELEM_BOXED {
+                    if *elem_kind == ARRAY_ELEM_BOXED && !non_gc_vals.contains(val) {
                         let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[arr_ref], flags.rt_vmctx);
                         emit_gc_write_barrier(
                             &mut fb,
@@ -1532,337 +1757,4 @@ fn build_ssa_fast_body(
     // `finalize()` runs `cranelift-frontend`'s safepoint spill + `UserStackMap` pass!
     fb.finalize(frontend_config);
     Ok(())
-}
-
-#[inline]
-fn emit_obj_ptr(
-    fb: &mut FunctionBuilder<'_>,
-    rt_ptr: Value,
-    obj_ref: Value,
-    rt_flags: MemFlagsData,
-) -> Value {
-    let objs_base = fb
-        .ins()
-        .load(I64, rt_flags, rt_ptr, RT_OFF_OBJECTS_PTR as i32);
-    let idx64 = fb.ins().uextend(I64, obj_ref);
-    let off = fb.ins().ishl_imm_s(idx64, i64::from(OBJ_SLOT_SHIFT));
-    fb.ins().iadd(objs_base, off)
-}
-
-#[inline]
-fn emit_box_f64(fb: &mut FunctionBuilder<'_>, f: Value) -> Value {
-    let bits = fb.ins().bitcast(I64, MemFlagsData::new(), f);
-    let is_nan = fb.ins().fcmp(FloatCC::NotEqual, f, f);
-    let canon = fb.ins().iconst(I64, V_CANON_NAN as i64);
-    fb.ins().select(is_nan, canon, bits)
-}
-
-fn box_for_deopt(fb: &mut FunctionBuilder<'_>, v: Value, ty: SsaType) -> Value {
-    match ty {
-        SsaType::Any => v,
-        SsaType::Int32 => {
-            let ext = fb.ins().sextend(I64, v);
-            fb.ins().iadd_imm_s(ext, V_INT_BIAS as i64)
-        }
-        SsaType::Float64 => emit_box_f64(fb, v),
-        SsaType::Bool => {
-            let ext = fb.ins().uextend(I64, v);
-            fb.ins().bor_imm_s(ext, V_BOOL_FALSE as i64)
-        }
-        SsaType::U32 => {
-            let ext = fb.ins().uextend(I64, v);
-            fb.ins().iadd_imm_s(ext, V_INT_BIAS as i64)
-        }
-        SsaType::ObjRef => {
-            let ext = fb.ins().uextend(I64, v);
-            fb.ins().bor_imm_s(ext, ((TAG_OBJECT as u64) << 32) as i64)
-        }
-        SsaType::Ptr => fb.ins().iconst(I64, V_UNDEFINED as i64),
-    }
-}
-
-/// Exact ECMA-262 `ToInt32(f64)` for every IEEE-754 `f64` value:
-/// - Fast path: `-2^31 <= f < 2^31` -> `fcvt_to_sint_sat(I32, f)`.
-/// - Medium path: `|f| < 2^63` -> `fcvt_to_sint_sat(I64, f)` wrapped to `i32`.
-/// - Large finite path: `2^63 <= |f| < 2^84` -> exact IEEE-754 bit extraction
-///   `(mantissa as u32) << (exp - 52)` negated when sign bit is set.
-/// - `|f| >= 2^84`, `±Infinity`, `NaN` -> `0`.
-fn emit_js_f64_to_i32(fb: &mut FunctionBuilder<'_>, f: Value) -> Value {
-    let lo = fb
-        .ins()
-        .f64const(Ieee64::with_bits((-2147483648.0f64).to_bits()));
-    let hi = fb
-        .ins()
-        .f64const(Ieee64::with_bits((2147483648.0f64).to_bits()));
-    let ge_lo = fb.ins().fcmp(FloatCC::GreaterThanOrEqual, f, lo);
-    let lt_hi = fb.ins().fcmp(FloatCC::LessThan, f, hi);
-    let fast_ok = fb.ins().band(ge_lo, lt_hi);
-    let fast_bb = fb.create_block();
-    let slow_bb = fb.create_block();
-    let huge_bb = fb.create_block();
-    let join_bb = fb.create_block();
-    fb.append_block_param(join_bb, I32);
-    fb.set_cold_block(slow_bb);
-    fb.set_cold_block(huge_bb);
-    fb.ins().brif(fast_ok, fast_bb, &[], slow_bb, &[]);
-
-    fb.switch_to_block(fast_bb);
-    let i_fast = fb.ins().fcvt_to_sint_sat(I32, f);
-    fb.ins().jump(join_bb, &[BlockArg::Value(i_fast)]);
-
-    fb.switch_to_block(slow_bb);
-    let abs_f = fb.ins().fabs(f);
-    let lim_63 = fb
-        .ins()
-        .f64const(Ieee64::with_bits(9223372036854775808.0f64.to_bits())); // 2^63
-    let in_63 = fb.ins().fcmp(FloatCC::LessThan, abs_f, lim_63);
-    let med_bb = fb.create_block();
-    fb.set_cold_block(med_bb);
-    fb.ins().brif(in_63, med_bb, &[], huge_bb, &[]);
-
-    fb.switch_to_block(med_bb);
-    let i64_val = fb.ins().fcvt_to_sint_sat(I64, f);
-    let i32_wrap = fb.ins().ireduce(I32, i64_val);
-    fb.ins().jump(join_bb, &[BlockArg::Value(i32_wrap)]);
-
-    fb.switch_to_block(huge_bb);
-    let bits = fb.ins().bitcast(I64, MemFlagsData::new(), f);
-    let exp_raw = fb.ins().ushr_imm_s(bits, 52);
-    let exp_masked = fb.ins().band_imm_s(exp_raw, 0x7FF);
-    let exp = fb.ins().iadd_imm_s(exp_masked, -1023);
-    let shift64 = fb.ins().iadd_imm_s(exp, -52);
-    // `|f| >= 2^63` has `exp >= 63` (`shift >= 11`); if `exp >= 84` (`shift >= 32`,
-    // including `±Inf` and `NaN` with `exp == 1024`), result is `0`.
-    let in_84 = fb.ins().icmp_imm_s(IntCC::UnsignedLessThan, shift64, 32);
-    let shift32 = fb.ins().ireduce(I32, shift64);
-    let mant32 = fb.ins().ireduce(I32, bits);
-    let shifted = fb.ins().ishl(mant32, shift32);
-    let neg_shifted = fb.ins().ineg(shifted);
-    let is_neg = fb.ins().icmp_imm_s(IntCC::SignedLessThan, bits, 0);
-    let signed_res = fb.ins().select(is_neg, neg_shifted, shifted);
-    let zero = fb.ins().iconst(I32, 0);
-    let huge_res = fb.ins().select(in_84, signed_res, zero);
-    fb.ins().jump(join_bb, &[BlockArg::Value(huge_res)]);
-
-    fb.switch_to_block(join_bb);
-    fb.block_params(join_bb)[0]
-}
-
-fn emit_gc_write_barrier(
-    fb: &mut FunctionBuilder<'_>,
-    rt_ptr: Value,
-    obj_ref: Value,
-    obj_ptr: Value,
-    stored_val: Value,
-    obj_header_flags: MemFlagsData,
-    tramp_barrier: FuncRef,
-) {
-    let shifted = fb
-        .ins()
-        .iadd_imm_s(stored_val, (V_GC_LO.wrapping_neg()) as i64);
-    let is_gc = fb
-        .ins()
-        .icmp_imm_s(IntCC::UnsignedLessThan, shifted, V_GC_RANGE as i64);
-    let chk_bb = fb.create_block();
-    let call_bb = fb.create_block();
-    let done_bb = fb.create_block();
-    fb.set_cold_block(chk_bb);
-    fb.set_cold_block(call_bb);
-    fb.ins().brif(is_gc, chk_bb, &[], done_bb, &[]);
-
-    fb.switch_to_block(chk_bb);
-    let bar = fb
-        .ins()
-        .uload8(I32, obj_header_flags, obj_ptr, OBJ_OFF_GC_BARRIER as i32);
-    let armed = fb.ins().icmp_imm_s(IntCC::NotEqual, bar, 0);
-    fb.ins().brif(armed, call_bb, &[], done_bb, &[]);
-
-    fb.switch_to_block(call_bb);
-    fb.ins().call(tramp_barrier, &[rt_ptr, obj_ref]);
-    fb.ins().jump(done_bb, &[]);
-
-    fb.switch_to_block(done_bb);
-}
-
-fn emit_load_ta_elem(
-    fb: &mut FunctionBuilder<'_>,
-    ptr: Value,
-    idx: Value,
-    kind: TypedArrayKind,
-    flags: MemFlagsData,
-) -> Result<Value, String> {
-    let idx64 = fb.ins().uextend(I64, idx);
-    let addr = |fb: &mut FunctionBuilder<'_>, shift: i64| {
-        if shift == 0 {
-            fb.ins().iadd(ptr, idx64)
-        } else {
-            let off = fb.ins().ishl_imm_s(idx64, shift);
-            fb.ins().iadd(ptr, off)
-        }
-    };
-    Ok(match kind {
-        TypedArrayKind::Int8 => {
-            let a = addr(fb, 0);
-            fb.ins().sload8(I32, flags, a, 0)
-        }
-        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
-            let a = addr(fb, 0);
-            fb.ins().uload8(I32, flags, a, 0)
-        }
-        TypedArrayKind::Int16 => {
-            let a = addr(fb, 1);
-            fb.ins().sload16(I32, flags, a, 0)
-        }
-        TypedArrayKind::Uint16 => {
-            let a = addr(fb, 1);
-            fb.ins().uload16(I32, flags, a, 0)
-        }
-        TypedArrayKind::Int32 => {
-            let a = addr(fb, 2);
-            fb.ins().load(I32, flags, a, 0)
-        }
-        TypedArrayKind::Uint32 => {
-            let a = addr(fb, 2);
-            let u = fb.ins().load(I32, flags, a, 0);
-            fb.ins().fcvt_from_uint(F64, u)
-        }
-        TypedArrayKind::Float32 => {
-            let a = addr(fb, 2);
-            let f32v = fb.ins().load(F32, flags, a, 0);
-            fb.ins().fpromote(F64, f32v)
-        }
-        TypedArrayKind::Float64 => {
-            let a = addr(fb, 3);
-            fb.ins().load(F64, flags, a, 0)
-        }
-        other => {
-            return Err(format!(
-                "unsupported TypedArrayKind in SSA lower: {other:?}"
-            ));
-        }
-    })
-}
-
-fn emit_store_ta_elem(
-    fb: &mut FunctionBuilder<'_>,
-    ptr: Value,
-    idx: Value,
-    kind: TypedArrayKind,
-    val: Value,
-    flags: MemFlagsData,
-) -> Result<(), String> {
-    let idx64 = fb.ins().uextend(I64, idx);
-    let addr = |fb: &mut FunctionBuilder<'_>, shift: i64| {
-        if shift == 0 {
-            fb.ins().iadd(ptr, idx64)
-        } else {
-            let off = fb.ins().ishl_imm_s(idx64, shift);
-            fb.ins().iadd(ptr, off)
-        }
-    };
-    match kind {
-        TypedArrayKind::Int8 | TypedArrayKind::Uint8 => {
-            let a = addr(fb, 0);
-            let b = fb.ins().ireduce(I8, val);
-            fb.ins().store(flags, b, a, 0);
-        }
-        TypedArrayKind::Uint8Clamped => {
-            let a = addr(fb, 0);
-            let zero = fb.ins().iconst(I32, 0);
-            let max = fb.ins().iconst(I32, 255);
-            let c1 = fb.ins().smax(val, zero);
-            let c2 = fb.ins().smin(c1, max);
-            let b = fb.ins().ireduce(I8, c2);
-            fb.ins().store(flags, b, a, 0);
-        }
-        TypedArrayKind::Int16 | TypedArrayKind::Uint16 => {
-            let a = addr(fb, 1);
-            let h = fb.ins().ireduce(I16, val);
-            fb.ins().store(flags, h, a, 0);
-        }
-        TypedArrayKind::Int32 => {
-            let a = addr(fb, 2);
-            fb.ins().store(flags, val, a, 0);
-        }
-        TypedArrayKind::Uint32 => {
-            let a = addr(fb, 2);
-            let i = emit_js_f64_to_i32(fb, val);
-            fb.ins().store(flags, i, a, 0);
-        }
-        TypedArrayKind::Float32 => {
-            let a = addr(fb, 2);
-            let f32v = fb.ins().fdemote(F32, val);
-            fb.ins().store(flags, f32v, a, 0);
-        }
-        TypedArrayKind::Float64 => {
-            let a = addr(fb, 3);
-            fb.ins().store(flags, val, a, 0);
-        }
-        other => {
-            return Err(format!(
-                "unsupported TypedArrayKind store in SSA lower: {other:?}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn emit_load_arr_elem(
-    fb: &mut FunctionBuilder<'_>,
-    ptr: Value,
-    idx: Value,
-    elem_kind: u8,
-    flags: MemFlagsData,
-) -> Result<Value, String> {
-    let idx64 = fb.ins().uextend(I64, idx);
-    match elem_kind {
-        ARRAY_ELEM_I32 => {
-            let off = fb.ins().ishl_imm_s(idx64, 2);
-            let a = fb.ins().iadd(ptr, off);
-            Ok(fb.ins().load(I32, flags, a, 0))
-        }
-        ARRAY_ELEM_F64 => {
-            let off = fb.ins().ishl_imm_s(idx64, 3);
-            let a = fb.ins().iadd(ptr, off);
-            Ok(fb.ins().load(F64, flags, a, 0))
-        }
-        ARRAY_ELEM_BOXED => {
-            let off = fb.ins().ishl_imm_s(idx64, 3);
-            let a = fb.ins().iadd(ptr, off);
-            Ok(fb.ins().load(I64, flags, a, 0))
-        }
-        other => Err(format!("unsupported ARRAY_ELEM kind {other}")),
-    }
-}
-
-fn emit_store_arr_elem(
-    fb: &mut FunctionBuilder<'_>,
-    ptr: Value,
-    idx: Value,
-    elem_kind: u8,
-    val: Value,
-    flags: MemFlagsData,
-) -> Result<(), String> {
-    let idx64 = fb.ins().uextend(I64, idx);
-    match elem_kind {
-        ARRAY_ELEM_I32 => {
-            let off = fb.ins().ishl_imm_s(idx64, 2);
-            let a = fb.ins().iadd(ptr, off);
-            fb.ins().store(flags, val, a, 0);
-            Ok(())
-        }
-        ARRAY_ELEM_F64 => {
-            let off = fb.ins().ishl_imm_s(idx64, 3);
-            let a = fb.ins().iadd(ptr, off);
-            fb.ins().store(flags, val, a, 0);
-            Ok(())
-        }
-        ARRAY_ELEM_BOXED => {
-            let off = fb.ins().ishl_imm_s(idx64, 3);
-            let a = fb.ins().iadd(ptr, off);
-            fb.ins().store(flags, val, a, 0);
-            Ok(())
-        }
-        other => Err(format!("unsupported ARRAY_ELEM store kind {other}")),
-    }
 }
