@@ -221,6 +221,8 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
         let empty_callees = HashMap::default();
         let empty_by_id = HashMap::default();
         let empty_props = HashMap::default();
+        let empty_gvars = HashMap::default();
+        let empty_glex = HashMap::default();
         let shapes = rt.build_literal_shape_catalog(&[ast.as_ref()]);
         let ctx = crate::jit_ssa::BuildContext {
             script_id: meta.script_id,
@@ -230,6 +232,9 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
             callees_by_id: &empty_by_id,
             mono_props: &empty_props,
             shapes: &shapes,
+            global_var_slots: &empty_gvars,
+            global_lex_slots: &empty_glex,
+            hot_closures: &[],
         };
         if let Some(mut new_ssa) = crate::jit_ssa::build_ssa_func(ast, &ctx)
             && crate::jit_ssa::optimize_ssa_func(&mut new_ssa)
@@ -748,6 +753,121 @@ fn eval_ssa_op_general(
             let v = get_v(rt, *val);
             rt.set_property_val(o, k, v, meta.is_strict)?;
             Ok(JsValue::TRUE)
+        }
+        SsaOp::LoadGlobalSlot { name, .. } => {
+            let sym = rt.interner.intern(name);
+            let g = JsValue::from_object(rt.global_obj);
+            rt.get_property_sym(g, sym)
+        }
+        SsaOp::LoadGlobalLex { name, .. } => {
+            let sym = rt.interner.intern(name);
+            if let Some(ref vm_lex) = rt.vm_active_lex
+                && let Some(&(v, _)) = vm_lex.get(&sym)
+            {
+                if v.is_empty() {
+                    rt.throw_reference_error(&format!(
+                        "Cannot access '{name}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(v);
+            }
+            if let Some(&idx) = rt.global_lex_idx.get(&sym)
+                && let Some(cell) = rt.global_lex_cells.get(idx as usize)
+                && cell.flags != crate::gc::GLOBAL_LEX_UNDECLARED
+            {
+                if cell.val.is_empty() {
+                    rt.throw_reference_error(&format!(
+                        "Cannot access '{name}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(cell.val);
+            }
+            let g = JsValue::from_object(rt.global_obj);
+            rt.get_property_sym(g, sym)
+        }
+        SsaOp::IsCallee {
+            callee,
+            expected_table_slot,
+        } => {
+            let ok = get_v(rt, *callee).as_object_ref().is_some_and(|r| {
+                match &rt.heap.get_object(r).kind {
+                    crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) => {
+                        cf.table_slot == *expected_table_slot
+                    }
+                    _ => false,
+                }
+            });
+            Ok(JsValue::from_bool(ok))
+        }
+        SsaOp::LoadFnEnv { callee } => {
+            let env_ref = get_v(rt, *callee)
+                .as_object_ref()
+                .and_then(|r| match &rt.heap.get_object(r).kind {
+                    crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) => {
+                        cf.env()
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    rt.throw_type_error("Internal Tier-2 SSA closure environment missing");
+                    JsThrow
+                })?;
+            Ok(JsValue::from_env(env_ref))
+        }
+        SsaOp::LoadEnvSlot { env_ref, slot, .. } => {
+            let ev = get_v(rt, *env_ref);
+            let er = ev
+                .as_env_ref()
+                .or_else(|| ev.as_object_ref())
+                .ok_or_else(|| {
+                    rt.throw_type_error("Internal Tier-2 SSA env_ref invalid");
+                    JsThrow
+                })?;
+            let val = rt
+                .heap
+                .get_env(er)
+                .slots
+                .get(*slot as usize)
+                .copied()
+                .unwrap_or(JsValue::EMPTY);
+            if val.is_empty() {
+                rt.throw_reference_error("Cannot access lexical variable before initialization");
+                return Err(JsThrow);
+            }
+            Ok(val)
+        }
+        SsaOp::StoreEnvSlot {
+            env_ref, slot, val, ..
+        } => {
+            let ev = get_v(rt, *env_ref);
+            let er = ev
+                .as_env_ref()
+                .or_else(|| ev.as_object_ref())
+                .ok_or_else(|| {
+                    rt.throw_type_error("Internal Tier-2 SSA env_ref invalid");
+                    JsThrow
+                })?;
+            let cur = rt
+                .heap
+                .get_env(er)
+                .slots
+                .get(*slot as usize)
+                .copied()
+                .unwrap_or(JsValue::EMPTY);
+            if cur.is_empty() {
+                rt.throw_reference_error("Cannot access lexical variable before initialization");
+                return Err(JsThrow);
+            }
+            let new_val = get_v(rt, *val);
+            rt.heap.get_env_mut(er).slots[*slot as usize] = new_val;
+            Ok(JsValue::TRUE)
+        }
+        SsaOp::CallJsVal { callee, args } => {
+            let fn_v = get_v(rt, *callee);
+            let avals: Vec<JsValue> = args.iter().map(|&a| get_v(rt, a)).collect();
+            rt.call_value(fn_v, JsValue::UNDEFINED, &avals)
         }
         SsaOp::CallSelfFast { args } => {
             let arg_vals: Vec<JsValue> = args.iter().map(|&a| get_v(rt, a)).collect();

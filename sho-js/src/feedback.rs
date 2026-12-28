@@ -577,6 +577,47 @@ impl FunctionFeedback {
     }
 }
 
+/// Captured outer-environment lexical variable binding metadata for Tier-2
+/// JS-SSA closure-call inlining.
+#[derive(Clone, Debug)]
+pub struct EnvBindingInfo {
+    pub name: String,
+    /// Number of parent hops from the closure's `env_raw` (`0` = direct env).
+    pub depth: u16,
+    pub slot: u16,
+    pub is_const: bool,
+}
+
+impl EnvBindingInfo {
+    /// Collects innermost-wins captured outer-environment bindings from compiler
+    /// scope layers ordered outermost-to-innermost.
+    pub fn collect<'a, L, I>(layers: L) -> Vec<Self>
+    where
+        L: ExactSizeIterator<Item = I> + DoubleEndedIterator,
+        I: Iterator<Item = (&'a str, u32, bool)>,
+    {
+        let total = layers.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (layer_idx, layer) in layers.enumerate().rev() {
+            let depth = (total - 1 - layer_idx) as u16;
+            for (name, slot, is_const) in layer {
+                if !out.iter().any(|e: &Self| e.name == name) && slot <= u16::MAX as u32 {
+                    out.push(Self {
+                        name: name.to_owned(),
+                        depth,
+                        slot: slot as u16,
+                        is_const,
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Script-wide feedback vectors and retained function ASTs for background
 /// Rank-2 JS-SSA Tier-2 compilation.
 #[derive(Clone, Debug, Default)]
@@ -585,12 +626,18 @@ pub struct ScriptFeedback {
     pub funcs: Vec<FunctionFeedback>,
     /// Retained ASTs for Tier-2 SSA-eligible functions (dropped after Tier-2 finishes).
     pub func_asts: Vec<Option<Arc<FuncNode>>>,
+    /// Captured outer `JsEnv` variable bindings per function (indexed 1:1 with `funcs`).
+    pub func_outer_envs: Vec<Vec<EnvBindingInfo>>,
     /// Snapshot of script-level monomorphic `PropIc` shapes captured at tier-up.
     pub prop_ic_snapshot: Vec<PropSiteFeedback>,
 }
 
 impl ScriptFeedback {
-    pub fn new(func_arities: &[u32], func_asts: Vec<Option<Arc<FuncNode>>>) -> Self {
+    pub fn new(
+        func_arities: &[u32],
+        func_asts: Vec<Option<Arc<FuncNode>>>,
+        func_outer_envs: Vec<Vec<EnvBindingInfo>>,
+    ) -> Self {
         let funcs = func_arities
             .iter()
             .map(|&a| FunctionFeedback::new(a as usize))
@@ -598,6 +645,7 @@ impl ScriptFeedback {
         Self {
             funcs,
             func_asts,
+            func_outer_envs,
             prop_ic_snapshot: Vec::new(),
         }
     }
@@ -606,11 +654,15 @@ impl ScriptFeedback {
     /// keeping small (`<= 32` top-level statements) inline-candidate helper ASTs
     /// available for cross-script speculative inlining.
     pub fn release_asts(&mut self) {
-        for slot in &mut self.func_asts {
+        for (i, slot) in self.func_asts.iter_mut().enumerate() {
             if let Some(ast) = slot
                 && ast.body.len() > 32
             {
                 *slot = None;
+                if let Some(env) = self.func_outer_envs.get_mut(i) {
+                    env.clear();
+                    env.shrink_to_fit();
+                }
             }
         }
     }

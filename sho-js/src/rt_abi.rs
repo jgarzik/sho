@@ -272,6 +272,7 @@ define_rt_abi! {
     SsaAllocArr => js_rt_ssa_alloc_arr [crate::jit_ssa::agg::js_rt_ssa_alloc_arr] (usize, u32, usize, u32) -> u32;
     SsaArrayPush => js_rt_ssa_array_push [crate::jit_ssa::agg::js_rt_ssa_array_push] (usize, u32, u32, u64) -> i32;
     SsaObjSetTransition => js_rt_ssa_obj_set_transition [crate::jit_ssa::agg::js_rt_ssa_obj_set_transition] (usize, u32, u32, u32, u64) -> i32;
+    SsaCallJs => js_rt_ssa_call_js [crate::jit_ssa::agg::js_rt_ssa_call_js] (usize, u64, usize, u32) -> u64;
 }
 
 #[cfg(test)]
@@ -285,6 +286,6 @@ mod tests {
             assert!(f.name().starts_with("js_rt_"));
             assert!(seen.insert(f.name()), "duplicate rt abi name {}", f.name());
         }
-        assert_eq!(RtFn::ALL.len(), 131);
+        assert_eq!(RtFn::ALL.len(), 132);
     }
 }

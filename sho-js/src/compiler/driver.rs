@@ -230,7 +230,11 @@ fn instantiate_and_run_compiled(
     let entry_slot = funcs[0].table_slot;
     let ic_count = compiled.prop_ic_count as usize;
     let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
-    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
+    let feedback = crate::feedback::ScriptFeedback::new(
+        &arities,
+        compiled.func_asts,
+        compiled.func_outer_envs,
+    );
     rt.register_script(
         script_id,
         CompiledScript {
@@ -307,7 +311,7 @@ fn eval_script_source_inner(
     let lazy_cfg = rt.lazy_parse_config;
     enum ScriptPlan {
         Tier0(crate::vm::CompiledBytecode),
-        Wasm(CompiledProgram),
+        Wasm(Box<CompiledProgram>),
     }
     let plan = (|| -> crate::error::CompileResult<ScriptPlan> {
         let prog = parse_program_with_lazy(src, force_strict, lazy_cfg)?;
@@ -323,13 +327,13 @@ fn eval_script_source_inner(
         if let Some(bc) = crate::vm::compile_script_tier0(rt, script_id, &prog) {
             return Ok(ScriptPlan::Tier0(bc));
         }
-        compile_program_to_wasm(rt, script_id, &prog).map(ScriptPlan::Wasm)
+        compile_program_to_wasm(rt, script_id, &prog).map(|c| ScriptPlan::Wasm(Box::new(c)))
     })();
     let compiled = match plan {
         Ok(ScriptPlan::Tier0(bc)) => {
             return crate::vm::run_script_tier0(rt, script_id, src, bc, module_specifier);
         }
-        Ok(ScriptPlan::Wasm(c)) => c,
+        Ok(ScriptPlan::Wasm(c)) => *c,
         Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
@@ -548,7 +552,11 @@ pub fn delazify_function(
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
     let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
-    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
+    let feedback = crate::feedback::ScriptFeedback::new(
+        &arities,
+        compiled.func_asts,
+        compiled.func_outer_envs,
+    );
     rt.register_script(
         child_script_id,
         CompiledScript {
@@ -653,7 +661,7 @@ pub fn eval_direct_source(
         && mod_ctx.module_meta.is_none();
     enum DirectPlan {
         Tier0(crate::vm::CompiledBytecode),
-        Wasm(CompiledProgram),
+        Wasm(Box<CompiledProgram>),
     }
     let plan = (|| -> crate::error::CompileResult<DirectPlan> {
         let prog = parse_eval_program_with_lazy(src, caller_strict, allow_new_target, lazy_cfg)?;
@@ -686,13 +694,13 @@ pub fn eval_direct_source(
         mc.module_imports = mod_ctx.import_names.clone();
         mc.module_ns_imports = mod_ctx.import_ns_names.clone();
         mc.compile_direct_eval(&prog, &outer_envs)?;
-        Ok(DirectPlan::Wasm(mc.finish()))
+        Ok(DirectPlan::Wasm(Box::new(mc.finish())))
     })();
     let compiled = match plan {
         Ok(DirectPlan::Tier0(bc)) => {
             return crate::vm::run_direct_tier0(rt, script_id, src, bc, cur_env, this_val);
         }
-        Ok(DirectPlan::Wasm(c)) => c,
+        Ok(DirectPlan::Wasm(c)) => *c,
         Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
@@ -836,7 +844,11 @@ pub fn compile_and_instantiate_module(
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
     let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
-    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
+    let feedback = crate::feedback::ScriptFeedback::new(
+        &arities,
+        compiled.func_asts,
+        compiled.func_outer_envs,
+    );
     rt.register_script(
         script_id,
         CompiledScript {

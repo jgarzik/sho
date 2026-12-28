@@ -193,7 +193,9 @@ impl<'a> Builder<'a> {
 
             // Speculative inlining of a monomorphic sibling / feedback callee.
             if self.inline_stack.len() < MAX_INLINE_DEPTH
+                && !self.vars.contains_key(cname)
                 && let Some(target) = self.resolve_inline_callee(cname)
+                && target.outer_envs.is_empty()
                 && is_ssa_eligible(&target.ast)
                 && !ast_contains_this(&target.ast.body)
                 && count_ast_nodes(&target.ast.body) <= MAX_INLINE_NODES
@@ -201,8 +203,215 @@ impl<'a> Builder<'a> {
             {
                 return self.inline_callee(cname, &target, &arg_exprs);
             }
+
+            // Local-variable closure call (`const f = mk(0); f(1)`): emit a
+            // 2-way `IsCallee` fast-inline / cold-`CallJsVal` fallback so
+            // closure calls inline even post-effect without deopt limitations.
+            if self.vars.contains_key(cname) {
+                if self.inline_stack.len() < MAX_INLINE_DEPTH
+                    && let Some(target) = self.resolve_inline_closure(arg_exprs.len())
+                {
+                    return self.inline_closure_guarded(cname, &target, &arg_exprs);
+                }
+                let cb = self.vars.get(cname)?.clone();
+                let callee_v = self.coerce_to(cb.val, cb.ty, SsaType::Any)?;
+                let mut lowered = Vec::with_capacity(arg_exprs.len());
+                for ae in arg_exprs {
+                    let b = self.lower_expr_binding(ae)?;
+                    lowered.push(self.coerce_to(b.val, b.ty, SsaType::Any)?);
+                }
+                let ret = self.emit(
+                    SsaType::Any,
+                    SsaOp::CallJsVal {
+                        callee: callee_v,
+                        args: lowered,
+                    },
+                );
+                return Some(VarBinding::plain(ret, SsaType::Any));
+            }
+
+            // Non-inlined global JS call (e.g. setup factory `const f = mk(0)`).
+            if self.ctx.global_lex_slots.contains_key(cname)
+                || self.ctx.global_var_slots.contains_key(cname)
+            {
+                let cb = self.lower_expr_binding(callee)?;
+                let callee_v = self.coerce_to(cb.val, cb.ty, SsaType::Any)?;
+                let mut lowered = Vec::with_capacity(arg_exprs.len());
+                for ae in arg_exprs {
+                    let b = self.lower_expr_binding(ae)?;
+                    lowered.push(self.coerce_to(b.val, b.ty, SsaType::Any)?);
+                }
+                let ret = self.emit(
+                    SsaType::Any,
+                    SsaOp::CallJsVal {
+                        callee: callee_v,
+                        args: lowered,
+                    },
+                );
+                return Some(VarBinding::plain(ret, SsaType::Any));
+            }
         }
         None
+    }
+
+    fn resolve_inline_closure(&self, argc: usize) -> Option<CalleeTarget> {
+        for t in self.ctx.hot_closures {
+            if t.ast.params.len() == argc
+                && t.outer_envs.iter().all(|e| e.depth == 0)
+                && is_ssa_eligible(&t.ast)
+                && !ast_contains_this(&t.ast.body)
+                && count_ast_nodes(&t.ast.body) <= MAX_INLINE_NODES
+            {
+                return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    fn inline_closure_guarded(
+        &mut self,
+        cname: &str,
+        target: &CalleeTarget,
+        arg_exprs: &[&Expr],
+    ) -> Option<VarBinding> {
+        let cb = self.vars.get(cname)?.clone();
+        let callee_val = self.coerce_to(cb.val, cb.ty, SsaType::Any)?;
+        let mut evaluated_args = Vec::with_capacity(arg_exprs.len());
+        for ae in arg_exprs {
+            evaluated_args.push(self.lower_expr_binding(ae)?);
+        }
+
+        let is_ok = self.emit(
+            SsaType::Bool,
+            SsaOp::IsCallee {
+                callee: callee_val,
+                expected_table_slot: target.table_slot,
+            },
+        );
+        let fast_bb = self.ssa.new_block(false);
+        let slow_bb = self.ssa.new_block(false);
+        let return_bb = self.ssa.new_block(false);
+        self.terminate(SsaTerm::Branch {
+            cond: is_ok,
+            then_bb: fast_bb,
+            then_args: Vec::new(),
+            else_bb: slow_bb,
+            else_args: Vec::new(),
+        });
+
+        // Slow fallback block: arbitrary JS call (`CallJsVal`) — zero deopt!
+        self.switch_block(slow_bb);
+        let mut boxed_args = Vec::with_capacity(evaluated_args.len());
+        for a in &evaluated_args {
+            boxed_args.push(self.coerce_to(a.val, a.ty, SsaType::Any)?);
+        }
+        let slow_ret = self.emit(
+            SsaType::Any,
+            SsaOp::CallJsVal {
+                callee: callee_val,
+                args: boxed_args,
+            },
+        );
+        let slow_end_bb = self.cur_bb;
+        self.terminate(SsaTerm::Jump {
+            target: return_bb,
+            args: vec![slow_ret],
+        });
+
+        // Fast inline block: load closure `JsEnv` and inline body directly.
+        self.switch_block(fast_bb);
+        let env_val = if target.outer_envs.is_empty() {
+            None
+        } else {
+            Some(self.emit(SsaType::Any, SsaOp::LoadFnEnv { callee: callee_val }))
+        };
+
+        let saved_vars = std::mem::take(&mut self.vars);
+        let saved_consts = std::mem::take(&mut self.const_vars);
+        let saved_env_vars = std::mem::take(&mut self.env_vars);
+        self.inline_stack.push(InlineFrame {
+            return_bb,
+            return_incomings: vec![(slow_end_bb, slow_ret, SsaType::Any)],
+            saved_vars,
+            saved_consts,
+            saved_env_vars,
+        });
+
+        if let Some(ev) = env_val {
+            for eb in &target.outer_envs {
+                if eb.depth == 0 {
+                    self.env_vars
+                        .insert(eb.name.clone(), (ev, eb.slot, eb.is_const));
+                }
+            }
+        }
+
+        let undef = self.emit(SsaType::Any, SsaOp::ConstBits(JsValue::UNDEFINED.to_bits()));
+        for (i, pat) in target.ast.params.iter().enumerate() {
+            let Pattern::Ident(pname) = pat else {
+                let frame = self.inline_stack.pop().unwrap();
+                self.vars = frame.saved_vars;
+                self.const_vars = frame.saved_consts;
+                self.env_vars = frame.saved_env_vars;
+                return None;
+            };
+            let binding = evaluated_args
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| VarBinding::plain(undef, SsaType::Any));
+            self.vars.insert(pname.clone(), binding);
+        }
+        let mut hoisted = HashSet::default();
+        collect_var_decls(&target.ast.body, &mut hoisted);
+        for vn in hoisted {
+            self.vars
+                .entry(vn)
+                .or_insert_with(|| VarBinding::plain(undef, SsaType::Any));
+        }
+
+        let res = self.lower_stmts(&target.ast.body);
+        if res.is_none() {
+            let frame = self.inline_stack.pop().unwrap();
+            self.vars = frame.saved_vars;
+            self.const_vars = frame.saved_consts;
+            self.env_vars = frame.saved_env_vars;
+            return None;
+        }
+        if !self.terminated {
+            let from_bb = self.cur_bb;
+            self.inline_stack
+                .last_mut()
+                .unwrap()
+                .return_incomings
+                .push((from_bb, undef, SsaType::Any));
+            self.terminate(SsaTerm::Jump {
+                target: return_bb,
+                args: vec![undef],
+            });
+        }
+
+        let frame = self.inline_stack.pop().unwrap();
+        self.vars = frame.saved_vars;
+        self.const_vars = frame.saved_consts;
+        self.env_vars = frame.saved_env_vars;
+        self.ssa.inlined_calls += 1;
+
+        for (from_bb, val, ty) in frame.return_incomings {
+            if ty != SsaType::Any {
+                self.switch_block(from_bb);
+                let coerced = self.coerce_to(val, ty, SsaType::Any)?;
+                self.ssa.set_term(
+                    from_bb,
+                    SsaTerm::Jump {
+                        target: return_bb,
+                        args: vec![coerced],
+                    },
+                );
+            }
+        }
+        self.switch_block(return_bb);
+        let ret_val = self.ssa.add_block_param(return_bb, SsaType::Any);
+        Some(VarBinding::plain(ret_val, SsaType::Any))
     }
 
     fn resolve_inline_callee(&self, cname: &str) -> Option<CalleeTarget> {
@@ -273,11 +482,13 @@ impl<'a> Builder<'a> {
         let return_bb = self.ssa.new_block(false);
         let saved_vars = std::mem::take(&mut self.vars);
         let saved_consts = std::mem::take(&mut self.const_vars);
+        let saved_env_vars = std::mem::take(&mut self.env_vars);
         self.inline_stack.push(InlineFrame {
             return_bb,
             return_incomings: Vec::new(),
             saved_vars,
             saved_consts,
+            saved_env_vars,
         });
 
         // Bind callee parameters directly to caller's unboxed `VarBinding`s!
@@ -287,6 +498,7 @@ impl<'a> Builder<'a> {
                 let frame = self.inline_stack.pop().unwrap();
                 self.vars = frame.saved_vars;
                 self.const_vars = frame.saved_consts;
+                self.env_vars = frame.saved_env_vars;
                 return None;
             };
             let binding = evaluated_args
@@ -309,6 +521,7 @@ impl<'a> Builder<'a> {
             let frame = self.inline_stack.pop().unwrap();
             self.vars = frame.saved_vars;
             self.const_vars = frame.saved_consts;
+            self.env_vars = frame.saved_env_vars;
             return None;
         }
         if !self.terminated {
@@ -327,6 +540,7 @@ impl<'a> Builder<'a> {
         let frame = self.inline_stack.pop().unwrap();
         self.vars = frame.saved_vars;
         self.const_vars = frame.saved_consts;
+        self.env_vars = frame.saved_env_vars;
         self.ssa.inlined_calls += 1;
 
         let mut unified_ty: Option<SsaType> = None;

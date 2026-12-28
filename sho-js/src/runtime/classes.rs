@@ -718,7 +718,64 @@ impl Runtime {
         let global_shape = global_obj.shape;
         let mut callees_by_name = crate::fxhash::FxHashMap::default();
         let mut callees_by_id = crate::fxhash::FxHashMap::default();
+        let mut global_var_slots = crate::fxhash::FxHashMap::default();
+        let mut global_lex_slots = crate::fxhash::FxHashMap::default();
+        let mut hot_closure_pairs: Vec<(u32, crate::jit_ssa::CalleeTarget)> = Vec::new();
         let mut targets = Vec::new();
+
+        // Snapshot main-realm top-level global lexical (`let`/`const`) cells.
+        if self.vm_active_lex.is_none() {
+            for (&sym, &slot_idx) in &self.global_lex_idx {
+                if let Some(cell) = self.global_lex_cells.get(slot_idx as usize)
+                    && cell.flags != crate::gc::GLOBAL_LEX_UNDECLARED
+                    && !cell.val.is_empty()
+                {
+                    let (arr_elem_kind, ta_kind) = if let Some(r) = cell.val.as_object_ref() {
+                        match &self.heap.get_object(r).kind {
+                            ObjectKind::Array(a) => (Some(a.elem_kind()), None),
+                            ObjectKind::TypedArray(ta) => (None, Some(ta.kind)),
+                            _ => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let name = self.interner.get(sym).into_owned();
+                    global_lex_slots.insert(
+                        name,
+                        crate::jit_ssa::build::GlobalLexHint {
+                            slot: slot_idx,
+                            is_const: cell.flags == crate::gc::GLOBAL_LEX_CONST,
+                            arr_elem_kind,
+                            ta_kind,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Snapshot non-shadowed global `FuncDecl` / data slots from `script.funcs`
+        // (including functions like `mk` whose AST was not retained for SSA).
+        for meta in &script.funcs {
+            let fname = self.interner.get(meta.name_sym).into_owned();
+            if fname.is_empty()
+                || global_var_slots.contains_key(&fname)
+                || self.get_global_lex_entry(meta.name_sym).is_some()
+            {
+                continue;
+            }
+            let gp = if let Some(dict) = global_obj.dict.as_deref() {
+                dict.lookup(meta.name_sym)
+            } else {
+                self.shapes.lookup(global_shape, meta.name_sym)
+            };
+            if let Some(gp) = gp
+                && !gp.attrs.is_accessor()
+                && gp.slot <= u16::MAX as u32
+            {
+                global_var_slots
+                    .insert(fname, (self.global_obj.0, self.proto_epoch, gp.slot as u16));
+            }
+        }
 
         // Also scan other live scripts (e.g. delazified sibling helpers like
         // `rotlMix` or `fmix32`) for global functions so cross-script
@@ -771,8 +828,19 @@ impl Runtime {
                         ast: oast,
                         immutable_binding: false,
                         global_slot: Some((self.global_obj.0, self.proto_epoch, gp.slot as u16)),
+                        outer_envs: other
+                            .feedback
+                            .func_outer_envs
+                            .get(ofidx)
+                            .cloned()
+                            .unwrap_or_default(),
                     };
-                    callees_by_name.insert(ofname, target.clone());
+                    callees_by_name.insert(ofname.clone(), target.clone());
+                    global_var_slots.entry(ofname).or_insert((
+                        self.global_obj.0,
+                        self.proto_epoch,
+                        gp.slot as u16,
+                    ));
                     callees_by_id.insert((other_sid, ofidx as u32), target);
                 }
             }
@@ -822,6 +890,12 @@ impl Runtime {
             let self_immutable = !fname.is_empty()
                 && global_slot.is_none()
                 && (meta.is_immutable_self_fn || !meta.needs_outer_env);
+            let outer_envs = script
+                .feedback
+                .func_outer_envs
+                .get(fidx)
+                .cloned()
+                .unwrap_or_default();
             let target = crate::jit_ssa::CalleeTarget {
                 script_id,
                 func_idx: fidx as u32,
@@ -829,11 +903,12 @@ impl Runtime {
                 ast: ast.clone(),
                 immutable_binding: self_immutable,
                 global_slot,
+                outer_envs: outer_envs.clone(),
             };
             if !fname.is_empty() && global_slot.is_some() {
-                callees_by_name.insert(fname, target.clone());
+                callees_by_name.insert(fname.clone(), target.clone());
             }
-            callees_by_id.insert((script_id, fidx as u32), target);
+            callees_by_id.insert((script_id, fidx as u32), target.clone());
 
             let fb = script
                 .feedback
@@ -841,6 +916,9 @@ impl Runtime {
                 .get(fidx)
                 .cloned()
                 .unwrap_or_else(|| crate::feedback::FunctionFeedback::new(meta.arity as usize));
+            if !outer_envs.is_empty() || fname.is_empty() {
+                hot_closure_pairs.push((fb.call_count, target));
+            }
             if fb.deopt_count >= 4 {
                 continue;
             }
@@ -855,12 +933,18 @@ impl Runtime {
             });
         }
 
+        hot_closure_pairs.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let hot_closures = hot_closure_pairs.into_iter().map(|(_, t)| t).collect();
+
         SsaTier2Job {
             script_id,
             mono_props: resolved_props,
             shapes,
             callees_by_name,
             callees_by_id,
+            global_var_slots,
+            global_lex_slots,
+            hot_closures,
             targets,
         }
     }
@@ -1769,6 +1853,9 @@ struct SsaTier2Job {
     shapes: crate::jit_ssa::LiteralShapeCatalog,
     callees_by_name: crate::fxhash::FxHashMap<String, crate::jit_ssa::CalleeTarget>,
     callees_by_id: crate::fxhash::FxHashMap<(u32, u32), crate::jit_ssa::CalleeTarget>,
+    global_var_slots: crate::fxhash::FxHashMap<String, (u32, u32, u16)>,
+    global_lex_slots: crate::fxhash::FxHashMap<String, crate::jit_ssa::build::GlobalLexHint>,
+    hot_closures: Vec<crate::jit_ssa::CalleeTarget>,
     targets: Vec<SsaTier2Target>,
 }
 
@@ -1784,6 +1871,9 @@ impl SsaTier2Job {
                 callees_by_id: &self.callees_by_id,
                 mono_props: &self.mono_props,
                 shapes: &self.shapes,
+                global_var_slots: &self.global_var_slots,
+                global_lex_slots: &self.global_lex_slots,
+                hot_closures: &self.hot_closures,
             };
             let Some(mut ssa) = crate::jit_ssa::build_ssa_func(&t.ast, &ctx) else {
                 continue;

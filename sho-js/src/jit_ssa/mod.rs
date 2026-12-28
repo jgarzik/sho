@@ -70,6 +70,7 @@ mod tests {
                             ast: Arc::new(f.clone()),
                             immutable_binding: true,
                             global_slot: None,
+                            outer_envs: Vec::new(),
                         },
                     );
                 }
@@ -105,6 +106,9 @@ mod tests {
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
             shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -160,6 +164,9 @@ mod tests {
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
             shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
         };
 
         let mut ssa = build_ssa_func(&outer, &ctx).expect("build SSA with inlining");
@@ -226,6 +233,9 @@ mod tests {
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
             shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for TypedArray + mono prop");
@@ -317,6 +327,9 @@ mod tests {
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
             shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for dense Array");
@@ -376,6 +389,9 @@ mod tests {
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
             shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -458,6 +474,9 @@ mod tests {
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
             shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
         };
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
         optimize_ssa_func(&mut ssa);
@@ -486,7 +505,7 @@ mod tests {
             .collect();
         for sid in sids {
             for _ in 0..8 {
-                rt.maybe_tier_up_script(sid, true, 1);
+                rt.maybe_tier_up_script(sid, false, 65_536);
             }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1387,5 +1406,99 @@ mod tests {
             crate::compiler::eval_script_source(&mut rt, "escapingIntoDeopt('hi', '!')", false)
                 .expect("eval SRA deopt");
         assert_eq!(rt.format_display(r_deopt), "hi!3020");
+    }
+
+    #[test]
+    fn ssa_closure_calls_env_upvalues_and_fallback_soundness() {
+        let mut rt = crate::runtime::Runtime::new();
+        rt.heap.gc_stress = true;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            const GLOBAL_OFFSET = 7;
+            function mkPair(start) {
+                let acc = start;
+                return [
+                    (x) => { acc += x; return acc; },
+                    () => acc,
+                ];
+            }
+            function mkCounter(b) {
+                let acc = b;
+                return (x) => { acc += x; return acc; };
+            }
+            function runCounter(n) {
+                const f = mkCounter(0);
+                let r = 0;
+                for (let i = 0; i < n; i++) r = f(1);
+                return r + GLOBAL_OFFSET;
+            }
+            function runSwappable(fn1, fn2, n) {
+                let f = fn1;
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    if (i === 5) f = fn2;
+                    s += f(2);
+                }
+                return s;
+            }
+            for (let k = 0; k < 6; k++) {
+                runCounter(10);
+                const c = mkCounter(0);
+                runSwappable(c, (x) => x * 10, 10);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        force_tier2_all(&mut rt);
+
+        let names: Vec<String> = rt
+            .ssa_tier2_metas
+            .values()
+            .map(|m| m.ssa_func.name.clone())
+            .collect();
+        let rc = rt
+            .ssa_tier2_metas
+            .values()
+            .find(|m| m.ssa_func.name == "runCounter")
+            .unwrap_or_else(|| panic!("runCounter must compile to Tier-2 SSA, got: {names:?}"));
+        assert!(
+            rc.ssa_func.inlined_calls >= 1,
+            "runCounter must inline closure call `f(1)`"
+        );
+
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            const pair = mkPair(10);
+            const r1 = runCounter(100);
+            const r2 = runSwappable(pair[0], (x) => x * 10, 10);
+            r1 + '|' + r2 + '|' + pair[1]();
+            "#,
+            false,
+        )
+        .expect("eval closure results");
+        assert_eq!(rt.format_display(r), "107|180|20");
+
+        let r_err = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            let threw = '';
+            try { runSwappable(mkCounter(0), 123, 10); } catch (e) { threw = e.name; }
+            threw;
+            "#,
+            false,
+        )
+        .expect("eval non-function fallback");
+        assert_eq!(rt.format_display(r_err), "TypeError");
+
+        let r_rebind = crate::compiler::eval_script_source(
+            &mut rt,
+            "mkCounter = function(b) { return function(x) { return b + x + 5; }; }; runCounter(3);",
+            false,
+        )
+        .expect("eval global rebind");
+        assert_eq!(rt.format_display(r_rebind), "13");
     }
 }

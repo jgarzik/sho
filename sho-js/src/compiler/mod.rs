@@ -121,6 +121,7 @@ pub struct CompiledProgram {
     pub clif: std::sync::Arc<crate::wasm_emit::ClifModule>,
     pub funcs: Vec<PendingFuncMeta>,
     pub func_asts: Vec<Option<std::sync::Arc<FuncNode>>>,
+    pub func_outer_envs: Vec<Vec<crate::feedback::EnvBindingInfo>>,
     pub lazy_funcs: Vec<LazyFuncEntry>,
     pub num_exports: u32,
     pub const_strings: Vec<JsString>,
@@ -183,6 +184,7 @@ pub(super) struct ModuleCompiler<'a> {
     fast_reg_types: [u32; 4],
     pub(super) funcs: Vec<PendingFuncMeta>,
     pub(super) func_asts: Vec<Option<std::sync::Arc<FuncNode>>>,
+    pub(super) func_outer_envs: Vec<Vec<crate::feedback::EnvBindingInfo>>,
     pub(super) lazy_funcs: Vec<LazyFuncEntry>,
     /// Optional `(defined_func_idx, fast_arity)` per `fn_idx` for direct static calls.
     pub(super) fast_wasm_fns: Vec<Option<(usize, u8)>>,
@@ -247,6 +249,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_reg_types,
             funcs: Vec::new(),
             func_asts: Vec::new(),
+            func_outer_envs: Vec::new(),
             lazy_funcs: Vec::new(),
             fast_wasm_fns: Vec::new(),
             const_strings: Vec::new(),
@@ -289,6 +292,7 @@ impl<'a> ModuleCompiler<'a> {
             clif,
             funcs: self.funcs.clone(),
             func_asts: self.func_asts,
+            func_outer_envs: self.func_outer_envs,
             lazy_funcs: self.lazy_funcs.clone(),
             num_exports,
             const_strings: self.const_strings.clone(),
@@ -559,6 +563,7 @@ impl<'a> ModuleCompiler<'a> {
         let idx = self.funcs.len() as u32;
         self.funcs.push(meta);
         self.func_asts.push(None);
+        self.func_outer_envs.push(Vec::new());
         self.fast_wasm_fns.push(None);
         idx
     }
@@ -870,6 +875,11 @@ impl<'a> ModuleCompiler<'a> {
             || disallow_fast_reg;
         if crate::jit_ssa::is_ssa_ast_retainable(func, ssa_bad) {
             self.func_asts[fn_idx as usize] = Some(std::sync::Arc::new(func.clone()));
+            self.func_outer_envs[fn_idx as usize] = crate::feedback::EnvBindingInfo::collect(
+                outer_envs
+                    .iter()
+                    .map(|layer| layer.iter().map(|v| (v.name.as_str(), v.slot, v.is_const))),
+            );
         }
         if let Some((fast_slot_idx, fast_arity, analysis)) = fast_info {
             let is_leaf = !analysis.has_calls && inline_pure_fields.is_none();

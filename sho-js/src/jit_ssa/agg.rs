@@ -5,13 +5,16 @@
 //! and Cranelift aggregate lowering isolated in a small focused module so
 //! `build.rs` and `lower.rs` remain compact.
 
+use shoken::jit::cranelift_codegen::Context;
 use shoken::jit::cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use shoken::jit::cranelift_codegen::ir::immediates::Ieee64;
 use shoken::jit::cranelift_codegen::ir::types::{F32, F64, I8, I16, I32, I64};
 use shoken::jit::cranelift_codegen::ir::{
-    BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value,
+    AbiParam, Block, BlockArg, ExtFuncData, ExternalName, FuncRef, InstBuilder, MemFlagsData,
+    Signature, StackSlotData, StackSlotKind, Type, UserExternalName, UserFuncName, Value,
 };
-use shoken::jit::cranelift_frontend::FunctionBuilder;
+use shoken::jit::cranelift_codegen::isa::CallConv;
+use shoken::jit::cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
 use crate::ast::{
     ArrayElem, AssignTarget, CallArg, Expr, ForInit, FuncNode, MemberProp, ObjProp, Pattern,
@@ -19,17 +22,23 @@ use crate::ast::{
 };
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{
-    ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, INLINE_PROP_SLOTS, JsArray, JsObject,
-    OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_GC_BARRIER, OBJ_OFF_SHAPE,
-    OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN, OBJ_SLOT_SHIFT, ObjectKind, PropSlots, PropertyAttrs,
-    RT_OFF_OBJECTS_PTR, ShapeTable, TypedArrayKind,
+    ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, ENV_OFF_GC_BARRIER, ENV_OFF_SLOTS_PTR,
+    ENV_SLOT_SHIFT, FUNC_TAG_COMPILED, GLOBAL_LEX_CELL_STRIDE, GLOBAL_LEX_OFF_FLAGS,
+    GLOBAL_LEX_OFF_VAL, GLOBAL_LEX_UNDECLARED, INLINE_PROP_SLOTS, JsArray, JsObject,
+    OBJ_KIND_FUNCTION, OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_FN_ENV_RAW,
+    OBJ_OFF_FN_TABLE_SLOT, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_KIND_TAG, OBJ_OFF_SHAPE,
+    OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN, OBJ_SLOT_SHIFT, ObjectKind,
+    PropSlots, PropertyAttrs, RT_OFF_ENVS_PTR, RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR,
+    RT_OFF_GLOBAL_OBJ, RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_SSA_EXIT_FRAME, ShapeTable,
+    TypedArrayKind,
 };
 use crate::jit_ssa::ir::SsaType;
 use crate::js_string::JsString;
+use crate::rt_abi::RtFn;
 use crate::runtime::Runtime;
 use crate::value::{
-    GcRef, JsValue, ShapeId, TAG_OBJECT, V_BOOL_FALSE, V_CANON_NAN, V_GC_LO, V_GC_RANGE,
-    V_INT_BIAS, V_UNDEFINED,
+    GcRef, JsValue, ShapeId, TAG_ENV, TAG_OBJECT, V_BOOL_FALSE, V_CANON_NAN, V_EMPTY, V_GC_LO,
+    V_GC_RANGE, V_INT_BIAS, V_UNDEFINED,
 };
 
 /// Maximum plain data properties in an SSA-lowered object literal.
@@ -456,6 +465,34 @@ pub extern "C" fn js_rt_ssa_obj_set_transition(
         obj.slots[slot_idx] = val;
     }
     0
+}
+
+/// GC-safe runtime call helper for `SsaOp::CallJsVal`: invokes arbitrary JS
+/// `callee` with `this = undefined` and `args_ptr[0..argc]`, returning boxed
+/// `JsValue` bits or `V_EMPTY` on uncaught JS exception.
+#[unsafe(no_mangle)]
+pub extern "C" fn js_rt_ssa_call_js(
+    rt_ptr: usize,
+    callee_bits: u64,
+    args_ptr: usize,
+    argc: u32,
+) -> u64 {
+    // SAFETY: `rt_ptr` is the valid active `Runtime` pointer from `invoke_compiled`.
+    let rt = unsafe { &mut *(rt_ptr as *mut Runtime) };
+    let callee = JsValue::from_bits(callee_bits);
+    let n = argc as usize;
+    let mut args = Vec::with_capacity(n);
+    if n > 0 && args_ptr != 0 {
+        // SAFETY: Caller spilled `argc` initialized `u64` `JsValue` bits to `args_ptr`.
+        let slice = unsafe { std::slice::from_raw_parts(args_ptr as *const u64, n) };
+        for &b in slice {
+            args.push(JsValue::from_bits(b));
+        }
+    }
+    match rt.call_value(callee, JsValue::UNDEFINED, &args) {
+        Ok(v) => v.to_bits(),
+        Err(_) => V_EMPTY,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,4 +1047,387 @@ pub(crate) fn emit_store_arr_elem(
         }
         other => Err(format!("unsupported ARRAY_ELEM store kind {other}")),
     }
+}
+
+/// Emits `SsaOp::LoadGlobalSlot`: guards `rt.global_obj == global_obj_ref` and
+/// `rt.proto_epoch == proto_epoch`, then loads `globalThis.slots[slot]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_load_global_slot(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    global_obj_ref: u32,
+    proto_epoch: u32,
+    slot: u16,
+    rt_flags: MemFlagsData,
+    obj_header: MemFlagsData,
+    prop_flags: MemFlagsData,
+    deopt_bb: Block,
+) -> Value {
+    let cur_g = fb
+        .ins()
+        .load(I32, rt_flags, rt_ptr, RT_OFF_GLOBAL_OBJ as i32);
+    let g_ok = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, cur_g, i64::from(global_obj_ref));
+    let cur_ep = fb
+        .ins()
+        .load(I32, rt_flags, rt_ptr, RT_OFF_PROTO_EPOCH as i32);
+    let ep_ok = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, cur_ep, i64::from(proto_epoch));
+    let ok = fb.ins().band(g_ok, ep_ok);
+    let load_bb = fb.create_block();
+    fb.ins().brif(ok, load_bb, &[], deopt_bb, &[]);
+
+    fb.switch_to_block(load_bb);
+    let g_ref = fb.ins().iconst(I32, i64::from(global_obj_ref));
+    let g_ptr = emit_obj_ptr(fb, rt_ptr, g_ref, rt_flags);
+    let heap_ptr = fb
+        .ins()
+        .load(I64, obj_header, g_ptr, OBJ_OFF_SLOTS_HEAP_PTR as i32);
+    let inline_ptr = fb.ins().iadd_imm_s(g_ptr, i64::from(OBJ_OFF_SLOTS_INLINE));
+    let is_heap = fb.ins().icmp_imm_s(IntCC::NotEqual, heap_ptr, 0);
+    let base = fb.ins().select(is_heap, heap_ptr, inline_ptr);
+    fb.ins().load(I64, prop_flags, base, i32::from(slot) * 8)
+}
+
+/// Emits `SsaOp::LoadGlobalLex`: checks `global_lex_ptr != 0`, `slot < len`,
+/// and `cell.flags != GLOBAL_LEX_UNDECLARED`, then loads `cell.val`.
+pub(crate) fn emit_load_global_lex(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    slot: u32,
+    rt_flags: MemFlagsData,
+    lex_flags: MemFlagsData,
+    deopt_bb: Block,
+) -> Value {
+    let lex_ptr = fb
+        .ins()
+        .load(I64, rt_flags, rt_ptr, RT_OFF_GLOBAL_LEX_PTR as i32);
+    let lex_len = fb
+        .ins()
+        .load(I32, rt_flags, rt_ptr, RT_OFF_GLOBAL_LEX_LEN as i32);
+    let ptr_ok = fb.ins().icmp_imm_s(IntCC::NotEqual, lex_ptr, 0);
+    let in_bounds = fb
+        .ins()
+        .icmp_imm_s(IntCC::UnsignedGreaterThan, lex_len, i64::from(slot));
+    let ok1 = fb.ins().band(ptr_ok, in_bounds);
+    let cell_bb = fb.create_block();
+    fb.ins().brif(ok1, cell_bb, &[], deopt_bb, &[]);
+
+    fb.switch_to_block(cell_bb);
+    let cell_off = i32::try_from(slot * GLOBAL_LEX_CELL_STRIDE).expect("lex slot offset");
+    let fl = fb.ins().load(
+        I64,
+        lex_flags,
+        lex_ptr,
+        cell_off + GLOBAL_LEX_OFF_FLAGS as i32,
+    );
+    let declared = fb
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, fl, GLOBAL_LEX_UNDECLARED as i64);
+    let ok_bb = fb.create_block();
+    fb.ins().brif(declared, ok_bb, &[], deopt_bb, &[]);
+
+    fb.switch_to_block(ok_bb);
+    fb.ins().load(
+        I64,
+        lex_flags,
+        lex_ptr,
+        cell_off + GLOBAL_LEX_OFF_VAL as i32,
+    )
+}
+
+/// Emits `SsaOp::IsCallee`: pure boolean check (`I8`) that `callee` is a
+/// `JsFunction::Compiled` matching `expected_table_slot`.
+pub(crate) fn emit_is_callee(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    callee: Value,
+    expected_table_slot: u32,
+    rt_flags: MemFlagsData,
+    obj_header: MemFlagsData,
+) -> Value {
+    let hi = fb.ins().ushr_imm_s(callee, 32);
+    let is_obj = fb.ins().icmp_imm_s(IntCC::Equal, hi, i64::from(TAG_OBJECT));
+    let chk_bb = fb.create_block();
+    let join_bb = fb.create_block();
+    fb.append_block_param(join_bb, I8);
+    let zero = fb.ins().iconst(I8, 0);
+    fb.ins()
+        .brif(is_obj, chk_bb, &[], join_bb, &[BlockArg::Value(zero)]);
+
+    fb.switch_to_block(chk_bb);
+    let obj_ref = fb.ins().ireduce(I32, callee);
+    let obj_ptr = emit_obj_ptr(fb, rt_ptr, obj_ref, rt_flags);
+    let kind_tag = fb
+        .ins()
+        .uload8(I32, obj_header, obj_ptr, OBJ_OFF_KIND_TAG as i32);
+    let is_fn = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, kind_tag, i64::from(OBJ_KIND_FUNCTION));
+    let fn_tag = fb
+        .ins()
+        .uload8(I32, obj_header, obj_ptr, OBJ_OFF_FUNC_TAG as i32);
+    let is_comp = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, fn_tag, i64::from(FUNC_TAG_COMPILED));
+    let tslot = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_FN_TABLE_SLOT as i32);
+    let slot_ok = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, tslot, i64::from(expected_table_slot));
+    let b1 = fb.ins().band(is_fn, is_comp);
+    let ok = fb.ins().band(b1, slot_ok);
+    fb.ins().jump(join_bb, &[BlockArg::Value(ok)]);
+
+    fb.switch_to_block(join_bb);
+    fb.block_params(join_bb)[0]
+}
+
+/// Emits `SsaOp::LoadFnEnv`: loads `CompiledFnData::env_raw` from a guarded
+/// `JsFunction::Compiled` object and tags it as `JsValue::from_env` (`SsaType::Any`)
+/// so Cranelift `user_stack_maps` traces it as `GcRoot::Env` automatically.
+pub(crate) fn emit_load_fn_env(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    callee: Value,
+    rt_flags: MemFlagsData,
+    obj_header: MemFlagsData,
+) -> Value {
+    let obj_ref = fb.ins().ireduce(I32, callee);
+    let obj_ptr = emit_obj_ptr(fb, rt_ptr, obj_ref, rt_flags);
+    let env_raw = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_FN_ENV_RAW as i32);
+    let ext = fb.ins().uextend(I64, env_raw);
+    fb.ins().bor_imm_s(ext, ((TAG_ENV as u64) << 32) as i64)
+}
+
+#[inline]
+fn emit_env_ptr(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    env_val: Value,
+    rt_flags: MemFlagsData,
+) -> (Value, Value) {
+    let env_ref = fb.ins().ireduce(I32, env_val);
+    let envs_base = fb.ins().load(I64, rt_flags, rt_ptr, RT_OFF_ENVS_PTR as i32);
+    let idx64 = fb.ins().uextend(I64, env_ref);
+    let off = fb.ins().ishl_imm_s(idx64, i64::from(ENV_SLOT_SHIFT));
+    (env_ref, fb.ins().iadd(envs_base, off))
+}
+
+/// Emits `SsaOp::LoadEnvSlot`: loads `rt.envs[env_ref].slots[slot]`, deopting
+/// on TDZ sentinel `V_EMPTY`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_load_env_slot(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    env_val: Value,
+    slot: u16,
+    rt_flags: MemFlagsData,
+    env_header: MemFlagsData,
+    slot_flags: MemFlagsData,
+    deopt_bb: Block,
+) -> Value {
+    let (_env_ref, env_ptr) = emit_env_ptr(fb, rt_ptr, env_val, rt_flags);
+    let slots_ptr = fb
+        .ins()
+        .load(I64, env_header, env_ptr, ENV_OFF_SLOTS_PTR as i32);
+    let val = fb
+        .ins()
+        .load(I64, slot_flags, slots_ptr, i32::from(slot) * 8);
+    let is_tdz = fb.ins().icmp_imm_s(IntCC::Equal, val, V_EMPTY as i64);
+    let ok_bb = fb.create_block();
+    fb.ins().brif(is_tdz, deopt_bb, &[], ok_bb, &[]);
+    fb.switch_to_block(ok_bb);
+    val
+}
+
+/// Emits `SsaOp::StoreEnvSlot`: checks TDZ sentinel `V_EMPTY`, stores `val`
+/// into `rt.envs[env_ref].slots[slot]`, and runs the generational env write
+/// barrier unless `val_is_non_gc`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_store_env_slot(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    env_val: Value,
+    slot: u16,
+    val: Value,
+    val_is_non_gc: bool,
+    skip_tdz: bool,
+    rt_flags: MemFlagsData,
+    env_header: MemFlagsData,
+    slot_flags: MemFlagsData,
+    tramp_env_barrier: FuncRef,
+    deopt_bb: Block,
+) {
+    let (env_ref, env_ptr) = emit_env_ptr(fb, rt_ptr, env_val, rt_flags);
+    let slots_ptr = fb
+        .ins()
+        .load(I64, env_header, env_ptr, ENV_OFF_SLOTS_PTR as i32);
+    if !skip_tdz {
+        let cur = fb
+            .ins()
+            .load(I64, slot_flags, slots_ptr, i32::from(slot) * 8);
+        let is_tdz = fb.ins().icmp_imm_s(IntCC::Equal, cur, V_EMPTY as i64);
+        let ok_bb = fb.create_block();
+        fb.ins().brif(is_tdz, deopt_bb, &[], ok_bb, &[]);
+        fb.switch_to_block(ok_bb);
+    }
+    fb.ins()
+        .store(slot_flags, val, slots_ptr, i32::from(slot) * 8);
+    if !val_is_non_gc {
+        let shifted = fb.ins().iadd_imm_s(val, (V_GC_LO.wrapping_neg()) as i64);
+        let is_gc = fb
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, shifted, V_GC_RANGE as i64);
+        let chk_bb = fb.create_block();
+        let call_bb = fb.create_block();
+        let done_bb = fb.create_block();
+        fb.set_cold_block(chk_bb);
+        fb.set_cold_block(call_bb);
+        fb.ins().brif(is_gc, chk_bb, &[], done_bb, &[]);
+
+        fb.switch_to_block(chk_bb);
+        let bar = fb
+            .ins()
+            .uload8(I32, env_header, env_ptr, ENV_OFF_GC_BARRIER as i32);
+        let armed = fb.ins().icmp_imm_s(IntCC::NotEqual, bar, 0);
+        fb.ins().brif(armed, call_bb, &[], done_bb, &[]);
+
+        fb.switch_to_block(call_bb);
+        fb.ins().call(tramp_env_barrier, &[rt_ptr, env_ref]);
+        fb.ins().jump(done_bb, &[]);
+
+        fb.switch_to_block(done_bb);
+    }
+}
+
+/// Emits `SsaOp::CallJsVal`: spills `args` to stack, calls `tramp_call_js`
+/// (`CallConv::PreserveAll` with 8-byte out-slot so cold fallback calls inside
+/// loops never clobber hot-path XMM/GPR registers), and propagates `V_EMPTY`.
+pub(crate) fn emit_call_js_val(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    callee: Value,
+    args: &[Value],
+    tramp_call_js: FuncRef,
+) -> Value {
+    let argc = args.len() as u32;
+    let ptr = if args.is_empty() {
+        fb.ins().iconst(I64, 0)
+    } else {
+        let ss = fb.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            argc * 8,
+            3,
+        ));
+        for (i, &v) in args.iter().enumerate() {
+            fb.ins().stack_store(I64, v, ss, (i * 8) as i32);
+        }
+        fb.ins().stack_addr(I64, ss, 0)
+    };
+    let out_ss = fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let out_addr = fb.ins().stack_addr(I64, out_ss, 0);
+    let cnt = fb.ins().iconst(I32, i64::from(argc));
+    fb.ins()
+        .call(tramp_call_js, &[rt_ptr, callee, ptr, cnt, out_addr]);
+    let ret = fb.ins().stack_load(I64, I64, out_ss, 0);
+    let is_exc = fb.ins().icmp_imm_s(IntCC::Equal, ret, V_EMPTY as i64);
+    let exc_bb = fb.create_block();
+    let ok_bb = fb.create_block();
+    fb.set_cold_block(exc_bb);
+    fb.ins().brif(is_exc, exc_bb, &[], ok_bb, &[]);
+    fb.switch_to_block(exc_bb);
+    fb.ins().return_(&[ret]);
+    fb.switch_to_block(ok_bb);
+    ret
+}
+
+/// Builds a tiny Cranelift frame-pointer trampoline (`preserve_frame_pointers = true`)
+/// that links `[prev_link, get_frame_pointer()]` onto `rt.ssa_exit_frame`,
+/// invokes `rt_fn`, restores `rt.ssa_exit_frame`, and returns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_rt_trampoline(
+    ctx: &mut Context,
+    fb_ctx: &mut FunctionBuilderContext,
+    local_idx: u32,
+    rt_fn: RtFn,
+    param_tys: &[Type],
+    ret_ty: Option<Type>,
+    outer_cc: CallConv,
+    fcfg: shoken::jit::cranelift_codegen::isa::TargetFrontendConfig,
+) {
+    ctx.clear();
+    let preserve_out_ptr = outer_cc == CallConv::PreserveAll && ret_ty.is_some();
+    let mut outer_sig = Signature::new(outer_cc);
+    let mut sysv_sig = Signature::new(CallConv::SystemV);
+    for &t in param_tys {
+        outer_sig.params.push(AbiParam::new(t));
+        sysv_sig.params.push(AbiParam::new(t));
+    }
+    if preserve_out_ptr {
+        outer_sig.params.push(AbiParam::new(I64));
+    }
+    if let Some(r) = ret_ty {
+        if !preserve_out_ptr {
+            outer_sig.returns.push(AbiParam::new(r));
+        }
+        sysv_sig.returns.push(AbiParam::new(r));
+    }
+    ctx.func.signature = outer_sig;
+    ctx.func.name = UserFuncName::user(0, local_idx);
+
+    let mut fb = FunctionBuilder::new(&mut ctx.func, fb_ctx);
+    let entry = fb.create_block();
+    fb.append_block_params_for_function_params(entry);
+    fb.switch_to_block(entry);
+    fb.seal_block(entry);
+
+    let all_params: Vec<Value> = fb.block_params(entry).to_vec();
+    let (call_params, out_ptr) = if preserve_out_ptr {
+        let (head, tail) = all_params.split_at(param_tys.len());
+        (head, Some(tail[0]))
+    } else {
+        (all_params.as_slice(), None)
+    };
+    let rt_ptr = call_params[0];
+
+    let link_slot =
+        fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+    let link_addr = fb.ins().stack_addr(I64, link_slot, 0);
+    let mf = MemFlagsData::trusted();
+
+    let prev = fb.ins().load(I64, mf, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
+    let my_fp = fb.ins().get_frame_pointer(I64);
+    fb.ins().store(mf, prev, link_addr, 0);
+    fb.ins().store(mf, my_fp, link_addr, 8);
+    fb.ins()
+        .store(mf, link_addr, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
+
+    let callee_sig = fb.import_signature(sysv_sig);
+    let uname = fb
+        .func
+        .declare_imported_user_function(UserExternalName::new(1, rt_fn as u32));
+    let callee = fb.import_function(ExtFuncData {
+        name: ExternalName::user(uname),
+        signature: callee_sig,
+        colocated: false,
+        patchable: false,
+    });
+    let call = fb.ins().call(callee, call_params);
+    let results: Vec<Value> = fb.inst_results(call).to_vec();
+
+    fb.ins()
+        .store(mf, prev, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
+    if let Some(optr) = out_ptr {
+        fb.ins().store(mf, results[0], optr, 0);
+        fb.ins().return_(&[]);
+    } else {
+        fb.ins().return_(&results);
+    }
+    fb.finalize(fcfg);
 }

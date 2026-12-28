@@ -168,6 +168,7 @@ enum GuardKey {
     ArrPtr(ValId),
     ArrLen(ValId),
     ObjProp(ValId, ShapeId, u16),
+    EnvSlot(ValId, u16),
     FastMath,
     FastTa,
     FastArray,
@@ -333,6 +334,7 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                     slot,
                     ..
                 } => Some(GuardKey::ObjProp(obj_ref, shape, slot)),
+                SsaOp::LoadEnvSlot { env_ref, slot, .. } => Some(GuardKey::EnvSlot(env_ref, slot)),
                 SsaOp::GuardFastMathValid { .. } => Some(GuardKey::FastMath),
                 SsaOp::GuardFastTaValid { .. } => Some(GuardKey::FastTa),
                 SsaOp::GuardFastArrayValid { .. } => Some(GuardKey::FastArray),
@@ -357,6 +359,7 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                             || func_has_obj_shape_write
                             || written_obj_props.contains(&(s, sl))
                     }
+                    GuardKey::EnvSlot(_, _) => true,
                     GuardKey::ArrPtr(_) | GuardKey::ArrLen(_) => {
                         func_has_heap_any_write || func_has_arr_mut_write
                     }
@@ -392,6 +395,14 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                     });
                     // Store-to-load forwarding for immediate reloads of the same object & slot.
                     seen_guards.insert(GuardKey::ObjProp(or, s, sl), (bb, v));
+                }
+                SsaOp::StoreEnvSlot {
+                    env_ref, slot, val, ..
+                } => {
+                    let (er, sl, v) = (*env_ref, *slot, *val);
+                    seen_guards
+                        .retain(|k, _| !matches!(k, GuardKey::EnvSlot(_, ksl) if *ksl == sl));
+                    seen_guards.insert(GuardKey::EnvSlot(er, sl), (bb, v));
                 }
                 SsaOp::StoreObjPropTransition { .. } => {
                     seen_guards.retain(|k, _| {
@@ -772,7 +783,11 @@ pub(crate) fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::I32AddChecked { deopt, .. }
         | SsaOp::I32SubChecked { deopt, .. }
         | SsaOp::I32MulChecked { deopt, .. }
-        | SsaOp::BoundsCheck { deopt, .. } => Some(deopt),
+        | SsaOp::BoundsCheck { deopt, .. }
+        | SsaOp::LoadGlobalSlot { deopt, .. }
+        | SsaOp::LoadGlobalLex { deopt, .. }
+        | SsaOp::LoadEnvSlot { deopt, .. }
+        | SsaOp::StoreEnvSlot { deopt, .. } => Some(deopt),
         _ => None,
     }
 }

@@ -38,6 +38,21 @@ pub struct BuildContext<'a> {
     pub mono_props: &'a HashMap<String, MonoPropHint>,
     /// Pre-built object literal shapes and shape transitions.
     pub shapes: &'a LiteralShapeCatalog,
+    /// Non-shadowed `globalThis` own data property slots `(global_obj_ref, proto_epoch, slot)`.
+    pub global_var_slots: &'a HashMap<String, (u32, u32, u16)>,
+    /// Top-level global lexical (`let`/`const`) cell hints.
+    pub global_lex_slots: &'a HashMap<String, GlobalLexHint>,
+    /// Hot closure candidates (sorted by descending call count) for guarded 2-way inlining.
+    pub hot_closures: &'a [CalleeTarget],
+}
+
+/// Snapshot metadata for a top-level global lexical (`let`/`const`) binding.
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalLexHint {
+    pub slot: u32,
+    pub is_const: bool,
+    pub arr_elem_kind: Option<u8>,
+    pub ta_kind: Option<TypedArrayKind>,
 }
 
 /// Target metadata for a candidate inlineable JS function.
@@ -53,6 +68,8 @@ pub struct CalleeTarget {
     /// under global reassignment, deletion, and `vm.runInContext` swaps, and
     /// hoisted out of loops by LICM).
     pub global_slot: Option<(u32, u32, u16)>,
+    /// Captured outer `JsEnv` bindings for closure-call inlining.
+    pub outer_envs: Vec<crate::feedback::EnvBindingInfo>,
 }
 
 /// Known monomorphic own-property slot layout for a property name.
@@ -115,6 +132,7 @@ pub(super) struct InlineFrame {
     pub(super) return_incomings: Vec<(BlockId, ValId, SsaType)>,
     pub(super) saved_vars: HashMap<String, VarBinding>,
     pub(super) saved_consts: HashSet<String>,
+    pub(super) saved_env_vars: HashMap<String, (ValId, u16, bool)>,
 }
 
 enum EvalMemberProp<'a> {
@@ -142,6 +160,7 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
         terminated: false,
         vars: HashMap::default(),
         const_vars: HashSet::default(),
+        env_vars: HashMap::default(),
         self_name: func.name.clone(),
         is_strict: func.is_strict,
         loops: Vec::new(),
@@ -275,6 +294,9 @@ pub(super) struct Builder<'a> {
     pub(super) terminated: bool,
     pub(super) vars: HashMap<String, VarBinding>,
     pub(super) const_vars: HashSet<String>,
+    /// Captured `depth == 0` outer `JsEnv` bindings `(env_val, slot, is_const)`
+    /// active while lowering an inlined closure body.
+    pub(super) env_vars: HashMap<String, (ValId, u16, bool)>,
     pub(super) self_name: Option<String>,
     is_strict: bool,
     loops: Vec<LoopTargets>,
@@ -804,11 +826,16 @@ impl<'a> Builder<'a> {
                 let mut cont_args = Vec::with_capacity(loop_vars.len());
                 for (idx, (vn, &pty)) in loop_vars.iter().zip(&phi_types).enumerate() {
                     let vb = self.vars[vn].clone();
+                    let wider = unify_ssa_types(Some(pty), Some(vb.ty));
+                    if wider != pty {
+                        self.loops.last_mut()?.widened_types[idx] = Some(wider);
+                        need_widen = true;
+                        break;
+                    }
                     if let Some(coerced) = self.coerce_to(vb.val, vb.ty, pty) {
                         cont_args.push(coerced);
                     } else {
-                        let widened = unify_ssa_types(Some(pty), Some(vb.ty));
-                        self.loops.last_mut()?.widened_types[idx] = Some(widened);
+                        self.loops.last_mut()?.widened_types[idx] = Some(SsaType::Any);
                         need_widen = true;
                         break;
                     }
@@ -946,11 +973,55 @@ impl<'a> Builder<'a> {
                 Some(VarBinding::plain(res, SsaType::Any))
             }
             Expr::Ident(name) => {
-                if name == "undefined" && !self.vars.contains_key(name) {
+                if let Some(vb) = self.vars.get(name) {
+                    return Some(vb.clone());
+                }
+                if let Some(&(env_ref, slot, _)) = self.env_vars.get(name) {
+                    let d = self.make_deopt(deopt_reason::PARAM_TYPE);
+                    let v = self.emit(
+                        SsaType::Any,
+                        SsaOp::LoadEnvSlot {
+                            env_ref,
+                            slot,
+                            deopt: d,
+                        },
+                    );
+                    return Some(VarBinding::plain(v, SsaType::Any));
+                }
+                if name == "undefined" {
                     let v = self.emit(SsaType::Any, SsaOp::ConstBits(JsValue::UNDEFINED.to_bits()));
                     return Some(VarBinding::plain(v, SsaType::Any));
                 }
-                self.vars.get(name).cloned()
+                if let Some(&hint) = self.ctx.global_lex_slots.get(name) {
+                    let d = self.make_deopt(deopt_reason::CALLEE);
+                    let v = self.emit(
+                        SsaType::Any,
+                        SsaOp::LoadGlobalLex {
+                            slot: hint.slot,
+                            is_const: hint.is_const,
+                            name: name.clone(),
+                            deopt: d,
+                        },
+                    );
+                    return Some(VarBinding::plain(v, SsaType::Any));
+                }
+                if let Some(&(global_obj_ref, proto_epoch, slot)) =
+                    self.ctx.global_var_slots.get(name)
+                {
+                    let d = self.make_deopt(deopt_reason::CALLEE);
+                    let v = self.emit(
+                        SsaType::Any,
+                        SsaOp::LoadGlobalSlot {
+                            global_obj_ref,
+                            proto_epoch,
+                            slot,
+                            name: name.clone(),
+                            deopt: d,
+                        },
+                    );
+                    return Some(VarBinding::plain(v, SsaType::Any));
+                }
+                None
             }
             Expr::Unary(op, arg) => self.lower_unary(*op, arg),
             Expr::Binary(op, left, right) => self.lower_binary(*op, left, right),
@@ -1186,7 +1257,45 @@ impl<'a> Builder<'a> {
     ) -> Option<VarBinding> {
         match target {
             AssignTarget::Ident(name) => {
-                if !self.vars.contains_key(name) || self.const_vars.contains(name) {
+                if !self.vars.contains_key(name) {
+                    if let Some(&(env_ref, slot, is_const)) = self.env_vars.get(name) {
+                        if is_const {
+                            return None;
+                        }
+                        let new_binding = if op == AssignOp::Assign {
+                            self.lower_expr_binding(value)?
+                        } else {
+                            let bin = assign_to_binop(op)?;
+                            let d = self.make_deopt(deopt_reason::PARAM_TYPE);
+                            let cur_v = self.emit(
+                                SsaType::Any,
+                                SsaOp::LoadEnvSlot {
+                                    env_ref,
+                                    slot,
+                                    deopt: d,
+                                },
+                            );
+                            let cur = VarBinding::plain(cur_v, SsaType::Any);
+                            let rv = self.lower_expr_binding(value)?;
+                            self.lower_binop_values(bin, cur, rv, None)?
+                        };
+                        let boxed =
+                            self.coerce_to(new_binding.val, new_binding.ty, SsaType::Any)?;
+                        let d = self.make_deopt(deopt_reason::PARAM_TYPE);
+                        self.emit(
+                            SsaType::Bool,
+                            SsaOp::StoreEnvSlot {
+                                env_ref,
+                                slot,
+                                val: boxed,
+                                deopt: d,
+                            },
+                        );
+                        return Some(new_binding);
+                    }
+                    return None;
+                }
+                if self.const_vars.contains(name) {
                     return None;
                 }
                 let new_binding = if op == AssignOp::Assign {

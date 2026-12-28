@@ -41,11 +41,11 @@ use crate::gc::{
     OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN, OBJ_OFF_TA_DATA_PTR, OBJ_OFF_TA_KIND,
     OBJ_OFF_TA_LIVE_LEN, RT_OFF_CALL_DEPTH, RT_OFF_FAST_ARRAY_PROTO, RT_OFF_FAST_MATH_VALID,
     RT_OFF_FAST_TA_VALID, RT_OFF_GLOBAL_OBJ, RT_OFF_PROTO_EPOCH, RT_OFF_SHADOW_PTR,
-    RT_OFF_SSA_EXIT_FRAME,
 };
 use crate::jit_ssa::agg::{
-    self, box_for_deopt, emit_box_f64, emit_gc_write_barrier, emit_js_f64_to_i32,
-    emit_load_arr_elem, emit_load_ta_elem, emit_obj_ptr, emit_store_arr_elem, emit_store_ta_elem,
+    self, box_for_deopt, build_rt_trampoline, emit_box_f64, emit_gc_write_barrier,
+    emit_js_f64_to_i32, emit_load_arr_elem, emit_load_ta_elem, emit_obj_ptr, emit_store_arr_elem,
+    emit_store_ta_elem,
 };
 use crate::jit_ssa::deopt::SsaStackMapEntry;
 use crate::jit_ssa::ir::{CmpOp, DeoptId, SsaFunc, SsaOp, SsaTerm, SsaType, ValId};
@@ -88,7 +88,10 @@ struct AliasFlags {
     ta_data: MemFlagsData,
     arr_header: MemFlagsData,
     arr_data: MemFlagsData,
+    env_header: MemFlagsData,
+    global_lex: MemFlagsData,
     obj_props: HashMap<u16, MemFlagsData>,
+    env_slots: HashMap<u16, MemFlagsData>,
 }
 
 impl AliasFlags {
@@ -106,6 +109,8 @@ impl AliasFlags {
         let ta_data = reg(4, "ta_data");
         let arr_header = reg(5, "arr_header");
         let arr_data = reg(6, "arr_data");
+        let env_header = reg(7, "env_header");
+        let global_lex = reg(8, "global_lex");
         Self {
             rt_vmctx,
             obj_header,
@@ -113,7 +118,10 @@ impl AliasFlags {
             ta_data,
             arr_header,
             arr_data,
+            env_header,
+            global_lex,
             obj_props: HashMap::default(),
+            env_slots: HashMap::default(),
         }
     }
 
@@ -122,6 +130,16 @@ impl AliasFlags {
             let ar = fb.func.dfg.alias_regions.insert(AliasRegionData {
                 user_id: 1000 + u32::from(slot),
                 description: Cow::Borrowed("obj_prop"),
+            });
+            MemFlagsData::trusted().with_alias_region(Some(ar))
+        })
+    }
+
+    fn env_slot(&mut self, fb: &mut FunctionBuilder<'_>, slot: u16) -> MemFlagsData {
+        *self.env_slots.entry(slot).or_insert_with(|| {
+            let ar = fb.func.dfg.alias_regions.insert(AliasRegionData {
+                user_id: 2000 + u32::from(slot),
+                description: Cow::Borrowed("env_slot"),
             });
             MemFlagsData::trusted().with_alias_region(Some(ar))
         })
@@ -138,8 +156,10 @@ const FN_TRAMP_ALLOC_OBJ: u32 = 5;
 const FN_TRAMP_ALLOC_ARR: u32 = 6;
 const FN_TRAMP_ARR_PUSH: u32 = 7;
 const FN_TRAMP_OBJ_TRANS: u32 = 8;
-const FN_SSA_FAST: u32 = 9;
-const FN_SSA_STD: u32 = 10;
+const FN_TRAMP_ENV_BARRIER: u32 = 9;
+const FN_TRAMP_CALL_JS: u32 = 10;
+const FN_SSA_FAST: u32 = 11;
+const FN_SSA_STD: u32 = 12;
 
 struct PendingReloc {
     site_off: usize,
@@ -165,7 +185,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
     let mut ctrl = ControlPlane::default();
 
     let mut code = Vec::with_capacity(4096);
-    let mut func_offsets = [0usize; 11];
+    let mut func_offsets = [0usize; 13];
     let mut relocs: Vec<PendingReloc> = Vec::new();
     let mut got_relocs: Vec<(usize, i64, u16)> = Vec::new();
     let mut got_rt_fns: Vec<u16> = Vec::new();
@@ -341,6 +361,16 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
             .iter()
             .any(|i| matches!(i.op, SsaOp::StoreObjPropTransition { .. }))
     });
+    let has_store_env = func.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, SsaOp::StoreEnvSlot { .. }))
+    });
+    let has_call_js = func.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, SsaOp::CallJsVal { .. }))
+    });
     if has_alloc_obj {
         build_rt_trampoline(
             &mut ctx,
@@ -392,6 +422,32 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
             fcfg,
         );
         emit_compiled(FN_TRAMP_OBJ_TRANS, &mut ctx, false)?;
+    }
+    if has_store_env {
+        build_rt_trampoline(
+            &mut ctx,
+            &mut fb_ctx,
+            FN_TRAMP_ENV_BARRIER,
+            RtFn::GcBarrierEnv,
+            &[I64, I32],
+            None,
+            CallConv::PreserveAll,
+            fcfg,
+        );
+        emit_compiled(FN_TRAMP_ENV_BARRIER, &mut ctx, false)?;
+    }
+    if has_call_js {
+        build_rt_trampoline(
+            &mut ctx,
+            &mut fb_ctx,
+            FN_TRAMP_CALL_JS,
+            RtFn::SsaCallJs,
+            &[I64, I64, I64, I32],
+            Some(I64),
+            CallConv::PreserveAll,
+            fcfg,
+        );
+        emit_compiled(FN_TRAMP_CALL_JS, &mut ctx, false)?;
     }
 
     // 9: Inner fast-ABI JS-SSA function body (with `user_stack_maps`!).
@@ -468,93 +524,6 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         fast_offset,
         stack_maps,
     })
-}
-
-/// Builds a tiny Cranelift frame-pointer trampoline (`preserve_frame_pointers = true`)
-/// that links `[prev_link, get_frame_pointer()]` onto `rt.ssa_exit_frame`,
-/// invokes `rt_fn`, restores `rt.ssa_exit_frame`, and returns.
-#[allow(clippy::too_many_arguments)]
-fn build_rt_trampoline(
-    ctx: &mut Context,
-    fb_ctx: &mut FunctionBuilderContext,
-    local_idx: u32,
-    rt_fn: RtFn,
-    param_tys: &[Type],
-    ret_ty: Option<Type>,
-    outer_cc: CallConv,
-    fcfg: shoken::jit::cranelift_codegen::isa::TargetFrontendConfig,
-) {
-    ctx.clear();
-    let preserve_out_ptr = outer_cc == CallConv::PreserveAll && ret_ty.is_some();
-    let mut outer_sig = Signature::new(outer_cc);
-    let mut sysv_sig = Signature::new(CallConv::SystemV);
-    for &t in param_tys {
-        outer_sig.params.push(AbiParam::new(t));
-        sysv_sig.params.push(AbiParam::new(t));
-    }
-    if preserve_out_ptr {
-        // Cranelift's `preserve_all` ABI requires zero return values; pass an
-        // out-pointer as the final parameter so the trampoline writes the result.
-        outer_sig.params.push(AbiParam::new(I64));
-    }
-    if let Some(r) = ret_ty {
-        if !preserve_out_ptr {
-            outer_sig.returns.push(AbiParam::new(r));
-        }
-        sysv_sig.returns.push(AbiParam::new(r));
-    }
-    ctx.func.signature = outer_sig;
-    ctx.func.name = UserFuncName::user(0, local_idx);
-
-    let mut fb = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-    let entry = fb.create_block();
-    fb.append_block_params_for_function_params(entry);
-    fb.switch_to_block(entry);
-    fb.seal_block(entry);
-
-    let all_params: Vec<Value> = fb.block_params(entry).to_vec();
-    let (call_params, out_ptr) = if preserve_out_ptr {
-        let (head, tail) = all_params.split_at(param_tys.len());
-        (head, Some(tail[0]))
-    } else {
-        (all_params.as_slice(), None)
-    };
-    let rt_ptr = call_params[0];
-
-    let link_slot =
-        fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
-    let link_addr = fb.ins().stack_addr(I64, link_slot, 0);
-    let mf = MemFlagsData::trusted();
-
-    let prev = fb.ins().load(I64, mf, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
-    let my_fp = fb.ins().get_frame_pointer(I64);
-    fb.ins().store(mf, prev, link_addr, 0);
-    fb.ins().store(mf, my_fp, link_addr, 8);
-    fb.ins()
-        .store(mf, link_addr, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
-
-    let callee_sig = fb.import_signature(sysv_sig);
-    let uname = fb
-        .func
-        .declare_imported_user_function(UserExternalName::new(1, rt_fn as u32));
-    let callee = fb.import_function(ExtFuncData {
-        name: ExternalName::user(uname),
-        signature: callee_sig,
-        colocated: false,
-        patchable: false,
-    });
-    let call = fb.ins().call(callee, call_params);
-    let results: Vec<Value> = fb.inst_results(call).to_vec();
-
-    fb.ins()
-        .store(mf, prev, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
-    if let Some(optr) = out_ptr {
-        fb.ins().store(mf, results[0], optr, 0);
-        fb.ins().return_(&[]);
-    } else {
-        fb.ins().return_(&results);
-    }
-    fb.finalize(fcfg);
 }
 
 /// Builds the `CompiledJsFn` (`(rt_ptr, ret_this, args_base, argc, env_ref) -> i32`)
@@ -785,6 +754,20 @@ fn build_ssa_fast_body(
         Some(I32),
         CallConv::SystemV,
     );
+    let tramp_env_barrier = import_local_fn(
+        &mut fb,
+        FN_TRAMP_ENV_BARRIER,
+        &[I64, I32],
+        None,
+        CallConv::PreserveAll,
+    );
+    let tramp_call_js = import_local_fn(
+        &mut fb,
+        FN_TRAMP_CALL_JS,
+        &[I64, I64, I64, I32, I64],
+        None,
+        CallConv::PreserveAll,
+    );
 
     // Precompute statically non-GC values (`BoxI32`, `BoxF64`, `BoxBool`, non-GC
     // `ConstBits`) so property/array stores skip the GC write barrier safely.
@@ -928,7 +911,18 @@ fn build_ssa_fast_body(
     for bb_id in rpo {
         let bb_idx = bb_id.0 as usize;
         let sb = &func.blocks[bb_idx];
-        fb.switch_to_block(clif_blocks[bb_idx].unwrap());
+        let clif_bb = clif_blocks[bb_idx].unwrap();
+        if bb_idx != 0
+            && sb
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, SsaOp::CallJsVal { .. }))
+        {
+            fb.set_cold_block(clif_bb);
+        }
+        fb.switch_to_block(clif_bb);
+        let mut block_checked_env_slots: crate::fxhash::FxHashSet<(ValId, u16)> =
+            crate::fxhash::FxHashSet::default();
         if bb_idx == 0
             && let Some(slot) = loop_tick_slot
         {
@@ -1633,6 +1627,106 @@ fn build_ssa_fast_body(
                         );
                     }
                     fb.ins().iconst(I8, 1)
+                }
+
+                // --- Global, closure environment, and general JS calls ---
+                SsaOp::LoadGlobalSlot {
+                    global_obj_ref,
+                    proto_epoch,
+                    slot,
+                    deopt,
+                    ..
+                } => {
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    let pmf = flags.obj_prop(&mut fb, *slot);
+                    agg::emit_load_global_slot(
+                        &mut fb,
+                        rt_ptr,
+                        *global_obj_ref,
+                        *proto_epoch,
+                        *slot,
+                        flags.rt_vmctx,
+                        flags.obj_header,
+                        pmf,
+                        dbb,
+                    )
+                }
+                SsaOp::LoadGlobalLex { slot, deopt, .. } => {
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    agg::emit_load_global_lex(
+                        &mut fb,
+                        rt_ptr,
+                        *slot,
+                        flags.rt_vmctx,
+                        flags.global_lex,
+                        dbb,
+                    )
+                }
+                SsaOp::IsCallee {
+                    callee,
+                    expected_table_slot,
+                } => agg::emit_is_callee(
+                    &mut fb,
+                    rt_ptr,
+                    vals[callee],
+                    *expected_table_slot,
+                    flags.rt_vmctx,
+                    flags.obj_header,
+                ),
+                SsaOp::LoadFnEnv { callee } => agg::emit_load_fn_env(
+                    &mut fb,
+                    rt_ptr,
+                    vals[callee],
+                    flags.rt_vmctx,
+                    flags.obj_header,
+                ),
+                SsaOp::LoadEnvSlot {
+                    env_ref,
+                    slot,
+                    deopt,
+                } => {
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    let sf = flags.env_slot(&mut fb, *slot);
+                    block_checked_env_slots.insert((*env_ref, *slot));
+                    agg::emit_load_env_slot(
+                        &mut fb,
+                        rt_ptr,
+                        vals[env_ref],
+                        *slot,
+                        flags.rt_vmctx,
+                        flags.env_header,
+                        sf,
+                        dbb,
+                    )
+                }
+                SsaOp::StoreEnvSlot {
+                    env_ref,
+                    slot,
+                    val,
+                    deopt,
+                } => {
+                    let skip_tdz = !block_checked_env_slots.insert((*env_ref, *slot));
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    let sf = flags.env_slot(&mut fb, *slot);
+                    agg::emit_store_env_slot(
+                        &mut fb,
+                        rt_ptr,
+                        vals[env_ref],
+                        *slot,
+                        vals[val],
+                        non_gc_vals.contains(val),
+                        skip_tdz,
+                        flags.rt_vmctx,
+                        flags.env_header,
+                        sf,
+                        tramp_env_barrier,
+                        dbb,
+                    );
+                    fb.ins().iconst(I8, 1)
+                }
+                SsaOp::CallJsVal { callee, args } => {
+                    let avals: Vec<Value> = args.iter().map(|a| vals[a]).collect();
+                    agg::emit_call_js_val(&mut fb, rt_ptr, vals[callee], &avals, tramp_call_js)
                 }
 
                 // --- Direct calls & cooperative loop safepoints ---
