@@ -757,6 +757,9 @@ impl super::Runtime {
                 self.patch_func_table_slot(slot, ptr);
             }
             for (meta, maps, ssa_std_ptr, ssa_fast_ptr) in ssa_installs {
+                if self.ssa_tier2_metas.contains_key(&meta.compile_id) {
+                    continue;
+                }
                 self.ssa_stack_maps.register(sid, &meta.arena, maps);
                 let key = meta.compile_id;
                 let std_slot = meta.table_slot;

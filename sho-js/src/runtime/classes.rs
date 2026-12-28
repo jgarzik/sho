@@ -604,7 +604,7 @@ impl Runtime {
                 let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
                     let bundle =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            let ssa_funcs = ssa_job.compile_all();
+                            let ssa_funcs = ssa_job.compile_all(cache.as_deref());
                             let mut slot_overrides = crate::fxhash::FxHashMap::default();
                             let mut needs_baseline = ssa_funcs.is_empty();
                             if !ssa_funcs.is_empty() {
@@ -990,6 +990,7 @@ impl Runtime {
             global_var_slots,
             global_lex_slots,
             hot_closures,
+            used_compile_ids: self.ssa_tier2_metas.keys().copied().collect(),
             targets,
         }
     }
@@ -1906,12 +1907,17 @@ struct SsaTier2Job {
     global_var_slots: crate::fxhash::FxHashMap<String, (u32, u32, u16)>,
     global_lex_slots: crate::fxhash::FxHashMap<String, crate::jit_ssa::build::GlobalLexHint>,
     hot_closures: Vec<crate::jit_ssa::CalleeTarget>,
+    used_compile_ids: Vec<u64>,
     targets: Vec<SsaTier2Target>,
 }
 
 impl SsaTier2Job {
-    fn compile_all(self) -> Vec<crate::runtime::SsaCompiledEntry> {
+    fn compile_all(
+        self,
+        cache: Option<&dyn shoken::CodeCache>,
+    ) -> Vec<crate::runtime::SsaCompiledEntry> {
         let mut out = Vec::new();
+        let mut batch_ids: Vec<u64> = self.used_compile_ids;
         for t in &self.targets {
             let ctx = crate::jit_ssa::BuildContext {
                 script_id: self.script_id,
@@ -1933,9 +1939,31 @@ impl SsaTier2Job {
             if !crate::jit_ssa::optimize_ssa_func(&mut ssa) {
                 continue;
             }
-            let compile_id = crate::jit_ssa::next_ssa_compile_id();
-            let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, compile_id) else {
-                continue;
+            let (compile_id, compiled) = if let Some(c) = cache
+                && crate::jit_ssa::is_ssa_func_pic_cacheable(&ssa)
+            {
+                let (key, det_id) = crate::jit_ssa::ssa_cache_key_and_compile_id(&ssa, c);
+                if !batch_ids.contains(&det_id) {
+                    batch_ids.push(det_id);
+                    let Ok((compiled, _hit)) =
+                        crate::jit_ssa::lower_ssa_func_cached(&ssa, det_id, &key, c)
+                    else {
+                        continue;
+                    };
+                    (det_id, compiled)
+                } else {
+                    let id = crate::jit_ssa::next_ssa_compile_id();
+                    let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, id) else {
+                        continue;
+                    };
+                    (id, compiled)
+                }
+            } else {
+                let id = crate::jit_ssa::next_ssa_compile_id();
+                let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, id) else {
+                    continue;
+                };
+                (id, compiled)
             };
             out.push(crate::runtime::SsaCompiledEntry {
                 compile_id,

@@ -71,6 +71,17 @@ pub struct SsaCompiledFunc {
     pub stack_maps: Vec<SsaStackMapEntry>,
 }
 
+/// Relocatable, ASLR-neutral lowered JS-SSA machine-code bundle before runtime
+/// `RtFn` GOT patching and W^X publication.
+pub(crate) struct LoweredSsaArtifact {
+    pub code: Vec<u8>,
+    pub std_offset: usize,
+    pub fast_offset: Option<usize>,
+    pub got_base: usize,
+    pub got_rt_fns: Vec<u16>,
+    pub raw_stack_maps: Vec<(usize, Vec<u32>, Vec<u32>)>,
+}
+
 #[inline]
 fn ssa_clif_ty(ty: SsaType) -> Type {
     match ty {
@@ -179,6 +190,16 @@ fn align_code(code: &mut Vec<u8>) {
 /// into an executable W^X [`CodeArena`] with `user_stack_maps` and native
 /// standard + fast ABI entry points.
 pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc, String> {
+    let artifact = lower_ssa_func_unpatched(func, compile_id)?;
+    crate::jit_ssa::cache::materialize_ssa_artifact(artifact)
+}
+
+/// Lowers `func` to relocatable x86-64-v3 machine code with zeroed local GOT
+/// slots (patched at materialization time with current-process `RtFn` pointers).
+pub(crate) fn lower_ssa_func_unpatched(
+    func: &SsaFunc,
+    compile_id: u64,
+) -> Result<LoweredSsaArtifact, String> {
     let isa = x86_64_v3_speed_isa().map_err(|e| format!("SSA speed ISA init failed: {e}"))?;
     let mut ctx = Context::new();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -473,22 +494,18 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         code[r.site_off..r.site_off + 4].copy_from_slice(&disp32.to_le_bytes());
     }
 
-    // Append 8-byte-aligned local GOT for `RtFn` calls.
-    if !got_rt_fns.is_empty() {
+    // Append 8-byte-aligned local GOT placeholder slots for `RtFn` calls
+    // (left zeroed here so cached artifacts carry zero ASLR pointers).
+    let got_base = if !got_rt_fns.is_empty() {
         let rem = code.len() & 7;
         if rem != 0 {
             code.resize(code.len() + (8 - rem), 0xCC);
         }
-        let got_base = code.len();
-        for &rt_id in &got_rt_fns {
-            let rt_fn = RtFn::from_index(rt_id as usize)
-                .ok_or_else(|| format!("invalid RtFn index {rt_id}"))?;
-            let addr = rt_fn.native_ptr() as usize as u64;
-            code.extend_from_slice(&addr.to_le_bytes());
-        }
+        let base = code.len();
+        code.resize(base + got_rt_fns.len() * 8, 0);
         for (site_off, addend, rt_id) in got_relocs {
             let entry_idx = got_rt_fns.iter().position(|&id| id == rt_id).unwrap();
-            let got_slot_off = got_base + entry_idx * 8;
+            let got_slot_off = base + entry_idx * 8;
             let disp = (got_slot_off as i64)
                 .wrapping_add(addend)
                 .wrapping_sub(site_off as i64);
@@ -496,33 +513,19 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
                 i32::try_from(disp).map_err(|_| format!("SSA GOT reloc overflow: {disp}"))?;
             code[site_off..site_off + 4].copy_from_slice(&disp32.to_le_bytes());
         }
-    }
-
-    let arena = Arc::new(
-        CodeArena::publish(&code).map_err(|e| format!("SSA CodeArena publish failed: {e}"))?,
-    );
-    let base_addr = arena.base() as usize;
-    let mut stack_maps: Vec<SsaStackMapEntry> = raw_stack_maps
-        .into_iter()
-        .map(|(off, any_offsets, obj_offsets)| SsaStackMapEntry {
-            pc: base_addr + off,
-            any_offsets,
-            obj_offsets,
-        })
-        .collect();
-    stack_maps.sort_unstable_by_key(|e| e.pc);
-
-    let fast_offset = if func.param_count <= 3 {
-        Some(CodeOffset(func_offsets[FN_SSA_FAST as usize]))
+        base
     } else {
-        None
+        code.len()
     };
 
-    Ok(SsaCompiledFunc {
-        arena,
-        std_offset: CodeOffset(func_offsets[FN_SSA_STD as usize]),
+    let fast_offset = (func.param_count <= 3).then_some(func_offsets[FN_SSA_FAST as usize]);
+    Ok(LoweredSsaArtifact {
+        code,
+        std_offset: func_offsets[FN_SSA_STD as usize],
         fast_offset,
-        stack_maps,
+        got_base,
+        got_rt_fns,
+        raw_stack_maps,
     })
 }
 

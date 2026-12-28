@@ -25,6 +25,8 @@ const CACHE_FORMAT_VERSION: u32 = 2;
 const CRANELIFT_CODEGEN_EPOCH: u64 = 1;
 /// Cranelift Tier-2 optimizing compiler cache tier tag.
 pub const CACHE_TIER_CRANELIFT: u8 = 2;
+/// `sho-js` Rank-2 JS-SSA Tier-2 PIC kernel cache tier tag.
+pub const CACHE_TIER_JS_SSA: u8 = 4;
 
 const HEADER_BYTES: usize = 8 + 4 + 8 + 8 + 8 + 8 + 32 + 4 + 16; // 96 bytes
 
@@ -56,6 +58,20 @@ impl CodeCacheKey {
             compiler_fingerprint: compiler_build_fingerprint(),
             config_hash: compile_config_hash(config),
             tier: CACHE_TIER_CRANELIFT,
+        }
+    }
+
+    /// Builds a [`CodeCacheKey`] for a PIC-eligible `sho-js` Rank-2 JS-SSA
+    /// native kernel identified by canonical SSA digest `ssa_hash` and
+    /// runtime-layout fingerprint `abi_version`.
+    pub fn for_js_ssa(ssa_hash: [u8; 32], abi_version: u64) -> Self {
+        Self {
+            wasm_hash: ssa_hash,
+            abi_version,
+            cpu_features: host_cpu_feature_mask(),
+            compiler_fingerprint: compiler_build_fingerprint(),
+            config_hash: 0,
+            tier: CACHE_TIER_JS_SSA,
         }
     }
 

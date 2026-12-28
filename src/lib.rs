@@ -61,7 +61,10 @@ pub(crate) mod x64;
 pub use binary::{
     DecodeConfig, DecodeError, GlobalType, HeapType, Limits, MemType, RefType, TableType, ValType,
 };
-pub use cache::{CodeCache, CodeCacheKey, split_cached_pic_for_shared_memfd};
+pub use cache::{
+    CACHE_TIER_CRANELIFT, CACHE_TIER_JS_SSA, CodeCache, CodeCacheKey,
+    split_cached_pic_for_shared_memfd,
+};
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use gc::{GcRef, I31};
 pub use ipc::{
