@@ -407,6 +407,35 @@ fn resume_ssa_deopt(
     rt.vm_stack.push(this_val);
     rt.vm_stack
         .resize(stack_base + 1 + val_count, JsValue::UNDEFINED);
+    // Rematerialize pure SSA constants and boxed/negated constants directly from
+    // `func` so cold mid-deopt stubs never spill constants onto the stack.
+    let mut remat_const = vec![false; val_count];
+    for b in &func.blocks {
+        for inst in &b.insts {
+            let cv = match inst.op {
+                SsaOp::ConstI32(n) => Some(JsValue::from_i32(n)),
+                SsaOp::ConstF64(bits) => Some(JsValue::from_number(f64::from_bits(bits))),
+                SsaOp::ConstBool(flag) => Some(JsValue::from_bool(flag)),
+                SsaOp::ConstBits(bits) => Some(JsValue::from_bits(bits)),
+                SsaOp::BoxI32(v) | SsaOp::BoxF64(v) | SsaOp::BoxBool(v)
+                    if remat_const[v.0 as usize] =>
+                {
+                    Some(rt.vm_stack[stack_base + 1 + v.0 as usize])
+                }
+                SsaOp::F64Neg(v) if remat_const[v.0 as usize] => {
+                    let n = rt.vm_stack[stack_base + 1 + v.0 as usize]
+                        .as_number()
+                        .unwrap_or(f64::NAN);
+                    Some(JsValue::from_number(-n))
+                }
+                _ => None,
+            };
+            if let Some(v) = cv {
+                rt.vm_stack[stack_base + 1 + inst.id.0 as usize] = v;
+                remat_const[inst.id.0 as usize] = true;
+            }
+        }
+    }
     for (&vid, &val) in live_ids.iter().zip(live_vals.iter()) {
         rt.vm_stack[stack_base + 1 + vid.0 as usize] = val;
     }

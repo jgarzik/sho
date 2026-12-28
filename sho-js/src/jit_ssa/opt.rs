@@ -1538,14 +1538,31 @@ pub fn compute_deopt_liveness(func: &mut SsaFunc) {
         }
     }
 
-    // 2. Map every ValId -> SsaType for serializing live values.
+    // 2. Map every ValId -> SsaType for serializing live values, and collect
+    //    pure constant / boxed-constant definitions that `resume_ssa_deopt`
+    //    rematerializes from `SsaFunc` directly (avoiding spilling constants
+    //    in every cold deopt stub).
     let mut val_types: HashMap<ValId, SsaType> = HashMap::default();
+    let mut const_vals: HashSet<ValId> = HashSet::default();
     for b in &func.blocks {
         for &(pid, ty) in &b.params {
             val_types.insert(pid, ty);
         }
         for inst in &b.insts {
             val_types.insert(inst.id, inst.ty);
+            let is_const = match inst.op {
+                SsaOp::ConstI32(_)
+                | SsaOp::ConstF64(_)
+                | SsaOp::ConstBool(_)
+                | SsaOp::ConstBits(_) => true,
+                SsaOp::BoxI32(v) | SsaOp::BoxF64(v) | SsaOp::BoxBool(v) | SsaOp::F64Neg(v) => {
+                    const_vals.contains(&v)
+                }
+                _ => false,
+            };
+            if is_const {
+                const_vals.insert(inst.id);
+            }
         }
     }
 
@@ -1613,6 +1630,9 @@ pub fn compute_deopt_liveness(func: &mut SsaFunc) {
                     let mut live: Vec<(ValId, SsaType)> = live_before[inst_idx]
                         .iter()
                         .filter_map(|&v| {
+                            if const_vals.contains(&v) {
+                                return None;
+                            }
                             let ty = *val_types.get(&v)?;
                             if ty == SsaType::Ptr {
                                 None

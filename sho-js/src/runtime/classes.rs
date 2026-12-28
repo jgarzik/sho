@@ -548,6 +548,7 @@ impl Runtime {
             };
             if let Some(clif) = clif_opt {
                 let export_slots = script.export_slots.clone();
+                let is_delazified = script.is_delazified;
                 let mut referenced_callees = crate::fxhash::FxHashSet::default();
                 for ast in script.feedback.func_asts.iter().flatten() {
                     for stmt in &ast.body {
@@ -586,6 +587,7 @@ impl Runtime {
                 let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
                     let ssa_funcs = ssa_job.compile_all();
                     let mut slot_overrides = crate::fxhash::FxHashMap::default();
+                    let mut all_callable_covered = !ssa_funcs.is_empty();
                     if !ssa_funcs.is_empty() {
                         let mut ssa_slots = crate::fxhash::FxHashSet::default();
                         for e in &ssa_funcs {
@@ -597,22 +599,31 @@ impl Runtime {
                         let mut exp_i = 0usize;
                         for (def_idx, func) in clif.funcs.iter().enumerate() {
                             if !func.export_name.is_empty() {
-                                if let Some(&slot) = export_slots.get(exp_i)
-                                    && ssa_slots.contains(&slot)
-                                {
-                                    slot_overrides.insert(def_idx as u32, slot);
+                                if let Some(&slot) = export_slots.get(exp_i) {
+                                    if ssa_slots.contains(&slot) {
+                                        slot_overrides.insert(def_idx as u32, slot);
+                                    } else if is_delazified || func.export_name != "f0" {
+                                        all_callable_covered = false;
+                                    }
                                 }
                                 exp_i += 1;
                             }
                         }
                     }
-                    let baseline = crate::clif_emit::compile_clif_module_with_slot_overrides(
-                        &clif,
-                        true,
-                        cache.as_deref(),
-                        &slot_overrides,
-                    )
-                    .ok();
+                    // Skip baseline Tier-2 Cranelift compilation when every callable
+                    // export in `clif` is already specialized by `ssa_funcs` (Tier-1
+                    // remains installed as the cold deopt fallback).
+                    let baseline = if all_callable_covered {
+                        None
+                    } else {
+                        crate::clif_emit::compile_clif_module_with_slot_overrides(
+                            &clif,
+                            true,
+                            cache.as_deref(),
+                            &slot_overrides,
+                        )
+                        .ok()
+                    };
                     let _ = job_slot.set(crate::runtime::Tier2Bundle {
                         baseline,
                         ssa_funcs,

@@ -680,10 +680,17 @@ mod native_jit_tests {
             "Tier-2 promotion should patch func_table slot to newly compiled CodeArena"
         );
         let script = rt.scripts[script_id as usize].as_ref().unwrap();
-        assert_eq!(
-            script.retired_arenas.len(),
-            1,
-            "Tier-1 arena must be retained in retired_arenas until script unload"
+        let tier1_retained = script
+            .native_code
+            .iter()
+            .chain(script.retired_arenas.iter())
+            .any(|a| {
+                let addr = tier1_ptr as usize;
+                addr >= a.base() as usize && addr < a.end()
+            });
+        assert!(
+            tier1_retained,
+            "Tier-1 arena must remain alive in native_code or retired_arenas until script unload"
         );
 
         // Invoke again through Tier-2 (now also eligible for fast-ABI dispatch).
