@@ -258,6 +258,8 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
 
     let fcfg = isa.frontend_config();
     // 0..4: Cranelift-compiled frame-pointer trampolines linking `Runtime::ssa_exit_frame`.
+    // Cold in-loop slow paths use `CallConv::PreserveAll` so Cranelift keeps
+    // live `f64`/pointer values in registers across loop polls & write barriers!
     build_rt_trampoline(
         &mut ctx,
         &mut fb_ctx,
@@ -265,6 +267,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         RtFn::LoopCheck,
         &[I64],
         Some(I32),
+        CallConv::PreserveAll,
         fcfg,
     );
     emit_compiled(FN_TRAMP_LOOP, &mut ctx, false)?;
@@ -276,6 +279,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         RtFn::SsaDeoptEntry,
         &[I64, I64, I32, I32, I64, I64, I32],
         Some(I64),
+        CallConv::SystemV,
         fcfg,
     );
     emit_compiled(FN_TRAMP_DEOPT_ENTRY, &mut ctx, false)?;
@@ -287,6 +291,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         RtFn::SsaDeoptMid,
         &[I64, I64, I32, I32, I64, I64, I32],
         Some(I64),
+        CallConv::SystemV,
         fcfg,
     );
     emit_compiled(FN_TRAMP_DEOPT_MID, &mut ctx, false)?;
@@ -298,6 +303,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         RtFn::GcBarrierObj,
         &[I64, I32],
         None,
+        CallConv::PreserveAll,
         fcfg,
     );
     emit_compiled(FN_TRAMP_BARRIER, &mut ctx, false)?;
@@ -309,6 +315,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         RtFn::StackOverflow,
         &[I64],
         None,
+        CallConv::SystemV,
         fcfg,
     );
     emit_compiled(FN_TRAMP_OVERFLOW, &mut ctx, false)?;
@@ -342,6 +349,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
             RtFn::SsaAllocObj,
             &[I64, I32, I64, I32],
             Some(I32),
+            CallConv::SystemV,
             fcfg,
         );
         emit_compiled(FN_TRAMP_ALLOC_OBJ, &mut ctx, false)?;
@@ -354,6 +362,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
             RtFn::SsaAllocArr,
             &[I64, I32, I64, I32],
             Some(I32),
+            CallConv::SystemV,
             fcfg,
         );
         emit_compiled(FN_TRAMP_ALLOC_ARR, &mut ctx, false)?;
@@ -366,6 +375,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
             RtFn::SsaArrayPush,
             &[I64, I32, I32, I64],
             Some(I32),
+            CallConv::SystemV,
             fcfg,
         );
         emit_compiled(FN_TRAMP_ARR_PUSH, &mut ctx, false)?;
@@ -378,6 +388,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
             RtFn::SsaObjSetTransition,
             &[I64, I32, I32, I32, I64],
             Some(I32),
+            CallConv::SystemV,
             fcfg,
         );
         emit_compiled(FN_TRAMP_OBJ_TRANS, &mut ctx, false)?;
@@ -462,6 +473,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
 /// Builds a tiny Cranelift frame-pointer trampoline (`preserve_frame_pointers = true`)
 /// that links `[prev_link, get_frame_pointer()]` onto `rt.ssa_exit_frame`,
 /// invokes `rt_fn`, restores `rt.ssa_exit_frame`, and returns.
+#[allow(clippy::too_many_arguments)]
 fn build_rt_trampoline(
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
@@ -469,17 +481,29 @@ fn build_rt_trampoline(
     rt_fn: RtFn,
     param_tys: &[Type],
     ret_ty: Option<Type>,
+    outer_cc: CallConv,
     fcfg: shoken::jit::cranelift_codegen::isa::TargetFrontendConfig,
 ) {
     ctx.clear();
-    let mut sig = Signature::new(CallConv::SystemV);
+    let preserve_out_ptr = outer_cc == CallConv::PreserveAll && ret_ty.is_some();
+    let mut outer_sig = Signature::new(outer_cc);
+    let mut sysv_sig = Signature::new(CallConv::SystemV);
     for &t in param_tys {
-        sig.params.push(AbiParam::new(t));
+        outer_sig.params.push(AbiParam::new(t));
+        sysv_sig.params.push(AbiParam::new(t));
+    }
+    if preserve_out_ptr {
+        // Cranelift's `preserve_all` ABI requires zero return values; pass an
+        // out-pointer as the final parameter so the trampoline writes the result.
+        outer_sig.params.push(AbiParam::new(I64));
     }
     if let Some(r) = ret_ty {
-        sig.returns.push(AbiParam::new(r));
+        if !preserve_out_ptr {
+            outer_sig.returns.push(AbiParam::new(r));
+        }
+        sysv_sig.returns.push(AbiParam::new(r));
     }
-    ctx.func.signature = sig.clone();
+    ctx.func.signature = outer_sig;
     ctx.func.name = UserFuncName::user(0, local_idx);
 
     let mut fb = FunctionBuilder::new(&mut ctx.func, fb_ctx);
@@ -488,8 +512,14 @@ fn build_rt_trampoline(
     fb.switch_to_block(entry);
     fb.seal_block(entry);
 
-    let params: Vec<Value> = fb.block_params(entry).to_vec();
-    let rt_ptr = params[0];
+    let all_params: Vec<Value> = fb.block_params(entry).to_vec();
+    let (call_params, out_ptr) = if preserve_out_ptr {
+        let (head, tail) = all_params.split_at(param_tys.len());
+        (head, Some(tail[0]))
+    } else {
+        (all_params.as_slice(), None)
+    };
+    let rt_ptr = call_params[0];
 
     let link_slot =
         fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
@@ -503,7 +533,7 @@ fn build_rt_trampoline(
     fb.ins()
         .store(mf, link_addr, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
 
-    let callee_sig = fb.import_signature(sig);
+    let callee_sig = fb.import_signature(sysv_sig);
     let uname = fb
         .func
         .declare_imported_user_function(UserExternalName::new(1, rt_fn as u32));
@@ -513,12 +543,17 @@ fn build_rt_trampoline(
         colocated: false,
         patchable: false,
     });
-    let call = fb.ins().call(callee, &params);
+    let call = fb.ins().call(callee, call_params);
     let results: Vec<Value> = fb.inst_results(call).to_vec();
 
     fb.ins()
         .store(mf, prev, rt_ptr, RT_OFF_SSA_EXIT_FRAME as i32);
-    fb.ins().return_(&results);
+    if let Some(optr) = out_ptr {
+        fb.ins().store(mf, results[0], optr, 0);
+        fb.ins().return_(&[]);
+    } else {
+        fb.ins().return_(&results);
+    }
     fb.finalize(fcfg);
 }
 
@@ -647,8 +682,9 @@ fn import_local_fn(
     local_idx: u32,
     params: &[Type],
     ret: Option<Type>,
+    cc: CallConv,
 ) -> FuncRef {
-    let mut sig = Signature::new(CallConv::SystemV);
+    let mut sig = Signature::new(cc);
     for &t in params {
         sig.params.push(AbiParam::new(t));
     }
@@ -691,40 +727,63 @@ fn build_ssa_fast_body(
     let mut fb = FunctionBuilder::new(&mut ctx.func, fb_ctx);
     let mut flags = AliasFlags::new(&mut fb);
 
-    let tramp_loop = import_local_fn(&mut fb, FN_TRAMP_LOOP, &[I64], Some(I32));
+    let tramp_loop = import_local_fn(
+        &mut fb,
+        FN_TRAMP_LOOP,
+        &[I64, I64],
+        None,
+        CallConv::PreserveAll,
+    );
     let tramp_deopt_entry = import_local_fn(
         &mut fb,
         FN_TRAMP_DEOPT_ENTRY,
         &[I64, I64, I32, I32, I64, I64, I32],
         Some(I64),
+        CallConv::SystemV,
     );
     let tramp_deopt_mid = import_local_fn(
         &mut fb,
         FN_TRAMP_DEOPT_MID,
         &[I64, I64, I32, I32, I64, I64, I32],
         Some(I64),
+        CallConv::SystemV,
     );
-    let tramp_barrier = import_local_fn(&mut fb, FN_TRAMP_BARRIER, &[I64, I32], None);
-    let tramp_overflow = import_local_fn(&mut fb, FN_TRAMP_OVERFLOW, &[I64], None);
+    let tramp_barrier = import_local_fn(
+        &mut fb,
+        FN_TRAMP_BARRIER,
+        &[I64, I32],
+        None,
+        CallConv::PreserveAll,
+    );
+    let tramp_overflow =
+        import_local_fn(&mut fb, FN_TRAMP_OVERFLOW, &[I64], None, CallConv::SystemV);
     let tramp_alloc_obj = import_local_fn(
         &mut fb,
         FN_TRAMP_ALLOC_OBJ,
         &[I64, I32, I64, I32],
         Some(I32),
+        CallConv::SystemV,
     );
     let tramp_alloc_arr = import_local_fn(
         &mut fb,
         FN_TRAMP_ALLOC_ARR,
         &[I64, I32, I64, I32],
         Some(I32),
+        CallConv::SystemV,
     );
-    let tramp_arr_push =
-        import_local_fn(&mut fb, FN_TRAMP_ARR_PUSH, &[I64, I32, I32, I64], Some(I32));
+    let tramp_arr_push = import_local_fn(
+        &mut fb,
+        FN_TRAMP_ARR_PUSH,
+        &[I64, I32, I32, I64],
+        Some(I32),
+        CallConv::SystemV,
+    );
     let tramp_obj_trans = import_local_fn(
         &mut fb,
         FN_TRAMP_OBJ_TRANS,
         &[I64, I32, I32, I32, I64],
         Some(I32),
+        CallConv::SystemV,
     );
 
     // Precompute statically non-GC values (`BoxI32`, `BoxF64`, `BoxBool`, non-GC
@@ -750,7 +809,13 @@ fn build_ssa_fast_body(
     self_param_tys.push(I32);
     self_param_tys.push(I64);
     self_param_tys.extend(std::iter::repeat_n(I64, func.param_count as usize));
-    let self_fn_ref = import_local_fn(&mut fb, FN_SSA_FAST, &self_param_tys, Some(I64));
+    let self_fn_ref = import_local_fn(
+        &mut fb,
+        FN_SSA_FAST,
+        &self_param_tys,
+        Some(I64),
+        CallConv::SystemV,
+    );
 
     // Create one Cranelift `Block` per reachable `SsaBlock` (in RPO) plus its block params.
     let rpo = crate::jit_ssa::opt::compute_rpo(func);
@@ -816,12 +881,23 @@ fn build_ssa_fast_body(
     } else {
         None
     };
-    // 3. `loop_tick_slot`: 4-byte local countdown initialized to `LOOP_CHECK_STRIDE`.
+    // 3. `loop_tick_slot` & `loop_err_slot`: 4-byte countdown + 4-byte out slot for `PreserveAll` loop poll.
     let has_loop_tick = func
         .blocks
         .iter()
         .any(|b| b.insts.iter().any(|i| matches!(i.op, SsaOp::LoopTickCheck)));
+    let has_any_loop_poll = has_loop_tick
+        || func.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i.op, SsaOp::LoopTickCheckIv(_)))
+        });
     let loop_tick_slot = if has_loop_tick {
+        Some(fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2)))
+    } else {
+        None
+    };
+    let loop_err_slot = if has_any_loop_poll {
         Some(fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2)))
     } else {
         None
@@ -1621,8 +1697,10 @@ fn build_ssa_fast_body(
                         fb.switch_to_block(poll_bb);
                         let reset = fb.ins().iconst(I32, i64::from(LOOP_CHECK_STRIDE));
                         fb.ins().stack_store(I64, reset, slot, 0);
-                        let call = fb.ins().call(tramp_loop, &[rt_ptr]);
-                        let threw = fb.inst_results(call)[0];
+                        let err_slot = loop_err_slot.expect("loop_err_slot allocated");
+                        let err_addr = fb.ins().stack_addr(I64, err_slot, 0);
+                        fb.ins().call(tramp_loop, &[rt_ptr, err_addr]);
+                        let threw = fb.ins().stack_load(I64, I32, err_slot, 0);
                         let is_err = fb.ins().icmp_imm_s(IntCC::NotEqual, threw, 0);
                         let err_bb = fb.create_block();
                         fb.set_cold_block(err_bb);
@@ -1647,8 +1725,10 @@ fn build_ssa_fast_body(
                     fb.ins().brif(expired, poll_bb, &[], cont_bb, &[]);
 
                     fb.switch_to_block(poll_bb);
-                    let call = fb.ins().call(tramp_loop, &[rt_ptr]);
-                    let threw = fb.inst_results(call)[0];
+                    let err_slot = loop_err_slot.expect("loop_err_slot allocated");
+                    let err_addr = fb.ins().stack_addr(I64, err_slot, 0);
+                    fb.ins().call(tramp_loop, &[rt_ptr, err_addr]);
+                    let threw = fb.ins().stack_load(I64, I32, err_slot, 0);
                     let is_err = fb.ins().icmp_imm_s(IntCC::NotEqual, threw, 0);
                     let err_bb = fb.create_block();
                     fb.set_cold_block(err_bb);

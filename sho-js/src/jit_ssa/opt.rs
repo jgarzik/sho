@@ -123,12 +123,13 @@ impl DomTree {
 /// `GuardFastMathValid`) remains post-effect, since mid-function continuation
 /// cannot re-dispatch an already-inlined body or intrinsic after a heap effect.
 pub fn optimize_ssa_func(func: &mut SsaFunc) -> bool {
-    for _ in 0..3 {
+    for _ in 0..4 {
         let before_insts = func.inst_count();
         let before_params: usize = func.blocks.iter().map(|b| b.params.len()).sum();
         opt_forward_types_and_guards(func);
         opt_licm(func);
         opt_bce(func);
+        crate::jit_ssa::sra::opt_sra(func);
         opt_dce(func);
         let after_insts = func.inst_count();
         let after_params: usize = func.blocks.iter().map(|b| b.params.len()).sum();
@@ -752,7 +753,7 @@ pub fn opt_dce(func: &mut SsaFunc) {
     }
 }
 
-fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
+pub(crate) fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
     match *op {
         SsaOp::GuardInt32 { deopt, .. }
         | SsaOp::GuardNumber { deopt, .. }
@@ -1427,13 +1428,28 @@ pub fn opt_bce(func: &mut SsaFunc) {
             let insts = std::mem::take(&mut func.blocks[bb.0 as usize].insts);
             let mut kept = Vec::with_capacity(insts.len());
             for mut inst in insts {
-                if proven_nonneg_sums.contains(&inst.id)
-                    && let SsaOp::I32AddChecked { lhs, rhs, .. } = inst.op
-                {
-                    // Preheader proved `0 <= base` and `base + limit` fits in `i32`,
-                    // so `base + iv` (`0 <= iv < limit`) cannot overflow `i32`.
-                    inst.op = SsaOp::I32AddNoOvf(lhs, rhs);
-                    defs.insert(inst.id, inst.op.clone());
+                if let SsaOp::I32AddChecked { lhs, rhs, .. } = inst.op {
+                    let safe_iv_const = max_iv_const.is_some_and(|m| {
+                        let c_opt = if lhs == iv_val {
+                            match defs.get(&rhs) {
+                                Some(SsaOp::ConstI32(c)) if *c >= 0 => Some(*c),
+                                _ => None,
+                            }
+                        } else if rhs == iv_val {
+                            match defs.get(&lhs) {
+                                Some(SsaOp::ConstI32(c)) if *c >= 0 => Some(*c),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        c_opt.is_some_and(|c| i64::from(m) + i64::from(c) <= i64::from(i32::MAX))
+                    });
+                    if proven_nonneg_sums.contains(&inst.id) || safe_iv_const {
+                        // Provably fits in `i32` without overflow.
+                        inst.op = SsaOp::I32AddNoOvf(lhs, rhs);
+                        defs.insert(inst.id, inst.op.clone());
+                    }
                 }
                 match inst.op {
                     SsaOp::GuardGeZeroI32 { val, .. }

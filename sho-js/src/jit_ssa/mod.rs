@@ -21,6 +21,7 @@ pub mod deopt;
 pub mod ir;
 pub mod lower;
 pub mod opt;
+pub mod sra;
 
 pub use agg::LiteralShapeCatalog;
 pub(crate) use ast_scan::{collect_direct_callees_in_stmt, is_ssa_ast_retainable};
@@ -1291,5 +1292,100 @@ mod tests {
         )
         .expect("Array.prototype.push deopt");
         assert_eq!(rt.format_display(r_deopt3), "8|21");
+    }
+
+    #[test]
+    fn ssa_sra_eliminates_non_escaping_and_cyclic_objects_while_preserving_escapes_and_deopts() {
+        let mut rt = crate::runtime::Runtime::new();
+        rt.heap.gc_stress = true;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function nonEscapingLoop(n) {
+                const o = { a: 1, b: 2, c: 3 };
+                let s = 0;
+                for (let i = 0; i < 5000; i++) {
+                    o.a = i;
+                    s += o.a + o.b + o.c;
+                }
+                return s + n;
+            }
+            function cyclicYoungDead() {
+                const out = { tag: 42 };
+                for (let i = 0; i < 5000; i++) {
+                    const a = { v: i };
+                    const b = { a: a, w: i + 1 };
+                    a.b = b;
+                }
+                return out.tag;
+            }
+            function escapingReturn(x) {
+                const a = { v: x };
+                const b = { inner: a };
+                return b;
+            }
+            function escapingIntoDeopt(x, y) {
+                const p = { k: 10, m: 20 };
+                p.k = 30;
+                // `x + y` can trigger mid-function GuardNumber deopt after `p` exists.
+                return (x + y) + p.k + p.m;
+            }
+            for (let k = 0; k < 6; k++) {
+                nonEscapingLoop(1);
+                cyclicYoungDead();
+                escapingReturn(7);
+                escapingIntoDeopt(1, 2);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        force_tier2_all(&mut rt);
+
+        let count_allocs = |name: &str| -> usize {
+            let meta = rt
+                .ssa_tier2_metas
+                .values()
+                .find(|m| m.ssa_func.name == name)
+                .unwrap_or_else(|| panic!("expected `{name}` in Tier-2 SSA"));
+            meta.ssa_func
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .filter(|i| matches!(i.op, SsaOp::AllocObj { .. }))
+                .count()
+        };
+
+        assert_eq!(
+            count_allocs("nonEscapingLoop"),
+            0,
+            "non-escaping object must be fully scalar-replaced"
+        );
+        assert_eq!(
+            count_allocs("cyclicYoungDead"),
+            0,
+            "closed non-escaping cyclic pair must be fully eliminated by SRA"
+        );
+        assert_eq!(
+            count_allocs("escapingReturn"),
+            2,
+            "transitively escaping objects (`b -> a`) must stay allocated"
+        );
+
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            "nonEscapingLoop(5) + '|' + cyclicYoungDead() + '|' + escapingReturn(9).inner.v + '|' + escapingIntoDeopt(1, 2)",
+            false,
+        )
+        .expect("eval SRA results");
+        // sum_{i=0..5000} (i + 5) + 5 = 4999*5000/2 + 25000 + 5 = 12522505
+        assert_eq!(rt.format_display(r), "12522505|42|9|53");
+
+        // Mid-function deopt when `escapingIntoDeopt` gets non-numeric args must
+        // preserve `p.k == 30` and `p.m == 20`.
+        let r_deopt =
+            crate::compiler::eval_script_source(&mut rt, "escapingIntoDeopt('hi', '!')", false)
+                .expect("eval SRA deopt");
+        assert_eq!(rt.format_display(r_deopt), "hi!3020");
     }
 }
