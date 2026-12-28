@@ -199,7 +199,10 @@ pub fn compile_clif_module_with_slot_overrides(
         ctx.func.signature = build_signature(sig);
         ctx.func.name = UserFuncName::user(0, def_idx as u32);
 
-        let isa = if opt_speed && func.ops.len() <= LARGE_FUNC_FAST_OPT_OPS {
+        let isa = if opt_speed
+            && func.ops.len() <= LARGE_FUNC_FAST_OPT_OPS
+            && !slot_overrides.contains_key(&(def_idx as u32))
+        {
             speed_isa
         } else {
             fast_isa

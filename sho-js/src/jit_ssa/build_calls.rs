@@ -15,7 +15,7 @@ use crate::jit_ssa::ir::{SsaOp, SsaTerm, SsaType};
 use crate::value::{JsValue, ShapeId};
 
 /// Maximum AST statement/expression budget for a single speculatively inlined callee.
-const MAX_INLINE_NODES: usize = 120;
+const MAX_INLINE_NODES: usize = 200;
 /// Maximum nested speculative inline depth.
 const MAX_INLINE_DEPTH: usize = 4;
 

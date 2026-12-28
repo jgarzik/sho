@@ -469,20 +469,111 @@ fn expr_contains_f64(expr: &Expr) -> bool {
 
 pub(super) fn count_ast_nodes(stmts: &[Stmt]) -> usize {
     let mut n = 0usize;
-    for s in stmts {
+    let mut stmt_stack: Vec<&Stmt> = stmts.iter().collect();
+    let mut expr_stack: Vec<&Expr> = Vec::new();
+    while let Some(s) = stmt_stack.pop() {
         n += 1;
         match s {
-            Stmt::Block(b) => n += count_ast_nodes(b),
-            Stmt::If { cons, alt, .. } => {
-                n += count_ast_nodes(std::slice::from_ref(cons));
-                if let Some(a) = alt {
-                    n += count_ast_nodes(std::slice::from_ref(a));
+            Stmt::Block(b) => stmt_stack.extend(b.iter()),
+            Stmt::VarDecl { decls, .. } => {
+                for d in decls {
+                    if let Some(e) = &d.init {
+                        expr_stack.push(e);
+                    }
                 }
             }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
-                n += count_ast_nodes(std::slice::from_ref(body));
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => expr_stack.push(e),
+            Stmt::If { test, cons, alt } => {
+                expr_stack.push(test);
+                stmt_stack.push(cons);
+                if let Some(a) = alt {
+                    stmt_stack.push(a);
+                }
+            }
+            Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+                expr_stack.push(test);
+                stmt_stack.push(body);
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                if let Some(fi) = init.as_deref() {
+                    match fi {
+                        ForInit::Expr(e) => expr_stack.push(e),
+                        ForInit::Var(_, decls) => {
+                            for d in decls {
+                                if let Some(e) = &d.init {
+                                    expr_stack.push(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = test {
+                    expr_stack.push(t);
+                }
+                if let Some(u) = update {
+                    expr_stack.push(u);
+                }
+                stmt_stack.push(body);
             }
             _ => {}
+        }
+        while let Some(e) = expr_stack.pop() {
+            n += 1;
+            match e {
+                Expr::Unary(_, a) => expr_stack.push(a),
+                Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                    expr_stack.push(l);
+                    expr_stack.push(r);
+                }
+                Expr::Assign { left, right, .. } => {
+                    if let AssignTarget::Member { obj, prop } = left {
+                        expr_stack.push(obj);
+                        if let MemberProp::Computed(p) = prop {
+                            expr_stack.push(p);
+                        }
+                    }
+                    expr_stack.push(right);
+                }
+                Expr::Conditional { test, cons, alt } => {
+                    expr_stack.push(test);
+                    expr_stack.push(cons);
+                    expr_stack.push(alt);
+                }
+                Expr::Sequence(es) => expr_stack.extend(es.iter()),
+                Expr::Member { obj, prop, .. } => {
+                    expr_stack.push(obj);
+                    if let MemberProp::Computed(p) = prop {
+                        expr_stack.push(p);
+                    }
+                }
+                Expr::Call { callee, args, .. } => {
+                    expr_stack.push(callee);
+                    for a in args {
+                        let (CallArg::Expr(ae) | CallArg::Spread(ae)) = a;
+                        expr_stack.push(ae);
+                    }
+                }
+                Expr::Object(props) => {
+                    for p in props {
+                        if let ObjProp::Prop(_, val) = p {
+                            expr_stack.push(val);
+                        }
+                    }
+                }
+                Expr::Array(elems) => {
+                    for el in elems {
+                        if let ArrayElem::Expr(ae) | ArrayElem::Spread(ae) = el {
+                            expr_stack.push(ae);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     n
