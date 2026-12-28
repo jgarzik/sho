@@ -152,6 +152,32 @@ impl MmapRegion {
         Ok(Self { base, len })
     }
 
+    /// Maps `len` bytes (`len > 0`) starting at offset 0 of an open file
+    /// descriptor (`memfd`) under W^X [`Prot`] (`MAP_SHARED` or `MAP_PRIVATE`).
+    pub(crate) fn from_fd(
+        fd: std::os::fd::RawFd,
+        len: usize,
+        prot: Prot,
+        shared: bool,
+    ) -> Result<Self, MemoryError> {
+        if len == 0 || fd < 0 {
+            return Err(MemoryError::LimitExceeded);
+        }
+        let flags = if shared {
+            libc::MAP_SHARED
+        } else {
+            libc::MAP_PRIVATE
+        };
+        // SAFETY: `fd` is a caller-validated open file descriptor (sealed memfd)
+        // with validated non-zero `len` and typed W^X `Prot`.
+        let raw = unsafe { libc::mmap(ptr::null_mut(), len, prot.to_libc(), flags, fd, 0) };
+        if raw == libc::MAP_FAILED {
+            return Err(MemoryError::MmapFailed(last_errno()));
+        }
+        let base = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::MmapFailed(0))?;
+        Ok(Self { base, len })
+    }
+
     /// Reserves `len` bytes (`len > 0`) aligned to `align` bytes (power of two).
     ///
     /// Over-reserves virtual address space and unmaps any leading/trailing
@@ -590,6 +616,44 @@ impl CodeArena {
         })
     }
 
+    /// Maps an immutable, fully-sealed Linux `memfd` (`F_SEAL_WRITE |
+    /// F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) as `MAP_SHARED`
+    /// `PROT_READ | PROT_EXEC` so multiple OS processes share identical physical
+    /// executable pages while kernel seals guarantee immutability (no TOCTOU,
+    /// no `SIGBUS`, and no `mprotect(PROT_WRITE)` escalation).
+    pub fn from_shared_memfd(fd: std::os::fd::RawFd, code_len: usize) -> Result<Self, MemoryError> {
+        if code_len == 0 {
+            return Err(MemoryError::LimitExceeded);
+        }
+        let required_seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: `fd` is an open descriptor; `F_GET_SEALS` takes no extra args.
+        let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+        if seals < 0 || (seals & required_seals) != required_seals {
+            return Err(MemoryError::MmapFailed(libc::EPERM));
+        }
+
+        // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is open and `&mut st` points to valid writable storage;
+        // invoke `SYS_fstat` directly so glibc 2.33–2.38 does not rewrite `fstat`
+        // into `newfstatat` (which strict renderer seccomp filters deny).
+        if unsafe { libc::syscall(libc::SYS_fstat, fd, &raw mut st) } != 0 {
+            return Err(MemoryError::MmapFailed(last_errno()));
+        }
+        let file_len = usize::try_from(st.st_size).map_err(|_| MemoryError::LimitExceeded)?;
+        let mapped_len = round_up_page(code_len)?;
+        if file_len < mapped_len {
+            return Err(MemoryError::LimitExceeded);
+        }
+
+        let region = MmapRegion::from_fd(fd, mapped_len, Prot::ReadExec, true)?;
+        Ok(Self {
+            backing: CodeBacking::Mmap(region),
+            code_len,
+        })
+    }
+
     #[inline]
     pub(crate) fn from_slab_slice(
         slice: Arc<crate::wx_arena::WxSlabSlice>,
@@ -626,6 +690,17 @@ impl CodeArena {
             }
             CodeBacking::Static(base) => *base,
         }
+    }
+
+    /// Immutable byte view over the published executable machine code.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.code_len == 0 {
+            return &[];
+        }
+        // SAFETY: `[self.base(), self.base() + self.code_len)` is always mapped
+        // immutable `PROT_READ | PROT_EXEC` (or `'static` `.text`).
+        unsafe { std::slice::from_raw_parts(self.base(), self.code_len) }
     }
 
     /// Exclusive end address of the published machine code (`base + code_len`).

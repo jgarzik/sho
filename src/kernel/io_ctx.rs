@@ -10,7 +10,7 @@ use super::{
 };
 use crate::io::{OpenHow, encode_sockaddr_wire, reap_pidfd_nonblocking};
 use crate::ipc::{
-    CapHandle, CapTable, DomainId, FdQuotaGuard, InProcessChannel, Rights, TrackedFd,
+    CapHandle, CapTable, ChannelTransport, DomainId, FdQuotaGuard, Rights, TrackedFd,
     lock_unpoisoned,
 };
 use crate::runtime::HostCaller;
@@ -27,19 +27,32 @@ use std::time::{Duration, Instant};
 // Persistent per-domain guest ring state
 // ---------------------------------------------------------------------------
 
+/// Tracks one in-flight worker `io_uring` `POLL_ADD` armed on an
+/// [`crate::os_ipc::OsProcessChannel`] `eventfd` so repeated `poll_pending_non_io`
+/// passes never leak duplicate `POLL_ADD`s and cancellation/completion/drop
+/// cleanly releases the `in_flight` slot.
+pub(super) struct OsWakeHandle {
+    pub(super) io_id: u64,
+    pub(super) liveness_io_id: Option<u64>,
+    pub(super) owner_worker: usize,
+    pub(super) active: Arc<AtomicBool>,
+}
+
 pub(super) enum PendingGuestSqe {
     IpcSend {
         user_data: u64,
         handle: CapHandle,
-        channel: Arc<InProcessChannel>,
+        channel: ChannelTransport,
         payload: Vec<u8>,
+        os_wake: Option<OsWakeHandle>,
     },
     IpcRecv {
         user_data: u64,
         handle: CapHandle,
-        channel: Arc<InProcessChannel>,
+        channel: ChannelTransport,
         ptr: u32,
         cap: u32,
+        os_wake: Option<OsWakeHandle>,
     },
     Timeout {
         user_data: u64,
@@ -384,9 +397,18 @@ impl DomainRingState {
     pub(super) fn clear_all(&mut self, dom_id: DomainId, shared: &KernelShared) {
         for op in self.pending.drain(..) {
             match op {
-                PendingGuestSqe::IpcSend { channel, .. }
-                | PendingGuestSqe::IpcRecv { channel, .. } => {
+                PendingGuestSqe::IpcSend {
+                    channel, os_wake, ..
+                }
+                | PendingGuestSqe::IpcRecv {
+                    channel, os_wake, ..
+                } => {
                     channel.remove_waiter(dom_id);
+                    if let Some(w) = os_wake
+                        && w.active.swap(false, Ordering::AcqRel)
+                    {
+                        shared.request_io_cancel(w.owner_worker, w.io_id);
+                    }
                 }
                 PendingGuestSqe::Timeout { armed_cancel, .. } => {
                     if let Some(cancel) = armed_cancel {
@@ -523,6 +545,14 @@ pub(super) enum IoOpResources {
     ProcWait {
         pidfd: Arc<TrackedFd>,
         reaped: Arc<AtomicBool>,
+    },
+    /// Internal `IORING_OP_POLL_ADD` on an [`crate::os_ipc::OsProcessChannel`]
+    /// `eventfd` doorbell; wakes the parked domain without producing a guest CQE.
+    OsChannelWake {
+        channel: Arc<crate::os_ipc::OsProcessChannel>,
+        is_send: bool,
+        is_liveness: bool,
+        active: Arc<AtomicBool>,
     },
 }
 
@@ -834,6 +864,29 @@ impl WorkerIoCtx {
             return;
         };
         let needs_wake = active_domain != Some(entry.domain_id);
+        if let IoOpResources::OsChannelWake {
+            channel,
+            is_send,
+            is_liveness,
+            active,
+        } = entry.resources
+        {
+            let was_active = active.swap(false, Ordering::AcqRel);
+            if !is_liveness && cqe.res != -libc::ECANCELED {
+                if is_send {
+                    channel.drain_space_efd();
+                } else {
+                    channel.drain_data_efd();
+                }
+            }
+            if was_active
+                && needs_wake
+                && let Some(slot) = entry.domain_slot.upgrade()
+            {
+                shared.wake_domain_on_worker(&slot, self.worker_id);
+            }
+            return;
+        }
         let uses_guest_dma = entry.resources.uses_guest_dma();
         if entry.cancelled.load(Ordering::SeqCst) {
             Self::reap_cancelled_io(entry.resources, cqe.res);
@@ -1285,7 +1338,8 @@ impl WorkerIoCtx {
             | IoOpResources::UnlinkAt { .. }
             | IoOpResources::Fsync { .. }
             | IoOpResources::Connect { .. }
-            | IoOpResources::Shutdown { .. } => {
+            | IoOpResources::Shutdown { .. }
+            | IoOpResources::OsChannelWake { .. } => {
                 if res < 0 {
                     CompletedIo::Cqe(os_errno_to_cqe(user_data, -res))
                 } else {
@@ -1423,6 +1477,108 @@ impl BlockingPool {
             }
         }
     }
+}
+
+/// Cancels an armed [`OsWakeHandle`] if its `POLL_ADD` has not yet fired.
+pub(super) fn cancel_os_wake(os_wake: Option<OsWakeHandle>) {
+    if let Some(w) = os_wake
+        && w.active.swap(false, Ordering::AcqRel)
+    {
+        cancel_worker_io(w.owner_worker, w.io_id);
+        if let Some(lid) = w.liveness_io_id {
+            cancel_worker_io(w.owner_worker, lid);
+        }
+    }
+}
+
+/// Arms a Linux `io_uring` `IORING_OP_POLL_ADD` on the channel's `eventfd`
+/// doorbell (and optional peer-crash liveness fd) at most once per pending op.
+/// Callers must invoke `arm_send_wait()` / `arm_recv_wait()` and re-check the
+/// ring BEFORE calling this function (Dekker protocol).
+pub(super) fn arm_current_worker_os_channel_wake(
+    os_wake: &mut Option<OsWakeHandle>,
+    channel: Arc<crate::os_ipc::OsProcessChannel>,
+    is_send: bool,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    caps: &Arc<Mutex<CapTable>>,
+) -> bool {
+    if os_wake
+        .as_ref()
+        .is_some_and(|w| w.active.load(Ordering::Acquire))
+    {
+        return true;
+    }
+    let efd = if is_send {
+        channel.space_eventfd()
+    } else {
+        channel.data_eventfd()
+    };
+    let liveness_poll = channel.peer_liveness_poll();
+    ACTIVE_FIBER.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return false;
+        };
+        let active = Arc::new(AtomicBool::new(true));
+        let make_entry = |is_liveness: bool| InFlightIo {
+            domain_id: ctx.slot.id,
+            domain_slot: Arc::downgrade(&ctx.slot),
+            ring_state: Arc::clone(ring_state),
+            caps: Arc::clone(caps),
+            user_data: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            buf_guard: None,
+            resources: IoOpResources::OsChannelWake {
+                channel: Arc::clone(&channel),
+                is_send,
+                is_liveness,
+                active: Arc::clone(&active),
+            },
+        };
+        // SAFETY: `worker_io` is exclusively owned by the current worker OS thread
+        // while this fiber executes inside `ring_enter`.
+        let io_ctx = unsafe { &mut *ctx.worker_io };
+        let worker_id = io_ctx.worker_id;
+        let Some((io_id, _)) = io_ctx.in_flight.insert(make_entry(false)) else {
+            return false;
+        };
+        if io_ctx
+            .ring
+            .push_poll_add(efd, libc::POLLIN as u32, io_id)
+            .is_err()
+        {
+            let _ = io_ctx.ring.submit();
+            if io_ctx
+                .ring
+                .push_poll_add(efd, libc::POLLIN as u32, io_id)
+                .is_err()
+            {
+                let _ = io_ctx.in_flight.remove(io_id);
+                return false;
+            }
+        }
+        let mut liveness_io_id = None;
+        if let Some((lfd, lmask)) = liveness_poll
+            && let Some((lid, _)) = io_ctx.in_flight.insert(make_entry(true))
+        {
+            if io_ctx.ring.push_poll_add(lfd, lmask, lid).is_ok()
+                || (io_ctx.ring.submit().is_ok()
+                    && io_ctx.ring.push_poll_add(lfd, lmask, lid).is_ok())
+            {
+                liveness_io_id = Some(lid);
+            } else {
+                let _ = io_ctx.in_flight.remove(lid);
+            }
+        }
+        let _ = io_ctx.ring.submit();
+        *os_wake = Some(OsWakeHandle {
+            io_id,
+            liveness_io_id,
+            owner_worker: worker_id,
+            active,
+        });
+        true
+    })
 }
 
 /// Submits a Linux `io_uring` operation on the active worker thread's single-issuer

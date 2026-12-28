@@ -11,8 +11,9 @@ use super::fs::{
     handle_guest_fs_utimens, handle_guest_fs_write, handle_guest_io_close, handle_guest_io_poll,
 };
 use super::io_ctx::{
-    CompletedIo, DomainRingState, PendingGuestSqe, cancel_current_kernel_timer, cancel_worker_io,
-    current_kernel_has_runnable, poll_current_worker_io, try_solo_wait_current_worker_io,
+    CompletedIo, DomainRingState, PendingGuestSqe, arm_current_worker_os_channel_wake,
+    cancel_current_kernel_timer, cancel_os_wake, cancel_worker_io, current_kernel_has_runnable,
+    poll_current_worker_io, try_solo_wait_current_worker_io,
 };
 use super::net::{
     handle_guest_dns_resolve, handle_guest_net_accept, handle_guest_net_bind,
@@ -43,8 +44,8 @@ use super::{
 };
 use crate::binary::ValType;
 use crate::ipc::{
-    CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, InProcessChannel, Rights,
-    ServiceEndpoint, WakeFn, lock_unpoisoned,
+    CapHandle, CapTable, ChannelError, ChannelTransport, DomainId, Rights, ServiceEndpoint, WakeFn,
+    lock_unpoisoned,
 };
 use crate::runtime::{FUEL_BYTES_PER_UNIT, HostCaller, HostError, Imports, Val};
 use crate::trap::Trap;
@@ -736,13 +737,10 @@ fn lookup_channel(
     caps: &Arc<Mutex<CapTable>>,
     handle: CapHandle,
     right: Rights,
-) -> Result<Arc<InProcessChannel>, i32> {
+) -> Result<ChannelTransport, i32> {
     let table = lock_unpoisoned(caps);
     match table.get(handle, right) {
-        Ok(ep) if !ep.is_closed() => {
-            let ChannelTransport::InProcess(ch) = ep.transport();
-            Ok(Arc::clone(ch))
-        }
+        Ok(ep) if !ep.is_closed() => Ok(ep.transport().clone()),
         Ok(_) => Err(RING_ECLOSED),
         Err(_) => Err(RING_EPERM),
     }
@@ -796,6 +794,7 @@ fn handle_guest_ipc_send(
                     handle,
                     channel: ch,
                     payload,
+                    os_wake: None,
                 });
             }
         }
@@ -860,6 +859,7 @@ fn handle_guest_ipc_recv(
                     channel: ch,
                     ptr: sqe.ptr,
                     cap: sqe.len,
+                    os_wake: None,
                 });
             }
         }
@@ -940,10 +940,19 @@ fn handle_guest_cancel(ring_state: &Arc<Mutex<DomainRingState>>, sqe: &GuestSqe)
             } else {
                 let removed = rs.remove_pending_at(pos);
                 match removed {
-                    PendingGuestSqe::IpcSend { channel, .. }
-                    | PendingGuestSqe::IpcRecv { channel, .. } => {
+                    PendingGuestSqe::IpcSend {
+                        channel, os_wake, ..
+                    }
+                    | PendingGuestSqe::IpcRecv {
+                        channel, os_wake, ..
+                    } => {
                         if let Some(id) = dom_id {
                             channel.remove_waiter(id);
+                        }
+                        if let Some(w) = os_wake
+                            && w.active.swap(false, Ordering::AcqRel)
+                        {
+                            cancel_io = Some((w.owner_worker, w.io_id));
                         }
                     }
                     PendingGuestSqe::Timeout { armed_cancel, .. } => {
@@ -1409,31 +1418,72 @@ fn poll_pending_non_io(
                 handle,
                 channel,
                 payload,
+                mut os_wake,
             } => {
                 let permitted = lock_unpoisoned(caps).get(handle, Rights::SEND).is_ok();
                 if !permitted {
+                    cancel_os_wake(os_wake);
                     newly_ready.push(GuestCqe::err(user_data, RING_EPERM));
                     made_progress = true;
                     continue;
                 }
                 match channel.try_send(payload, waiter.clone()) {
                     Ok(()) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::ok(user_data, 0));
                         made_progress = true;
                     }
-                    Err((ChannelError::Full, payload)) => {
+                    Err((ChannelError::Full, mut payload)) => {
+                        if active_slot_shared.is_some()
+                            && let Some(os_ch) = channel.os_channel()
+                        {
+                            os_ch.arm_send_wait();
+                            match channel.try_send(payload, None) {
+                                Ok(()) => {
+                                    cancel_os_wake(os_wake);
+                                    newly_ready.push(GuestCqe::ok(user_data, 0));
+                                    made_progress = true;
+                                    continue;
+                                }
+                                Err((ChannelError::Full, ret)) => {
+                                    payload = ret;
+                                    arm_current_worker_os_channel_wake(
+                                        &mut os_wake,
+                                        Arc::clone(os_ch),
+                                        true,
+                                        ring_state,
+                                        caps,
+                                    );
+                                }
+                                Err((ChannelError::Closed, _)) => {
+                                    cancel_os_wake(os_wake);
+                                    newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
+                                    made_progress = true;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    cancel_os_wake(os_wake);
+                                    newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
+                                    made_progress = true;
+                                    continue;
+                                }
+                            }
+                        }
                         still_pending.push(PendingGuestSqe::IpcSend {
                             user_data,
                             handle,
                             channel,
                             payload,
+                            os_wake,
                         });
                     }
                     Err((ChannelError::Closed, _)) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
                         made_progress = true;
                     }
                     Err(_) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
                         made_progress = true;
                     }
@@ -1445,19 +1495,23 @@ fn poll_pending_non_io(
                 channel,
                 ptr,
                 cap,
+                mut os_wake,
             } => {
                 let permitted = lock_unpoisoned(caps).get(handle, Rights::RECV).is_ok();
                 if !permitted {
+                    cancel_os_wake(os_wake);
                     newly_ready.push(GuestCqe::err(user_data, RING_EPERM));
                     made_progress = true;
                     continue;
                 }
                 match channel.try_recv_bounded(cap as usize, waiter.clone()) {
                     Ok(msg) => {
+                        cancel_os_wake(os_wake);
                         completed_recvs.push((user_data, ptr, msg));
                         made_progress = true;
                     }
                     Err(ChannelError::BufferTooSmall(needed)) => {
+                        cancel_os_wake(os_wake);
                         let cqe = if needed > i32::MAX as usize {
                             GuestCqe::err(user_data, RING_EFAULT)
                         } else {
@@ -1467,19 +1521,71 @@ fn poll_pending_non_io(
                         made_progress = true;
                     }
                     Err(ChannelError::Empty) => {
+                        if active_slot_shared.is_some()
+                            && let Some(os_ch) = channel.os_channel()
+                        {
+                            os_ch.arm_recv_wait();
+                            match channel.try_recv_bounded(cap as usize, None) {
+                                Ok(msg) => {
+                                    cancel_os_wake(os_wake);
+                                    completed_recvs.push((user_data, ptr, msg));
+                                    made_progress = true;
+                                    continue;
+                                }
+                                Err(ChannelError::BufferTooSmall(needed)) => {
+                                    cancel_os_wake(os_wake);
+                                    let cqe = if needed > i32::MAX as usize {
+                                        GuestCqe::err(user_data, RING_EFAULT)
+                                    } else {
+                                        GuestCqe::new(
+                                            user_data,
+                                            RING_EBUFFER_TOO_SMALL,
+                                            needed as u32,
+                                        )
+                                    };
+                                    newly_ready.push(cqe);
+                                    made_progress = true;
+                                    continue;
+                                }
+                                Err(ChannelError::Empty) => {
+                                    arm_current_worker_os_channel_wake(
+                                        &mut os_wake,
+                                        Arc::clone(os_ch),
+                                        false,
+                                        ring_state,
+                                        caps,
+                                    );
+                                }
+                                Err(ChannelError::Closed) => {
+                                    cancel_os_wake(os_wake);
+                                    newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
+                                    made_progress = true;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    cancel_os_wake(os_wake);
+                                    newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
+                                    made_progress = true;
+                                    continue;
+                                }
+                            }
+                        }
                         still_pending.push(PendingGuestSqe::IpcRecv {
                             user_data,
                             handle,
                             channel,
                             ptr,
                             cap,
+                            os_wake,
                         });
                     }
                     Err(ChannelError::Closed) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_ECLOSED));
                         made_progress = true;
                     }
                     Err(_) => {
+                        cancel_os_wake(os_wake);
                         newly_ready.push(GuestCqe::err(user_data, RING_EFAULT));
                         made_progress = true;
                     }

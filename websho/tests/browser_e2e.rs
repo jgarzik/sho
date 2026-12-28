@@ -371,18 +371,81 @@ fn sandbox_default_deny_file_urls_opt_in_file_and_fuel_cap() {
         "unexpected fuel error: {loop_err}"
     );
 
-    // 4. Jailed renderer child enforces strict seccomp-bpf allowlist:
-    //    `openat("/etc/passwd")`, `socket(AF_INET, ...)`, and non-thread `fork`
-    //    all fail with EPERM and inherited host environment is empty.
+    // 4. Jailed renderer child enforces holistic confinement + seccomp-bpf:
+    //    `openat("/etc/passwd")`, `socket(AF_INET, ...)`, non-thread `fork`,
+    //    and `fcntl(F_DUPFD_CLOEXEC)` all fail with EPERM, inherited env is
+    //    empty, `PR_SET_DUMPABLE == 0`, `RLIMIT_CORE == 0`, `RLIMIT_FSIZE == 0`,
+    //    and IPC runs over sealed `memfd` SPSC rings.
     let mut jail_page = BrowserPage::new(BrowserConfig::default()).expect("spawn jailed page");
     let probe = jail_page
         .probe_renderer_sandbox()
         .expect("probe renderer seccomp sandbox");
+    for required in [
+        "openat=EPERM",
+        "socket=EPERM",
+        "fork=EPERM",
+        "fcntl_dup=EPERM",
+        "env=0",
+        "dumpable=0",
+        "rlimit_core=0",
+        "rlimit_fsize=0",
+        "ipc=memfd_ring",
+        "dumpable_disabled=1",
+        "nnp=1",
+        "rlimits=1",
+        "seccomp=1",
+    ] {
+        assert!(
+            probe.contains(required),
+            "missing `{required}` in renderer sandbox probe: {probe}"
+        );
+    }
+
+    // 5. Broker-owned read-only SharedCodeMemfd transferred via SCM_RIGHTS:
+    //    trusted parent precompiles & seals a WASM module; jailed renderer
+    //    verifies F_SEAL_* (via allowed `fcntl(F_GET_SEALS)`), proves
+    //    `write()` and `mprotect(PROT_READ|PROT_WRITE)` are denied by the
+    //    kernel, runs `verify_x64_v3`, and executes `add(19, 23) == 42`.
+    let wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f,
+        0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+    ];
+    jail_page
+        .broker_code_cache()
+        .precompile_wasm(wasm)
+        .expect("broker precompile wasm into SharedCodeMemfd");
+    let code_probe = jail_page
+        .probe_shared_code_cache(wasm)
+        .expect("renderer shared code cache probe");
     assert_eq!(
-        probe, "openat=EPERM,socket=EPERM,fork=EPERM,env=0",
-        "unexpected renderer sandbox probe output: {probe}"
+        code_probe, "shared_hit=1,write_denied=1,mprotect_rw_denied=1,sum=42",
+        "unexpected shared code probe output: {code_probe}"
     );
     jail_page.close();
+
+    // 6. `--strict-sandbox` fails closed when host restricts unprivileged userns
+    //    (e.g. Ubuntu 24.04 AppArmor), or succeeds with all 4 namespaces active.
+    match BrowserPage::new(BrowserConfig {
+        strict_sandbox: true,
+        ..BrowserConfig::default()
+    }) {
+        Ok(mut strict_page) => {
+            let sp = strict_page
+                .probe_renderer_sandbox()
+                .expect("strict sandbox probe");
+            for ns in ["user_ns=1", "net_ns=1", "mount_ns=1", "ipc_ns=1"] {
+                assert!(sp.contains(ns), "strict sandbox missing {ns}: {sp}");
+            }
+            strict_page.close();
+        }
+        Err(err) => {
+            assert!(
+                err.contains("strict sandbox requires namespaces"),
+                "unexpected strict sandbox failure: {err}"
+            );
+        }
+    }
 }
 
 #[test]

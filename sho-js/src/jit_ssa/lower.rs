@@ -25,9 +25,9 @@ use shoken::jit::cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use shoken::jit::cranelift_codegen::ir::immediates::Ieee64;
 use shoken::jit::cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use shoken::jit::cranelift_codegen::ir::{
-    AbiParam, AliasRegionData, Block, BlockArg, ExtFuncData, ExternalName, FuncRef, InstBuilder,
-    MemFlagsData, Signature, StackSlot, StackSlotData, StackSlotKind, Type, UserExternalName,
-    UserFuncName, Value,
+    AbiParam, AliasRegionData, Block, BlockArg, ExtFuncData, ExternalName, FuncRef,
+    GlobalValueData, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData, StackSlotKind,
+    Type, UserExternalName, UserFuncName, Value,
 };
 use shoken::jit::cranelift_codegen::isa::CallConv;
 use shoken::jit::cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -69,6 +69,21 @@ pub struct SsaCompiledFunc {
     pub fast_offset: Option<CodeOffset>,
     /// Absolute-PC `UserStackMap` entries ready to register on [`crate::runtime::Runtime`].
     pub stack_maps: Vec<SsaStackMapEntry>,
+}
+
+/// Sentinel `got_rt_fns` entry patched with the per-install unique `compile_id`
+/// during materialization so cached PIC artifacts carry zero baked-in IDs.
+pub(crate) const GOT_SLOT_COMPILE_ID: u16 = u16::MAX;
+
+/// Relocatable, ASLR-neutral lowered JS-SSA machine-code bundle before runtime
+/// `RtFn` / `compile_id` GOT patching and W^X publication.
+pub(crate) struct LoweredSsaArtifact {
+    pub code: Vec<u8>,
+    pub std_offset: usize,
+    pub fast_offset: Option<usize>,
+    pub got_base: usize,
+    pub got_rt_fns: Vec<u16>,
+    pub raw_stack_maps: Vec<(usize, Vec<u32>, Vec<u32>)>,
 }
 
 #[inline]
@@ -179,6 +194,14 @@ fn align_code(code: &mut Vec<u8>) {
 /// into an executable W^X [`CodeArena`] with `user_stack_maps` and native
 /// standard + fast ABI entry points.
 pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc, String> {
+    let artifact = lower_ssa_func_unpatched(func)?;
+    crate::jit_ssa::cache::materialize_ssa_artifact(artifact, compile_id)
+}
+
+/// Lowers `func` to relocatable x86-64-v3 machine code with zeroed local GOT
+/// slots (patched at materialization time with current-process `RtFn` pointers
+/// and the unique per-install `compile_id`).
+pub(crate) fn lower_ssa_func_unpatched(func: &SsaFunc) -> Result<LoweredSsaArtifact, String> {
     let isa = x86_64_v3_speed_isa().map_err(|e| format!("SSA speed ISA init failed: {e}"))?;
     let mut ctx = Context::new();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -192,89 +215,89 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
     let mut raw_stack_maps: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
 
     // Helper to compile one function in `ctx` and collect relocs & user_stack_maps.
-    let mut emit_compiled = |fn_idx: u32,
-                             ctx: &mut Context,
-                             collect_maps: bool|
-     -> Result<(), String> {
-        align_code(&mut code);
-        let base_off = code.len();
-        func_offsets[fn_idx as usize] = base_off;
+    let mut emit_compiled =
+        |fn_idx: u32, ctx: &mut Context, collect_maps: bool| -> Result<(), String> {
+            align_code(&mut code);
+            let base_off = code.len();
+            func_offsets[fn_idx as usize] = base_off;
 
-        ctx.compile(isa, &mut ctrl)
-            .map_err(|e| format!("SSA Cranelift compile failed (fn {fn_idx}): {e:?}"))?;
-        let compiled = ctx
-            .compiled_code()
-            .expect("compiled_code populated after compile");
-        code.extend_from_slice(compiled.code_buffer());
+            ctx.compile(isa, &mut ctrl)
+                .map_err(|e| format!("SSA Cranelift compile failed (fn {fn_idx}): {e:?}"))?;
+            let compiled = ctx
+                .compiled_code()
+                .expect("compiled_code populated after compile");
+            code.extend_from_slice(compiled.code_buffer());
 
-        if collect_maps {
-            for (code_off, _span, map) in compiled.buffer.user_stack_maps() {
-                let mut any_offsets = Vec::new();
-                let mut obj_offsets = Vec::new();
-                for (ty, sp_off) in map.entries() {
-                    if ty == I64 {
-                        any_offsets.push(sp_off);
-                    } else if ty == I32 {
-                        obj_offsets.push(sp_off);
+            if collect_maps {
+                for (code_off, _span, map) in compiled.buffer.user_stack_maps() {
+                    let mut any_offsets = Vec::new();
+                    let mut obj_offsets = Vec::new();
+                    for (ty, sp_off) in map.entries() {
+                        if ty == I64 {
+                            any_offsets.push(sp_off);
+                        } else if ty == I32 {
+                            obj_offsets.push(sp_off);
+                        }
                     }
-                }
-                if !any_offsets.is_empty() || !obj_offsets.is_empty() {
-                    raw_stack_maps.push((
-                        base_off + (*code_off as usize),
-                        any_offsets,
-                        obj_offsets,
-                    ));
+                    if !any_offsets.is_empty() || !obj_offsets.is_empty() {
+                        raw_stack_maps.push((
+                            base_off + (*code_off as usize),
+                            any_offsets,
+                            obj_offsets,
+                        ));
+                    }
                 }
             }
-        }
 
-        for r in compiled.buffer.relocs() {
-            match r.kind {
-                Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => match &r.target {
-                    FinalizedRelocTarget::ExternalName(ExternalName::User(nref)) => {
+            for r in compiled.buffer.relocs() {
+                match r.kind {
+                    Reloc::X86CallPCRel4 | Reloc::X86PCRel4 => match &r.target {
+                        FinalizedRelocTarget::ExternalName(ExternalName::User(nref)) => {
+                            let uname = &ctx.func.params.user_named_funcs()[*nref];
+                            relocs.push(PendingReloc {
+                                site_off: base_off + (r.offset as usize),
+                                addend: r.addend,
+                                target_fn: Some(uname.index),
+                                local_off: None,
+                            });
+                        }
+                        FinalizedRelocTarget::Func(loff) => {
+                            relocs.push(PendingReloc {
+                                site_off: base_off + (r.offset as usize),
+                                addend: r.addend,
+                                target_fn: None,
+                                local_off: Some(base_off + (*loff as usize)),
+                            });
+                        }
+                        other => {
+                            return Err(format!("unexpected SSA reloc target: {other:?}"));
+                        }
+                    },
+                    Reloc::X86GOTPCRel4 => {
+                        let FinalizedRelocTarget::ExternalName(ExternalName::User(nref)) =
+                            &r.target
+                        else {
+                            return Err(format!("unexpected SSA GOT target: {:?}", r.target));
+                        };
                         let uname = &ctx.func.params.user_named_funcs()[*nref];
-                        relocs.push(PendingReloc {
-                            site_off: base_off + (r.offset as usize),
-                            addend: r.addend,
-                            target_fn: Some(uname.index),
-                            local_off: None,
-                        });
-                    }
-                    FinalizedRelocTarget::Func(loff) => {
-                        relocs.push(PendingReloc {
-                            site_off: base_off + (r.offset as usize),
-                            addend: r.addend,
-                            target_fn: None,
-                            local_off: Some(base_off + (*loff as usize)),
-                        });
+                        let rt_id = match uname.namespace {
+                            1 => u16::try_from(uname.index)
+                                .map_err(|_| "RtFn index exceeds u16".to_owned())?,
+                            2 if uname.index == 0 => GOT_SLOT_COMPILE_ID,
+                            ns => return Err(format!("unexpected SSA GOT namespace={ns}")),
+                        };
+                        if !got_rt_fns.contains(&rt_id) {
+                            got_rt_fns.push(rt_id);
+                        }
+                        got_relocs.push((base_off + (r.offset as usize), r.addend, rt_id));
                     }
                     other => {
-                        return Err(format!("unexpected SSA reloc target: {other:?}"));
+                        return Err(format!("unsupported SSA Cranelift reloc: {other:?}"));
                     }
-                },
-                Reloc::X86GOTPCRel4 => {
-                    let FinalizedRelocTarget::ExternalName(ExternalName::User(nref)) = &r.target
-                    else {
-                        return Err(format!("unexpected SSA GOT target: {:?}", r.target));
-                    };
-                    let uname = &ctx.func.params.user_named_funcs()[*nref];
-                    if uname.namespace != 1 {
-                        return Err(format!("unexpected SSA GOT namespace={}", uname.namespace));
-                    }
-                    let rt_id = u16::try_from(uname.index)
-                        .map_err(|_| "RtFn index exceeds u16".to_owned())?;
-                    if !got_rt_fns.contains(&rt_id) {
-                        got_rt_fns.push(rt_id);
-                    }
-                    got_relocs.push((base_off + (r.offset as usize), r.addend, rt_id));
-                }
-                other => {
-                    return Err(format!("unsupported SSA Cranelift reloc: {other:?}"));
                 }
             }
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     let fcfg = isa.frontend_config();
     // 0..4: Cranelift-compiled frame-pointer trampolines linking `Runtime::ssa_exit_frame`.
@@ -451,7 +474,7 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
     }
 
     // 9: Inner fast-ABI JS-SSA function body (with `user_stack_maps`!).
-    build_ssa_fast_body(func, compile_id, &mut ctx, &mut fb_ctx, fcfg)?;
+    build_ssa_fast_body(func, &mut ctx, &mut fb_ctx, fcfg)?;
     emit_compiled(FN_SSA_FAST, &mut ctx, true)?;
 
     // 6: Standard ABI (`CompiledJsFn`) wrapper calling `FN_SSA_FAST`.
@@ -473,22 +496,18 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
         code[r.site_off..r.site_off + 4].copy_from_slice(&disp32.to_le_bytes());
     }
 
-    // Append 8-byte-aligned local GOT for `RtFn` calls.
-    if !got_rt_fns.is_empty() {
+    // Append 8-byte-aligned local GOT placeholder slots for `RtFn` calls
+    // (left zeroed here so cached artifacts carry zero ASLR pointers).
+    let got_base = if !got_rt_fns.is_empty() {
         let rem = code.len() & 7;
         if rem != 0 {
             code.resize(code.len() + (8 - rem), 0xCC);
         }
-        let got_base = code.len();
-        for &rt_id in &got_rt_fns {
-            let rt_fn = RtFn::from_index(rt_id as usize)
-                .ok_or_else(|| format!("invalid RtFn index {rt_id}"))?;
-            let addr = rt_fn.native_ptr() as usize as u64;
-            code.extend_from_slice(&addr.to_le_bytes());
-        }
+        let base = code.len();
+        code.resize(base + got_rt_fns.len() * 8, 0);
         for (site_off, addend, rt_id) in got_relocs {
             let entry_idx = got_rt_fns.iter().position(|&id| id == rt_id).unwrap();
-            let got_slot_off = got_base + entry_idx * 8;
+            let got_slot_off = base + entry_idx * 8;
             let disp = (got_slot_off as i64)
                 .wrapping_add(addend)
                 .wrapping_sub(site_off as i64);
@@ -496,33 +515,19 @@ pub fn lower_ssa_func(func: &SsaFunc, compile_id: u64) -> Result<SsaCompiledFunc
                 i32::try_from(disp).map_err(|_| format!("SSA GOT reloc overflow: {disp}"))?;
             code[site_off..site_off + 4].copy_from_slice(&disp32.to_le_bytes());
         }
-    }
-
-    let arena = Arc::new(
-        CodeArena::publish(&code).map_err(|e| format!("SSA CodeArena publish failed: {e}"))?,
-    );
-    let base_addr = arena.base() as usize;
-    let mut stack_maps: Vec<SsaStackMapEntry> = raw_stack_maps
-        .into_iter()
-        .map(|(off, any_offsets, obj_offsets)| SsaStackMapEntry {
-            pc: base_addr + off,
-            any_offsets,
-            obj_offsets,
-        })
-        .collect();
-    stack_maps.sort_unstable_by_key(|e| e.pc);
-
-    let fast_offset = if func.param_count <= 3 {
-        Some(CodeOffset(func_offsets[FN_SSA_FAST as usize]))
+        base
     } else {
-        None
+        code.len()
     };
 
-    Ok(SsaCompiledFunc {
-        arena,
-        std_offset: CodeOffset(func_offsets[FN_SSA_STD as usize]),
+    let fast_offset = (func.param_count <= 3).then_some(func_offsets[FN_SSA_FAST as usize]);
+    Ok(LoweredSsaArtifact {
+        code,
+        std_offset: func_offsets[FN_SSA_STD as usize],
         fast_offset,
-        stack_maps,
+        got_base,
+        got_rt_fns,
+        raw_stack_maps,
     })
 }
 
@@ -676,7 +681,6 @@ fn import_local_fn(
 /// on every `SsaType::Any` and `SsaType::ObjRef` value!
 fn build_ssa_fast_body(
     func: &SsaFunc,
-    compile_id: u64,
     ctx: &mut Context,
     fb_ctx: &mut FunctionBuilderContext,
     frontend_config: shoken::jit::cranelift_codegen::isa::TargetFrontendConfig,
@@ -887,7 +891,6 @@ fn build_ssa_fast_body(
     };
 
     type PendingDeopt = (Block, DeoptId, Vec<(ValId, SsaType, Value)>);
-    let meta_key = compile_id;
     let mut pending_deopts: Vec<PendingDeopt> = Vec::new();
 
     // Helper: create a cold deopt target block for `deopt_id` capturing current live SSA values.
@@ -1930,11 +1933,23 @@ fn build_ssa_fast_body(
         }
     }
 
-    // Emit cold deopt side-exit blocks!
+    // Emit cold deopt side-exit blocks! Load `compile_id` from a dedicated PIC
+    // GOT slot (`User(2, 0)`) so cached machine code never bakes in a compile_id.
+    let compile_id_gv = (!pending_deopts.is_empty()).then(|| {
+        let cname = fb
+            .func
+            .declare_imported_user_function(UserExternalName::new(2, 0));
+        fb.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::user(cname),
+            offset: 0.into(),
+            colocated: false,
+            tls: false,
+        })
+    });
     for (dbb, deopt_id, captured) in pending_deopts {
         fb.switch_to_block(dbb);
         let snap = &func.deopts[deopt_id.0 as usize];
-        let mk = fb.ins().iconst(I64, meta_key as i64);
+        let mk = fb.ins().symbol_value(I64, compile_id_gv.unwrap());
         if snap.is_pure_prefix {
             let reason = fb.ins().iconst(I32, i64::from(snap.reason));
             let args_ptr = if let Some(slot) = entry_args_slot {

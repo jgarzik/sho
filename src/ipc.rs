@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::io as sys_io;
 
@@ -744,13 +744,14 @@ impl InProcessChannel {
 #[derive(Clone)]
 pub enum ChannelTransport {
     InProcess(Arc<InProcessChannel>),
+    OsProcess(Arc<crate::os_ipc::OsProcessChannel>),
 }
 
 /// Directional endpoint for a bounded IPC channel.
 pub struct ChannelEndpoint {
-    transport: ChannelTransport,
-    rights: Rights,
-    closed: bool,
+    pub(crate) transport: ChannelTransport,
+    pub(crate) rights: Rights,
+    pub(crate) closed: bool,
 }
 
 impl ChannelEndpoint {
@@ -797,6 +798,9 @@ impl ChannelEndpoint {
                     return None;
                 }
             }
+            ChannelTransport::OsProcess(ch) => {
+                ch.add_endpoint_counts(self.rights);
+            }
         }
         Some(Self {
             transport: self.transport.clone(),
@@ -810,41 +814,7 @@ impl ChannelEndpoint {
         if self.closed || !self.rights.contains(Rights::SEND) {
             return Err(ChannelError::Closed);
         }
-        match &self.transport {
-            ChannelTransport::InProcess(ch) => ch.try_send(msg, None).map_err(|(e, _)| e),
-        }
-    }
-
-    /// Sends a message from host code, blocking until queue space is available
-    /// or the peer closes.
-    pub fn send_blocking(&self, mut msg: Vec<u8>) -> Result<(), ChannelError> {
-        if self.closed || !self.rights.contains(Rights::SEND) {
-            return Err(ChannelError::Closed);
-        }
-        let ChannelTransport::InProcess(ch) = &self.transport;
-        let waiter_id = alloc_host_waiter_id();
-        let notify = Arc::new((Mutex::new(false), Condvar::new()));
-        let notify_wake = Arc::clone(&notify);
-        let wake: WakeFn = Arc::new(move |_| {
-            let (lock, cv) = &*notify_wake;
-            *lock_unpoisoned(lock) = true;
-            cv.notify_one();
-        });
-        loop {
-            *lock_unpoisoned(&notify.0) = false;
-            match ch.try_send(msg, Some((waiter_id, Arc::clone(&wake)))) {
-                Ok(()) => return Ok(()),
-                Err((ChannelError::Full, returned)) => {
-                    msg = returned;
-                    let (lock, cv) = &*notify;
-                    let mut ready = lock_unpoisoned(lock);
-                    while !*ready {
-                        ready = cv.wait(ready).unwrap_or_else(|p| p.into_inner());
-                    }
-                }
-                Err((err, _)) => return Err(err),
-            }
-        }
+        self.transport.try_send(msg, None).map_err(|(e, _)| e)
     }
 
     /// Receives a message directly from host code (non-blocking).
@@ -852,40 +822,7 @@ impl ChannelEndpoint {
         if self.closed || !self.rights.contains(Rights::RECV) {
             return Err(ChannelError::Closed);
         }
-        match &self.transport {
-            ChannelTransport::InProcess(ch) => ch.try_recv(None),
-        }
-    }
-
-    /// Receives a message from host code, blocking until a message arrives or
-    /// all senders close.
-    pub fn recv_blocking(&self) -> Result<Vec<u8>, ChannelError> {
-        if self.closed || !self.rights.contains(Rights::RECV) {
-            return Err(ChannelError::Closed);
-        }
-        let ChannelTransport::InProcess(ch) = &self.transport;
-        let waiter_id = alloc_host_waiter_id();
-        let notify = Arc::new((Mutex::new(false), Condvar::new()));
-        let notify_wake = Arc::clone(&notify);
-        let wake: WakeFn = Arc::new(move |_| {
-            let (lock, cv) = &*notify_wake;
-            *lock_unpoisoned(lock) = true;
-            cv.notify_one();
-        });
-        loop {
-            *lock_unpoisoned(&notify.0) = false;
-            match ch.try_recv(Some((waiter_id, Arc::clone(&wake)))) {
-                Ok(msg) => return Ok(msg),
-                Err(ChannelError::Empty) => {
-                    let (lock, cv) = &*notify;
-                    let mut ready = lock_unpoisoned(lock);
-                    while !*ready {
-                        ready = cv.wait(ready).unwrap_or_else(|p| p.into_inner());
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        self.transport.try_recv(None)
     }
 
     /// Explicitly closes this endpoint, waking any peer blocked on the channel.
@@ -901,6 +838,14 @@ impl ChannelEndpoint {
                 }
                 if self.rights.contains(Rights::RECV) {
                     ch.close_receiver();
+                }
+            }
+            ChannelTransport::OsProcess(ch) => {
+                if self.rights.contains(Rights::SEND) {
+                    ch.close_sender_endpoint();
+                }
+                if self.rights.contains(Rights::RECV) {
+                    ch.close_receiver_endpoint();
                 }
             }
         }
@@ -2071,7 +2016,7 @@ mod tests {
         let (mut tx, rx) = ChannelEndpoint::pair(2, 64);
         tx.send_host(b"0123456789".to_vec()).unwrap();
         tx.close();
-        let ChannelTransport::InProcess(ch) = rx.transport();
+        let ch = rx.transport();
         assert_eq!(
             ch.try_recv_bounded(4, None),
             Err(ChannelError::BufferTooSmall(10))

@@ -84,6 +84,7 @@ pub enum CompileError {
     Assemble(AsmError),
     LimitExceeded(&'static str),
     Memory(MemoryError),
+    Verify(crate::verify::VerifyError),
     AbiVersionMismatch { expected: u64, found: u64 },
 }
 
@@ -95,6 +96,7 @@ impl std::fmt::Display for CompileError {
             Self::Assemble(e) => write!(f, "assembly error: {e}"),
             Self::LimitExceeded(what) => write!(f, "compile resource limit exceeded: {what}"),
             Self::Memory(e) => write!(f, "code memory error: {e}"),
+            Self::Verify(e) => write!(f, "native code verification error: {e}"),
             Self::AbiVersionMismatch { expected, found } => write!(
                 f,
                 "AOT ABI version mismatch: runtime expects {expected:#x}, artifact has {found:#x}"
@@ -800,6 +802,8 @@ impl CompiledModule {
         config: CompileConfig,
     ) -> Result<Arc<Self>, CompileError> {
         let pic = compile_to_pic(&validated, config)?;
+        pic.verify(validated.num_imported_funcs())
+            .map_err(CompileError::Verify)?;
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
 
         let module = Arc::new(Self {
@@ -839,6 +843,56 @@ pub(crate) struct PicCompilation {
     pub stack_maps: Vec<StackMapEntry>,
     pub stack_map_offsets: Vec<i32>,
     pub osr_sites: Vec<OsrLoopSite>,
+}
+
+impl PicCompilation {
+    /// Runs the structural x86-64-v3 native-code verifier over this PIC artifact
+    /// before executable publication, caching, or AOT ELF emission.
+    pub(crate) fn verify(
+        &self,
+        num_imported_funcs: usize,
+    ) -> Result<crate::verify::VerifyStats, crate::verify::VerifyError> {
+        if self.code.is_empty() && self.func_offsets.is_empty() {
+            return Ok(crate::verify::VerifyStats::default());
+        }
+        let mut entries = Vec::with_capacity(self.func_offsets.len() * 2);
+        for (i, off) in self.func_offsets.iter().enumerate() {
+            entries.push(off.0);
+            if let Some(&delta) = self.clif_deltas.get(i)
+                && delta != 0
+            {
+                let clif_off = (off.0 as i64) + i64::from(delta);
+                if clif_off < 0 || (clif_off as usize) >= self.code.len() {
+                    return Err(crate::verify::VerifyError::MetadataOutOfBounds {
+                        kind: "clif_entry",
+                        offset: clif_off.max(0) as usize,
+                    });
+                }
+                entries.push(clif_off as usize);
+            }
+        }
+        let trap_pcs: Vec<u32> = self.traps.iter().map(|t| t.pc_off).collect();
+        let stack_map_pcs: Vec<u32> = self.stack_maps.iter().map(|s| s.ret_pc).collect();
+        let handler_pcs: Vec<u32> = self.catch_clauses.iter().map(|c| c.handler_pc).collect();
+        let (mode, trusted_trampoline_end) = if self.fuel_in_r13 {
+            let end = self
+                .func_offsets
+                .get(num_imported_funcs)
+                .map_or(self.code.len(), |o| o.0);
+            (crate::verify::VerifyMode::T1Strict, end)
+        } else {
+            (crate::verify::VerifyMode::Universal, 0)
+        };
+        let meta = crate::verify::VerifyMetadata {
+            mode,
+            entry_offsets: &entries,
+            trap_pcs: &trap_pcs,
+            stack_map_pcs: &stack_map_pcs,
+            handler_pcs: &handler_pcs,
+            trusted_trampoline_end,
+        };
+        crate::verify::verify_x64_v3(&self.code, &meta)
+    }
 }
 
 struct PendingCatchClause {

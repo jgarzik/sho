@@ -604,7 +604,7 @@ impl Runtime {
                 let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
                     let bundle =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            let ssa_funcs = ssa_job.compile_all();
+                            let ssa_funcs = ssa_job.compile_all(cache.as_deref());
                             let mut slot_overrides = crate::fxhash::FxHashMap::default();
                             let mut needs_baseline = ssa_funcs.is_empty();
                             if !ssa_funcs.is_empty() {
@@ -1910,7 +1910,10 @@ struct SsaTier2Job {
 }
 
 impl SsaTier2Job {
-    fn compile_all(self) -> Vec<crate::runtime::SsaCompiledEntry> {
+    fn compile_all(
+        self,
+        cache: Option<&dyn shoken::CodeCache>,
+    ) -> Vec<crate::runtime::SsaCompiledEntry> {
         let mut out = Vec::new();
         for t in &self.targets {
             let ctx = crate::jit_ssa::BuildContext {
@@ -1934,8 +1937,21 @@ impl SsaTier2Job {
                 continue;
             }
             let compile_id = crate::jit_ssa::next_ssa_compile_id();
-            let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, compile_id) else {
-                continue;
+            let compiled = if let Some(c) = cache
+                && crate::jit_ssa::is_ssa_func_pic_cacheable(&ssa)
+            {
+                let key = crate::jit_ssa::ssa_cache_key(&ssa, c);
+                let Ok((compiled, _hit)) =
+                    crate::jit_ssa::lower_ssa_func_cached(&ssa, compile_id, &key, c)
+                else {
+                    continue;
+                };
+                compiled
+            } else {
+                let Ok(compiled) = crate::jit_ssa::lower_ssa_func(&ssa, compile_id) else {
+                    continue;
+                };
+                compiled
             };
             out.push(crate::runtime::SsaCompiledEntry {
                 compile_id,

@@ -17,6 +17,7 @@ pub mod agg;
 mod ast_scan;
 pub mod build;
 mod build_calls;
+pub mod cache;
 pub mod deopt;
 pub mod ir;
 pub mod lower;
@@ -26,6 +27,10 @@ pub mod sra;
 pub use agg::LiteralShapeCatalog;
 pub(crate) use ast_scan::{collect_direct_callees_in_stmt, is_ssa_ast_retainable};
 pub use build::{BuildContext, CalleeTarget, MonoPropHint, build_ssa_func};
+pub use cache::{
+    MIN_SSA_CACHE_INSTS, is_ssa_func_pic_cacheable, lower_ssa_func_cached, ssa_cache_key,
+    ssa_func_inst_count,
+};
 pub use deopt::{
     SsaStackMapEntry, SsaStackMapRegistry, SsaTier2Meta, next_ssa_compile_id, trace_ssa_stack_maps,
 };

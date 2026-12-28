@@ -67,6 +67,11 @@ pub struct Cli {
     #[arg(long)]
     pub allow_file: bool,
 
+    /// Fail closed if Linux namespace/cgroup isolation cannot be entered (e.g.
+    /// when host AppArmor restricts unprivileged `CLONE_NEWUSER`).
+    #[arg(long)]
+    pub strict_sandbox: bool,
+
     /// Per-operation execution timeout in milliseconds.
     #[arg(long, default_value_t = 30_000)]
     pub timeout_ms: u64,
@@ -109,6 +114,7 @@ impl Cli {
             viewport_w,
             viewport_h,
             allow_file: self.allow_file,
+            strict_sandbox: self.strict_sandbox,
             timeout_ms: self.timeout_ms,
             fuel: self.fuel,
             workers: self.workers.max(1),

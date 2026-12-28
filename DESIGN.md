@@ -91,17 +91,25 @@ Five deliverables share one native engine and one capability completion-ring ABI
 Browser workloads require two complementary security boundaries:
 
 1. **Macro boundary (OS processes).** Mutually untrusted sites and privileged
-   brokers belong in separate Linux processes with `seccomp` and namespaces so
-   hardware MMU isolation removes cross-origin data from the address space.
+   brokers belong in separate Linux processes with `PR_SET_DUMPABLE(0)`, safe
+   `rlimit` caps, `PR_SET_NO_NEW_PRIVS`, strict `seccomp-bpf`, opportunistic
+   (or `--strict-sandbox` mandatory) `CLONE_NEWUSER | CLONE_NEWNET |
+   CLONE_NEWNS | CLONE_NEWIPC` namespaces, and optional parent-delegated
+   cgroup v2 caps (`shoken::sandbox`; see [doc/sandbox.md](doc/sandbox.md)).
 2. **Micro boundary (in-process WASM domains).** Tightly coupled same-site
    components run as shared-nothing WebAssembly domains inside one OS process,
-   containing memory corruption via Software Fault Isolation (SFI) without
-   paying per-component OS-process RSS and syscall costs.
+   containing memory corruption via Software Fault Isolation (SFI) and a
+   fail-closed structural x86-64-v3 native-code verifier (`shoken::verify`)
+   without paying per-component OS-process RSS and syscall costs.
 
 Guests address channels exclusively through opaque, generation-checked
-capability handles over `sho.ring_enter` backed by `ChannelTransport`,
-decoupling guest code from the underlying in-process or cross-process
-transport.
+capability handles over `sho.ring_enter` backed by `ChannelTransport`
+(`InProcess` rings or cross-process `OsProcess` sealed `memfd` SPSC rings +
+`eventfd` doorbells integrated with worker `io_uring` `IORING_OP_POLL_ADD` and
+`SCM_RIGHTS` fd handoff in `src/os_ipc.rs`), decoupling guest code from the
+underlying transport. Verified PIC machine code can be shared zero-copy across
+OS processes via kernel-sealed `SharedCodeMemfd` (`F_SEAL_WRITE | F_SEAL_SHRINK
+| F_SEAL_GROW | F_SEAL_SEAL`, mapped `MAP_SHARED` `PROT_READ | PROT_EXEC`).
 
 ## Native 100% PIC x86-64-v3 engine and compiled-in AOT
 
@@ -157,14 +165,23 @@ baseline emitter with no interpreter:
   JIT frames along the saved `rbp` chain, stopping cleanly at `enter_jit` so
   WASM-to-host-to-WASM exceptions propagate through Rust without skipping
   `Drop` glue.
-- **Unified `Module` backing (T1 JIT, Cranelift AOT/T2, static ELF, cache).**
+- **Unified `Module` backing, structural verifier, and cross-process code cache.**
   `Module` (`Arc<Module>`) wraps an opaque W^X `CodeArena` backed either by
   runtime-compiled machine code (`Engine::compile` for fast baseline T1 or
   `Engine::compile_optimized` for Cranelift `opt_level=speed` `x86-64-v3`
   `CallConv::Tail`) published into a strict single-mapping 2 MiB `WxArenaPool`
-  slab (falling back to dedicated `mmap` for oversized payloads), or by
-  zero-cold-start static ELF `.text` emitted by `shoken::aot::emit_builtin`
-  and loaded with `shoken::include_builtin!`. Build-time AOT places PIC code in
+  slab (or a dedicated `mmap` / kernel-sealed `SharedCodeMemfd` `MAP_SHARED` RX
+  mapping via `CodeCache::load_shared_memfd`), or by zero-cold-start static ELF
+  `.text` emitted by `shoken::aot::emit_builtin` and loaded with
+  `shoken::include_builtin!`. Every `shoken` WASM compilation path (T1
+  baseline, Cranelift T2/OSR, cached PIC load, shared-memfd load, and
+  build-time AOT) runs the fail-closed pure-Rust x86-64-v3 verifier
+  (`src/verify/`) before publishing RX pages (decoding every reachable
+  instruction, enforcing an x86-64-v3 opcode allowlist, validating
+  CFG/jump-table/trap/stack-map boundaries, and checking T1 pinned-register and
+  SFI memory-write invariants). `sho-js` also caches PIC-eligible Tier-2
+  `jit_ssa` kernels under `CACHE_TIER_JS_SSA` with ASLR-neutral GOT
+  relocations. Build-time AOT places PIC code in
   ELF `.text.shoken_builtin_<name>`, linker-relocated `func_ptrs` in
   `.data.rel.ro`, and pre-sorted exports, `TrapSite` tables (`SIGILL`/`SIGFPE`),
   `clif_deltas`, folded constants, and passive segment blobs in `.rodata`
@@ -426,20 +443,25 @@ sharing wire contracts from a single source of truth:
     serving (`--serve`), WIT validation (`--wit`), and an interactive REPL.
 - **`websho` (`websho/`, binary `websho`):** Sandboxed pure-Rust headless
   browser combining a privileged host broker + WASM compositor with a
-  `seccomp-bpf`-isolated per-site child renderer process (`renderer_proc.rs` /
-  `seccomp.rs`) running native `sho-js --features browser` alongside
-  AOT-compiled `shomado` document and visual modules (`unicode`, `regexp`,
-  `dom`, `html`, `css`, `font`, `image`, `layout`, `raster`).
-  - Spawns each untrusted site renderer as a dedicated child process locked
-    down with `PR_SET_NO_NEW_PRIVS` and a strict allowlist Linux `seccomp-bpf`
-    filter (no filesystem, network, process-spawn, or ambient syscalls;
-    communicating solely over an inherited `AF_UNIX` `SOCK_SEQPACKET` broker
-    pipe). All guest network (`SVC_BROWSER_FETCH`), cookie
-    (`SVC_BROWSER_COOKIE`), origin storage (`SVC_BROWSER_STORAGE`), console
-    (`SVC_BROWSER_CONSOLE`), navigation (`SVC_BROWSER_NAVIGATE`), bundled font
-    (`SVC_BROWSER_FONT`), isolated image decode (`SVC_BROWSER_IMAGE`), and
-    display-list paint handoff (`SVC_BROWSER_PAINT`) operations flow through
-    `BrowserServiceBroker`.
+  two-tier confined per-site child renderer process (`websho/src/renderer.rs`)
+  running native `sho-js --features browser` alongside AOT-compiled `shomado`
+  document and visual modules (`unicode`, `regexp`, `dom`, `html`, `css`,
+  `font`, `image`, `layout`, `raster`).
+  - Spawns each untrusted site renderer as a dedicated `execve` child process
+    with `env_clear()`, `close_range(4..)`, sealed `memfd` SPSC IPC rings
+    (`OsProcessChannel`) transferred via `SCM_RIGHTS` over `fd 3`,
+    broker-owned read-only `SharedCodeMemfd` code sharing (`BrokerCodeCache` —
+    untrusted renderers never write to executable cache), `PR_SET_DUMPABLE(0)`,
+    safe `setrlimit` caps, opportunistic (or `--strict-sandbox` mandatory)
+    `user`/`net`/`mount`/`ipc` namespaces, optional parent-delegated cgroup v2
+    (`WEBSHO_CGROUP_DIR`), `PR_SET_NO_NEW_PRIVS`, and a strict allowlist Linux
+    `seccomp-bpf` filter (blocking filesystem, network, process-spawn, and
+    broad `fcntl`, permitting only read-only `fcntl(F_GET_SEALS)`). All guest
+    network (`SVC_BROWSER_FETCH`), cookie (`SVC_BROWSER_COOKIE`), origin
+    storage (`SVC_BROWSER_STORAGE`), console (`SVC_BROWSER_CONSOLE`),
+    navigation (`SVC_BROWSER_NAVIGATE`), bundled font (`SVC_BROWSER_FONT`),
+    isolated image decode (`SVC_BROWSER_IMAGE`), and display-list paint handoff
+    (`SVC_BROWSER_PAINT`) operations flow through `BrowserServiceBroker`.
   - Separates pixel-handling from the renderer via a host `Compositor`
     (`compositor.rs`): each untrusted image decodes in a fresh disposable
     `shomado_image` `Store` and uploads into a lazy per-page

@@ -1,22 +1,26 @@
-//! Per-site `execve` child renderer process with Linux x86-64 `seccomp-bpf`
-//! syscall allowlist for `websho`.
+//! Per-site `execve` child renderer process with sealed `memfd` SPSC ring IPC,
+//! `SCM_RIGHTS` brokered read-only [`SharedCodeMemfd`] sharing, holistic Linux
+//! OS confinement (`shoken::sandbox`), and x86-64 `seccomp-bpf` syscall allowlist.
 //!
 //! Each top-level page navigation spawns a fresh `websho --internal-renderer-fd 3`
 //! process with fresh ASLR, an empty environment (`env_clear()`), all file
-//! descriptors `>= 4` closed via `close_range`, and a strict `seccomp-bpf`
-//! filter installed BEFORE reading a single byte of untrusted HTML/CSS/JS.
-//! All network, cookie, storage, console, font, image, and paint requests are
-//! forwarded over the inherited `AF_UNIX` `SOCK_STREAM` socketpair (`fd 3`) to
-//! the unsandboxed parent [`BrowserServiceBroker`].
+//! descriptors `>= 4` closed via `close_range`, sealed `memfd` SPSC IPC rings
+//! transferred via `SCM_RIGHTS`, `PR_SET_DUMPABLE(0)`, safe `setrlimit` caps,
+//! opportunistic (or `--strict-sandbox` mandatory) Linux namespaces and
+//! delegated cgroup v2 attachment, and a strict `seccomp-bpf` filter installed
+//! BEFORE reading a single byte of untrusted HTML/CSS/JS.
 
+use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use sho_abi::ring::{GuestCqe, RING_ECLOSED, RING_EPERM};
 use sho_js::abi::{runtime_direct_eval_hook, runtime_eval_hook};
 use sho_js::browser::boot_browser_host;
@@ -24,24 +28,41 @@ use sho_js::compiler::eval_script_source;
 use sho_js::host::{HostIo, HostSqe, enter_host_io};
 use sho_js::runtime::Runtime;
 use sho_js::value::{JsThrow, JsValue};
-use shoken::ServiceHandler;
+use shoken::sandbox::{
+    ChildCgroupGuard, SandboxMode, SandboxPolicy, SandboxReport, apply_pre_seccomp_confinement,
+    attach_child_cgroup, query_current_confinement,
+};
+use shoken::{
+    ChannelError, CodeCache, CodeCacheKey, Engine, Imports, Instance, InstanceConfig,
+    OsProcessChannel, ServiceHandler, SharedCodeMemfd, Val, split_cached_pic_for_shared_memfd,
+};
 
 const INTERNAL_FD_FLAG: &str = "--internal-renderer-fd";
 const INTERNAL_FUEL_FLAG: &str = "--internal-renderer-fuel";
+const INTERNAL_STRICT_FLAG: &str = "--internal-renderer-strict";
 
 /// Maximum single IPC frame payload (64 MiB).
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Sealed `memfd` SPSC ring buffer capacity per direction (256 KiB).
+const RING_CAPACITY_BYTES: usize = 256 * 1024;
+/// Maximum single ring chunk (64 KiB); larger frames stream automatically.
+const RING_MAX_CHUNK_BYTES: usize = 64 * 1024;
 
 // Parent -> Child frame tags.
 const TAG_BOOT: u8 = 1;
 const TAG_EVAL: u8 = 2;
 const TAG_SVC_REPLY: u8 = 3;
 const TAG_PROBE_SANDBOX: u8 = 4;
+const TAG_CODE_CACHE_HIT: u8 = 5;
+const TAG_CODE_CACHE_MISS: u8 = 6;
+const TAG_PROBE_SHARED_CODE: u8 = 7;
 
 // Child -> Parent frame tags.
+const TAG_READY: u8 = 9;
 const TAG_REPLY_VALUE: u8 = 10;
 const TAG_REPLY_ERROR: u8 = 11;
 const TAG_SVC_CALL: u8 = 12;
+const TAG_CODE_CACHE_GET_SHARED: u8 = 13;
 
 // Linux x86-64 seccomp-bpf constants.
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
@@ -62,13 +83,24 @@ const BPF_RET: u16 = 0x06;
 const SECCOMP_DATA_NR_OFF: u32 = 0;
 const SECCOMP_DATA_ARCH_OFF: u32 = 4;
 const SECCOMP_DATA_ARG0_LO_OFF: u32 = 16;
+const SECCOMP_DATA_ARG1_LO_OFF: u32 = 24;
+const SECCOMP_DATA_ARG1_HI_OFF: u32 = 28;
+
+/// Internal CLI arguments parsed inside jailed renderer child processes.
+#[derive(Clone, Copy, Debug)]
+pub struct InternalRendererArgs {
+    pub control_fd: RawFd,
+    pub fuel_budget: u64,
+    pub strict_sandbox: bool,
+}
 
 /// Parses hidden internal renderer CLI flags (`--internal-renderer-fd <fd>`)
-/// before `clap` runs. Returns `Some((fd, fuel_budget))` inside renderer children.
-pub fn parse_internal_renderer_args() -> Option<(RawFd, u64)> {
+/// before `clap` runs. Returns `Some(...)` inside renderer children.
+pub fn parse_internal_renderer_args() -> Option<InternalRendererArgs> {
     let args: Vec<String> = env::args().collect();
     let mut fd: Option<RawFd> = None;
     let mut fuel_budget: u64 = 0;
+    let mut strict_sandbox = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == INTERNAL_FD_FLAG {
@@ -85,11 +117,89 @@ pub fn parse_internal_renderer_args() -> Option<(RawFd, u64)> {
                 fuel_budget = parsed;
             }
             i += 2;
+        } else if args[i] == INTERNAL_STRICT_FLAG {
+            strict_sandbox = true;
+            i += 1;
         } else {
             i += 1;
         }
     }
-    fd.map(|f| (f, fuel_budget))
+    fd.map(|control_fd| InternalRendererArgs {
+        control_fd,
+        fuel_budget,
+        strict_sandbox,
+    })
+}
+
+/// Broker-owned read-only shared native code cache.
+///
+/// Untrusted renderer children NEVER write executable artifacts into this
+/// cache. Only the trusted parent browser process compiles and seals verified
+/// PIC artifacts into immutable [`SharedCodeMemfd`]s (`F_SEAL_WRITE |
+/// F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) and hands duplicated fds to
+/// renderers over `SCM_RIGHTS` for zero-copy RX page sharing across processes.
+type SharedPicMap = HashMap<[u8; 65], (SharedCodeMemfd, Vec<u8>)>;
+
+#[derive(Default)]
+pub struct BrokerCodeCache {
+    shared_pics: Mutex<SharedPicMap>,
+}
+
+impl BrokerCodeCache {
+    /// Compiles and verifies `wasm_bytes` in the trusted parent broker, seals
+    /// its PIC machine code into an immutable [`SharedCodeMemfd`], and caches
+    /// it for read-only sharing across all renderer child processes.
+    pub fn precompile_wasm(&self, wasm_bytes: &[u8]) -> Result<(), String> {
+        struct CaptureCache {
+            captured: Mutex<Option<([u8; 65], Vec<u8>)>>,
+        }
+        impl CodeCache for CaptureCache {
+            fn hash_wasm(&self, bytes: &[u8]) -> [u8; 32] {
+                let d = Sha256::digest(bytes);
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&d);
+                out
+            }
+            fn load(&self, _key: &CodeCacheKey) -> Option<Vec<u8>> {
+                None
+            }
+            fn store(&self, key: &CodeCacheKey, artifact: &[u8]) {
+                *self.captured.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((key.to_key_bytes(), artifact.to_vec()));
+            }
+        }
+
+        let capture = Arc::new(CaptureCache {
+            captured: Mutex::new(None),
+        });
+        let engine = Engine::new().with_code_cache(capture.clone());
+        let _ = engine
+            .compile_optimized(wasm_bytes)
+            .map_err(|e| format!("broker precompile_wasm failed: {e}"))?;
+        let Some((key_bytes, raw)) = capture
+            .captured
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            return Err("module did not emit a cacheable Cranelift PIC artifact".to_owned());
+        };
+        let Some((memfd, meta)) = split_cached_pic_for_shared_memfd(&raw) else {
+            return Err("failed to seal PIC artifact into SharedCodeMemfd".to_owned());
+        };
+        self.shared_pics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key_bytes, (memfd, meta));
+        Ok(())
+    }
+
+    fn get_shared_pic(&self, key_bytes: &[u8; 65]) -> Option<(SharedCodeMemfd, Vec<u8>)> {
+        let guard = self.shared_pics.lock().unwrap_or_else(|p| p.into_inner());
+        let (memfd, meta) = guard.get(key_bytes)?;
+        let dup = memfd.duplicate().ok()?;
+        Some((dup, meta.clone()))
+    }
 }
 
 fn resolve_renderer_exe() -> Result<PathBuf, String> {
@@ -120,7 +230,12 @@ fn resolve_renderer_exe() -> Result<PathBuf, String> {
     ))
 }
 
-fn poll_fd_event(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io::Result<bool> {
+fn poll_fd_or_peer_hup(
+    fd: RawFd,
+    events: libc::c_short,
+    peer_sock: Option<RawFd>,
+    deadline: Option<Instant>,
+) -> io::Result<bool> {
     loop {
         let timeout_ms: libc::c_int = match deadline {
             None => -1,
@@ -133,68 +248,160 @@ fn poll_fd_event(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) ->
                 rem.clamp(1, i32::MAX as u128) as libc::c_int
             }
         };
-        let mut pfd = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to 1 initialized `pollfd` struct.
-        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: peer_sock.unwrap_or(-1),
+                events: 0,
+                revents: 0,
+            },
+        ];
+        let nfds = if peer_sock.is_some() { 2 } else { 1 };
+        // SAFETY: `pfds` points to `nfds` initialized `pollfd` structs.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        return Ok(rc > 0);
-    }
-}
-
-fn send_all_nosig(fd: RawFd, mut buf: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-    let flags = if deadline.is_some() {
-        libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT
-    } else {
-        libc::MSG_NOSIGNAL
-    };
-    while !buf.is_empty() {
-        // SAFETY: `fd` is a valid open `AF_UNIX` stream socket and `buf` is valid for reads.
-        let rc = unsafe { libc::send(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len(), flags) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if deadline.is_some() && err.kind() == io::ErrorKind::WouldBlock {
-                if !poll_fd_event(fd, libc::POLLOUT, deadline)? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "renderer IPC send timed out",
-                    ));
-                }
                 continue;
             }
             return Err(err);
         }
         if rc == 0 {
+            return Ok(false);
+        }
+        if pfds[0].revents != 0 {
+            return Ok(true);
+        }
+        if peer_sock.is_some()
+            && (pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+        {
             return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "renderer IPC socket closed",
+                io::ErrorKind::BrokenPipe,
+                "renderer peer socket closed unexpectedly",
             ));
         }
-        buf = &buf[rc as usize..];
     }
-    Ok(())
 }
 
-fn write_frame(fd: RawFd, tag: u8, payload: &[u8]) -> io::Result<()> {
-    write_frame_deadline(fd, tag, payload, None)
+fn ring_send_chunk(
+    tx: &OsProcessChannel,
+    mut msg: Vec<u8>,
+    peer_sock: Option<RawFd>,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    loop {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "renderer memfd ring send timed out",
+            ));
+        }
+        match tx.try_send(msg) {
+            Ok(()) => return Ok(()),
+            Err((ChannelError::Full, returned)) => {
+                tx.arm_send_wait();
+                match tx.try_send(returned) {
+                    Ok(()) => return Ok(()),
+                    Err((ChannelError::Full, r2)) => {
+                        msg = r2;
+                        if !poll_fd_or_peer_hup(
+                            tx.space_eventfd(),
+                            libc::POLLIN,
+                            peer_sock,
+                            deadline,
+                        )? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "renderer memfd ring send timed out",
+                            ));
+                        }
+                        tx.drain_space_efd();
+                    }
+                    Err((ChannelError::Closed, _)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "renderer memfd ring closed",
+                        ));
+                    }
+                    Err((err, _)) => return Err(io::Error::other(format!("{err:?}"))),
+                }
+            }
+            Err((ChannelError::Closed, _)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "renderer memfd ring closed",
+                ));
+            }
+            Err((err, _)) => return Err(io::Error::other(format!("{err:?}"))),
+        }
+    }
 }
 
-fn write_frame_deadline(
-    fd: RawFd,
+fn ring_recv_chunk(
+    rx: &OsProcessChannel,
+    peer_sock: Option<RawFd>,
+    deadline: Option<Instant>,
+) -> io::Result<Vec<u8>> {
+    loop {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "renderer memfd ring recv timed out",
+            ));
+        }
+        match rx.try_recv_bounded(RING_MAX_CHUNK_BYTES) {
+            Ok(msg) => return Ok(msg),
+            Err(ChannelError::Empty) => {
+                rx.arm_recv_wait();
+                match rx.try_recv_bounded(RING_MAX_CHUNK_BYTES) {
+                    Ok(msg) => return Ok(msg),
+                    Err(ChannelError::Empty) => {
+                        if !poll_fd_or_peer_hup(
+                            rx.data_eventfd(),
+                            libc::POLLIN,
+                            peer_sock,
+                            deadline,
+                        )? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "renderer memfd ring recv timed out",
+                            ));
+                        }
+                        rx.drain_data_efd();
+                    }
+                    Err(ChannelError::Closed) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "renderer memfd ring closed",
+                        ));
+                    }
+                    Err(err) => return Err(io::Error::other(format!("{err:?}"))),
+                }
+            }
+            Err(ChannelError::Closed) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "renderer memfd ring closed",
+                ));
+            }
+            Err(err) => return Err(io::Error::other(format!("{err:?}"))),
+        }
+    }
+}
+
+fn write_ring_frame(
+    tx: &OsProcessChannel,
     tag: u8,
     payload: &[u8],
+    peer_sock: Option<RawFd>,
     deadline: Option<Instant>,
 ) -> io::Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
@@ -203,72 +410,96 @@ fn write_frame_deadline(
             "IPC frame exceeds maximum size",
         ));
     }
-    let mut hdr = [0u8; 5];
-    hdr[0] = tag;
-    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    send_all_nosig(fd, &hdr, deadline)?;
-    send_all_nosig(fd, payload, deadline)
-}
+    let first_data_len = payload.len().min(RING_MAX_CHUNK_BYTES - 5);
+    let mut first = Vec::with_capacity(5 + first_data_len);
+    first.push(tag);
+    first.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    first.extend_from_slice(&payload[..first_data_len]);
+    ring_send_chunk(tx, first, peer_sock, deadline)?;
 
-fn poll_readable(fd: RawFd, deadline: Option<Instant>) -> io::Result<bool> {
-    poll_fd_event(fd, libc::POLLIN, deadline)
-}
-
-fn read_exact_deadline(fd: RawFd, mut dst: &mut [u8], deadline: Option<Instant>) -> io::Result<()> {
-    while !dst.is_empty() {
-        if deadline.is_some() && !poll_readable(fd, deadline)? {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "renderer IPC timed out",
-            ));
-        }
-        // SAFETY: `fd` is a valid open stream socket and `dst` is writable.
-        let rc = unsafe { libc::read(fd, dst.as_mut_ptr().cast::<libc::c_void>(), dst.len()) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if rc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "renderer IPC closed",
-            ));
-        }
-        dst = &mut dst[rc as usize..];
+    let mut off = first_data_len;
+    while off < payload.len() {
+        let end = (off + RING_MAX_CHUNK_BYTES).min(payload.len());
+        ring_send_chunk(tx, payload[off..end].to_vec(), peer_sock, deadline)?;
+        off = end;
     }
     Ok(())
 }
 
-fn read_frame(fd: RawFd, deadline: Option<Instant>) -> io::Result<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 5];
-    read_exact_deadline(fd, &mut hdr, deadline)?;
-    let tag = hdr[0];
-    let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    if len > MAX_FRAME_BYTES {
+fn read_ring_frame(
+    rx: &OsProcessChannel,
+    peer_sock: Option<RawFd>,
+    deadline: Option<Instant>,
+) -> io::Result<(u8, Vec<u8>)> {
+    let first = ring_recv_chunk(rx, peer_sock, deadline)?;
+    if first.len() < 5 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("renderer IPC frame too large ({len} bytes)"),
+            "short renderer ring frame header",
         ));
     }
-    let mut payload = vec![0u8; len];
-    read_exact_deadline(fd, &mut payload, deadline)?;
+    let tag = first[0];
+    let total_len = u32::from_le_bytes([first[1], first[2], first[3], first[4]]) as usize;
+    if total_len > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("renderer IPC frame too large ({total_len} bytes)"),
+        ));
+    }
+    let initial_data = &first[5..];
+    if initial_data.len() > total_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "renderer ring frame initial chunk exceeds declared length",
+        ));
+    }
+    if initial_data.len() == total_len {
+        return Ok((tag, initial_data.to_vec()));
+    }
+    let mut payload = Vec::with_capacity(total_len);
+    payload.extend_from_slice(initial_data);
+    while payload.len() < total_len {
+        let chunk = ring_recv_chunk(rx, peer_sock, deadline)?;
+        if chunk.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty renderer ring continuation chunk",
+            ));
+        }
+        let rem = total_len - payload.len();
+        if chunk.len() > rem {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "renderer ring continuation chunk overflow",
+            ));
+        }
+        payload.extend_from_slice(&chunk);
+    }
     Ok((tag, payload))
 }
 
 /// Parent-side handle to one jailed `websho` renderer child process.
 pub struct RendererProcess {
     child: Child,
-    sock: OwnedFd,
+    control_sock: OwnedFd,
+    p2c_ring: OsProcessChannel,
+    c2p_ring: OsProcessChannel,
+    code_cache: Arc<BrokerCodeCache>,
     fuel: Option<u64>,
+    sandbox_report: String,
+    cgroup_guard: Option<ChildCgroupGuard>,
 }
 
 impl RendererProcess {
     /// Spawns a fresh `execve` renderer child over a private `AF_UNIX`
-    /// socketpair with empty environment and zero leaked parent fds.
-    pub fn spawn(fuel: Option<u64>) -> Result<Self, String> {
+    /// `SCM_RIGHTS` control socket + pair of sealed `memfd` SPSC rings,
+    /// enforcing layered Linux confinement before returning.
+    pub fn spawn(
+        fuel: Option<u64>,
+        strict_sandbox: bool,
+        cgroup_dir: Option<PathBuf>,
+        code_cache: Arc<BrokerCodeCache>,
+    ) -> Result<Self, String> {
         let exe = resolve_renderer_exe()?;
 
         let mut fds = [-1 as libc::c_int; 2];
@@ -288,8 +519,6 @@ impl RendererProcess {
         let parent_sock = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         // SAFETY: `socketpair` succeeded and returned two owned fds.
         let mut child_sock = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        // Ensure `child_sock` is >= 3 so `Command`'s `Stdio::null()` dup2 onto
-        // fds 0..=2 cannot clobber it before `pre_exec` runs.
         if child_sock.as_raw_fd() < 3 {
             // SAFETY: `child_sock` is a valid open fd; `F_DUPFD_CLOEXEC` returns a new fd >= 3.
             let dup = unsafe { libc::fcntl(child_sock.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
@@ -304,6 +533,11 @@ impl RendererProcess {
         }
         let child_raw = child_sock.as_raw_fd();
 
+        let p2c_ring = OsProcessChannel::create(RING_CAPACITY_BYTES, RING_MAX_CHUNK_BYTES)
+            .map_err(|e| format!("create p2c memfd ring failed: {e}"))?;
+        let c2p_ring = OsProcessChannel::create(RING_CAPACITY_BYTES, RING_MAX_CHUNK_BYTES)
+            .map_err(|e| format!("create c2p memfd ring failed: {e}"))?;
+
         let mut cmd = Command::new(&exe);
         cmd.env_clear()
             .stdin(Stdio::null())
@@ -313,6 +547,9 @@ impl RendererProcess {
             .arg("3");
         if let Some(budget) = fuel {
             cmd.arg(INTERNAL_FUEL_FLAG).arg(budget.max(1).to_string());
+        }
+        if strict_sandbox {
+            cmd.arg(INTERNAL_STRICT_FLAG);
         }
 
         // SAFETY: `pre_exec` runs only async-signal-safe syscalls (`dup2`,
@@ -342,16 +579,97 @@ impl RendererProcess {
             });
         }
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn renderer `{}`: {e}", exe.display()))?;
         drop(child_sock);
 
+        // Optionally attach the child PID to a parent-delegated cgroup v2 directory.
+        let policy = SandboxPolicy {
+            mode: if strict_sandbox {
+                SandboxMode::Strict
+            } else {
+                SandboxMode::BestEffort
+            },
+            cgroup_dir,
+            ..SandboxPolicy::default()
+        };
+        let (cgroup_guard, cgroup_err) = match attach_child_cgroup(child.id(), &policy) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        if let Some(ref err) = cgroup_err {
+            eprintln!("websho: warning: cgroup confinement inactive: {err}");
+        }
+
+        // Transfer both sealed `memfd` rings + `eventfd` doorbells via `SCM_RIGHTS`.
+        if let Err(e) = p2c_ring
+            .send_to_peer(parent_sock.as_raw_fd())
+            .and_then(|()| c2p_ring.send_to_peer(parent_sock.as_raw_fd()))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("SCM_RIGHTS ring handoff failed: {e}"));
+        }
+
+        // Wait for child to finish applying pre-seccomp confinement + seccomp-bpf.
+        let startup_deadline = Some(Instant::now() + Duration::from_secs(10));
+        let peer_fd = Some(parent_sock.as_raw_fd());
+        let sandbox_report = match read_ring_frame(&c2p_ring, peer_fd, startup_deadline) {
+            Ok((TAG_READY, body)) => {
+                let mut rep = String::from_utf8_lossy(&body).into_owned();
+                if cgroup_guard.is_some() {
+                    rep = rep.replace("cgroup=0", "cgroup=1");
+                } else if let Some(ref err) = cgroup_err {
+                    let sanitized: String = err
+                        .chars()
+                        .map(|c| match c {
+                            ',' | '\n' | '\r' => ' ',
+                            _ => c,
+                        })
+                        .collect();
+                    rep.push_str(",cgroup_err=");
+                    rep.push_str(&sanitized);
+                }
+                rep
+            }
+            Ok((TAG_REPLY_ERROR, body)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(String::from_utf8_lossy(&body).into_owned());
+            }
+            Ok((other, _)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("unexpected renderer startup tag {other}"));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("renderer confinement handshake failed: {e}"));
+            }
+        };
+
         Ok(Self {
             child,
-            sock: parent_sock,
+            control_sock: parent_sock,
+            p2c_ring,
+            c2p_ring,
+            code_cache,
             fuel,
+            sandbox_report,
+            cgroup_guard,
         })
+    }
+
+    /// Returns the child's startup confinement report (`key=val` summary).
+    #[inline]
+    pub fn sandbox_report(&self) -> &str {
+        &self.sandbox_report
     }
 
     /// Sends the framed browser boot configuration (`REQ_BROWSER_HOST` KV body).
@@ -400,7 +718,8 @@ impl RendererProcess {
     }
 
     /// Evaluates UTF-8 JS `script` inside the jailed renderer child, servicing
-    /// any synchronous `SVC_BROWSER_*` broker calls along the way.
+    /// any synchronous `SVC_BROWSER_*` broker calls and read-only `SharedCodeMemfd`
+    /// lookups along the way.
     pub fn eval(
         &mut self,
         script: &str,
@@ -410,14 +729,26 @@ impl RendererProcess {
         self.exchange(TAG_EVAL, script.as_bytes(), broker, timeout)
     }
 
-    /// Probes the jailed child's `seccomp-bpf` filter (`openat`, `socket`,
-    /// `fork`, env count) for end-to-end containment verification.
+    /// Probes the jailed child's `seccomp-bpf` filter, `PR_SET_DUMPABLE`,
+    /// `rlimit`s, namespaces, and sealed `memfd` ring IPC.
     pub fn probe_sandbox(
         &mut self,
         broker: &mut dyn ServiceHandler,
         timeout: Duration,
     ) -> Result<String, String> {
         self.exchange(TAG_PROBE_SANDBOX, &[], broker, timeout)
+    }
+
+    /// Compiles and executes `wasm` inside the jailed renderer via its
+    /// read-only broker `CodeCache` (`SharedCodeMemfd` over `SCM_RIGHTS`) and
+    /// verifies seal immutability (`write`/`ftruncate`/`mprotect(RW)` denied).
+    pub fn probe_shared_code_cache(
+        &mut self,
+        wasm: &[u8],
+        broker: &mut dyn ServiceHandler,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        self.exchange(TAG_PROBE_SHARED_CODE, wasm, broker, timeout)
     }
 
     fn exchange(
@@ -428,8 +759,8 @@ impl RendererProcess {
         timeout: Duration,
     ) -> Result<String, String> {
         let deadline = Instant::now() + timeout;
-        let fd = self.sock.as_raw_fd();
-        if let Err(e) = write_frame_deadline(fd, tag, payload, Some(deadline)) {
+        let peer_fd = Some(self.control_sock.as_raw_fd());
+        if let Err(e) = write_ring_frame(&self.p2c_ring, tag, payload, peer_fd, Some(deadline)) {
             if e.kind() == io::ErrorKind::TimedOut {
                 self.kill_and_reap();
                 return Err(format!(
@@ -442,13 +773,24 @@ impl RendererProcess {
 
         let mut svc_resp = Vec::new();
         loop {
-            match read_frame(fd, Some(deadline)) {
+            if Instant::now() >= deadline {
+                self.kill_and_reap();
+                return Err(format!(
+                    "browser script timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            match read_ring_frame(&self.c2p_ring, peer_fd, Some(deadline)) {
                 Ok((TAG_SVC_CALL, req)) => {
                     svc_resp.clear();
                     broker.call(&req, &mut svc_resp);
-                    if let Err(e) =
-                        write_frame_deadline(fd, TAG_SVC_REPLY, &svc_resp, Some(deadline))
-                    {
+                    if let Err(e) = write_ring_frame(
+                        &self.p2c_ring,
+                        TAG_SVC_REPLY,
+                        &svc_resp,
+                        peer_fd,
+                        Some(deadline),
+                    ) {
                         if e.kind() == io::ErrorKind::TimedOut {
                             self.kill_and_reap();
                             return Err(format!(
@@ -457,6 +799,53 @@ impl RendererProcess {
                             ));
                         }
                         return Err(self.format_termination(&format!("broker reply failed: {e}")));
+                    }
+                }
+                Ok((TAG_CODE_CACHE_GET_SHARED, key_slice)) => {
+                    let hit = <[u8; 65]>::try_from(key_slice.as_slice())
+                        .ok()
+                        .and_then(|k| self.code_cache.get_shared_pic(&k));
+                    let send_res = match hit {
+                        Some((memfd, meta)) => write_ring_frame(
+                            &self.p2c_ring,
+                            TAG_CODE_CACHE_HIT,
+                            &meta,
+                            peer_fd,
+                            Some(deadline),
+                        )
+                        .and_then(|()| {
+                            if !poll_fd_or_peer_hup(
+                                self.control_sock.as_raw_fd(),
+                                libc::POLLOUT,
+                                None,
+                                Some(deadline),
+                            )? {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "control socket SCM_RIGHTS send timed out",
+                                ));
+                            }
+                            memfd.send_to_peer(self.control_sock.as_raw_fd())
+                        }),
+                        None => write_ring_frame(
+                            &self.p2c_ring,
+                            TAG_CODE_CACHE_MISS,
+                            &[],
+                            peer_fd,
+                            Some(deadline),
+                        ),
+                    };
+                    if let Err(e) = send_res {
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            self.kill_and_reap();
+                            return Err(format!(
+                                "browser script timed out after {} ms",
+                                timeout.as_millis()
+                            ));
+                        }
+                        return Err(self.format_termination(&format!(
+                            "broker shared code cache reply failed: {e}"
+                        )));
                     }
                 }
                 Ok((TAG_REPLY_VALUE, body)) => {
@@ -484,9 +873,6 @@ impl RendererProcess {
     }
 
     fn format_termination(&mut self, cause: &str) -> String {
-        // Check whether the child has already exited (e.g. `SIGXCPU` or crash)
-        // before sending `SIGKILL` so we preserve its true termination signal
-        // while guaranteeing `wait()` never deadlocks on a live/malicious child.
         let status = match self.child.try_wait() {
             Ok(Some(st)) => Ok(st),
             _ => {
@@ -509,8 +895,12 @@ impl RendererProcess {
 
     /// Terminates and reaps the child renderer process immediately.
     pub fn kill_and_reap(&mut self) {
+        self.p2c_ring.close_sender();
+        self.c2p_ring.close_receiver();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Drop cgroup guard only after the child has been reaped so `rmdir` succeeds.
+        self.cgroup_guard = None;
     }
 }
 
@@ -521,11 +911,53 @@ impl Drop for RendererProcess {
 }
 
 // ---------------------------------------------------------------------------
-// Child renderer process (runs strictly after seccomp-bpf installation)
+// Child renderer process (runs strictly after confinement + seccomp-bpf)
 // ---------------------------------------------------------------------------
 
+struct ChildIpcClient {
+    control_fd: RawFd,
+    p2c_ring: OsProcessChannel,
+    c2p_ring: OsProcessChannel,
+}
+
+impl ChildIpcClient {
+    fn svc_call(&self, req: &[u8], resp: &mut Vec<u8>) -> i32 {
+        let peer = Some(self.control_fd);
+        if write_ring_frame(&self.c2p_ring, TAG_SVC_CALL, req, peer, None).is_err() {
+            return RING_ECLOSED;
+        }
+        match read_ring_frame(&self.p2c_ring, peer, None) {
+            Ok((TAG_SVC_REPLY, body)) => {
+                resp.clear();
+                resp.extend_from_slice(&body);
+                resp.len() as i32
+            }
+            _ => RING_ECLOSED,
+        }
+    }
+
+    fn fetch_shared_code(&self, key: &CodeCacheKey) -> Option<(SharedCodeMemfd, Vec<u8>)> {
+        let peer = Some(self.control_fd);
+        write_ring_frame(
+            &self.c2p_ring,
+            TAG_CODE_CACHE_GET_SHARED,
+            &key.to_key_bytes(),
+            peer,
+            None,
+        )
+        .ok()?;
+        match read_ring_frame(&self.p2c_ring, peer, None).ok()? {
+            (TAG_CODE_CACHE_HIT, meta) => {
+                let memfd = SharedCodeMemfd::recv_from_peer(self.control_fd).ok()?;
+                Some((memfd, meta))
+            }
+            _ => None,
+        }
+    }
+}
+
 struct RendererHostIo {
-    ipc_fd: RawFd,
+    ipc: Arc<Mutex<ChildIpcClient>>,
 }
 
 impl HostIo for RendererHostIo {
@@ -539,17 +971,8 @@ impl HostIo for RendererHostIo {
     }
 
     fn ipc_call(&mut self, _handle: u32, req: &[u8], resp: &mut Vec<u8>) -> i32 {
-        if write_frame(self.ipc_fd, TAG_SVC_CALL, req).is_err() {
-            return RING_ECLOSED;
-        }
-        match read_frame(self.ipc_fd, None) {
-            Ok((TAG_SVC_REPLY, body)) => {
-                resp.clear();
-                resp.extend_from_slice(&body);
-                resp.len() as i32
-            }
-            _ => RING_ECLOSED,
-        }
+        let guard = self.ipc.lock().unwrap_or_else(|p| p.into_inner());
+        guard.svc_call(req, resp)
     }
 
     fn ipc_send(&mut self, _handle: u32, _data: &[u8]) -> i32 {
@@ -586,6 +1009,43 @@ impl HostIo for RendererHostIo {
     }
 }
 
+/// Strictly read-only child-side [`shoken::CodeCache`] backed by the parent
+/// broker's sealed [`SharedCodeMemfd`] pool over `SCM_RIGHTS`.
+///
+/// `store()` is intentionally a no-op: untrusted renderers can never write
+/// executable artifacts to disk or poison the shared code cache.
+struct RendererBrokerCodeCache {
+    ipc: Arc<Mutex<ChildIpcClient>>,
+    main_thread: std::thread::ThreadId,
+}
+
+impl CodeCache for RendererBrokerCodeCache {
+    fn hash_wasm(&self, wasm_bytes: &[u8]) -> [u8; 32] {
+        let digest = Sha256::digest(wasm_bytes);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    fn load(&self, _key: &CodeCacheKey) -> Option<Vec<u8>> {
+        // Broker only serves zero-copy sealed `SharedCodeMemfd` pages via
+        // `load_shared_memfd`; avoid wasted IPC round-trips for raw loads.
+        None
+    }
+
+    fn store(&self, _key: &CodeCacheKey, _artifact: &[u8]) {
+        // Trust boundary: untrusted renderer never writes to shared cache.
+    }
+
+    fn load_shared_memfd(&self, key: &CodeCacheKey) -> Option<(SharedCodeMemfd, Vec<u8>)> {
+        if std::thread::current().id() != self.main_thread {
+            return None;
+        }
+        let guard = self.ipc.lock().unwrap_or_else(|p| p.into_inner());
+        guard.fetch_shared_code(key)
+    }
+}
+
 const fn bpf_stmt(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
         code,
@@ -613,18 +1073,11 @@ fn read_proc_cpu_secs(pid: u32) -> Option<u64> {
     Some(utime.saturating_add(stime).div_ceil(ticks_per_sec))
 }
 
-/// Installs `PR_SET_NO_NEW_PRIVS` + strict Linux x86-64 `seccomp-bpf` syscall
-/// allowlist blocking filesystem open/stat, sockets, `execve`, `fork`, `prctl`,
-/// `io_uring`, and `ptrace` with `EPERM`.
+/// Installs strict Linux x86-64 `seccomp-bpf` syscall allowlist blocking
+/// filesystem open/stat, sockets, `execve`, `fork`, `prctl`, `io_uring`,
+/// `ptrace`, and broad `fcntl` (allowing only read-only `fcntl(F_GET_SEALS)`
+/// for verifying brokered `SharedCodeMemfd` seals) with `EPERM`.
 fn install_renderer_seccomp() -> Result<(), String> {
-    // SAFETY: `PR_SET_NO_NEW_PRIVS` takes only scalar arguments.
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        return Err(format!(
-            "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
-            io::Error::last_os_error()
-        ));
-    }
-
     const ALLOWED_SYSCALLS: &[libc::c_long] = &[
         // IPC & I/O on already-open fds only (no open/openat/socket/connect).
         libc::SYS_read,
@@ -635,6 +1088,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
         libc::SYS_ppoll,
         libc::SYS_readv,
         libc::SYS_writev,
+        libc::SYS_preadv2,
         libc::SYS_sendto,
         libc::SYS_recvfrom,
         libc::SYS_sendmsg,
@@ -674,7 +1128,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
         libc::SYS_restart_syscall,
     ];
 
-    let mut prog: Vec<libc::sock_filter> = Vec::with_capacity(ALLOWED_SYSCALLS.len() + 16);
+    let mut prog: Vec<libc::sock_filter> = Vec::with_capacity(ALLOWED_SYSCALLS.len() + 24);
 
     // 1. Verify architecture == AUDIT_ARCH_X86_64 (kill on mismatch).
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARCH_OFF));
@@ -685,7 +1139,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFF));
 
     // 3. Return ENOSYS for `clone3` so glibc falls back to `clone`, where we
-    //    can enforce `CLONE_THREAD` (allowing threads while blocking `fork`).
+    //    enforce `CLONE_THREAD` (allowing threads while blocking `fork`).
     prog.push(bpf_jump(
         BPF_JMP | BPF_JEQ | BPF_K,
         libc::SYS_clone3 as u32,
@@ -703,7 +1157,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
         BPF_JMP | BPF_JEQ | BPF_K,
         libc::SYS_clone as u32,
         0,
-        0, // patched below to jump past the clone check block
+        0,
     ));
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARG0_LO_OFF));
     prog.push(bpf_jump(
@@ -719,11 +1173,35 @@ fn install_renderer_seccomp() -> Result<(), String> {
     ));
     prog[clone_check_idx].jf = (prog.len() - clone_check_idx - 1) as u8;
 
-    // 5. Unconditional allowlist checks.
+    // 5. For `fcntl`, allow ONLY read-only `F_GET_SEALS` (arg1 == F_GET_SEALS,
+    //    upper 32 bits == 0) so `SharedCodeMemfd::from_fd` / `CodeArena::from_shared_memfd`
+    //    can verify kernel seals on broker-transferred fds; all other `fcntl` ops fail EPERM.
+    let fcntl_check_idx = prog.len();
+    prog.push(bpf_jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        libc::SYS_fcntl as u32,
+        0,
+        0,
+    ));
+    prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARG1_HI_OFF));
+    prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3));
+    prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARG1_LO_OFF));
+    prog.push(bpf_jump(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        libc::F_GET_SEALS as u32,
+        0,
+        1,
+    ));
+    prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    prog.push(bpf_stmt(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | (libc::EPERM as u32),
+    ));
+    prog[fcntl_check_idx].jf = (prog.len() - fcntl_check_idx - 1) as u8;
+
+    // 6. Unconditional allowlist checks.
     for (idx, &nr) in ALLOWED_SYSCALLS.iter().enumerate() {
         let remaining = (ALLOWED_SYSCALLS.len() - 1 - idx) as u8;
-        // On match: jump to the shared `RET_ALLOW` right after the default `RET_ERRNO`.
-        // Instructions after current: `remaining` JEQs + 1 default RET_ERRNO -> jt = remaining + 1.
         prog.push(bpf_jump(
             BPF_JMP | BPF_JEQ | BPF_K,
             nr as u32,
@@ -732,7 +1210,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
         ));
     }
 
-    // 6. Default deny with EPERM; shared ALLOW right after.
+    // 7. Default deny with EPERM; shared ALLOW right after.
     prog.push(bpf_stmt(
         BPF_RET | BPF_K,
         SECCOMP_RET_ERRNO | (libc::EPERM as u32),
@@ -744,7 +1222,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
         filter: prog.as_mut_ptr(),
     };
     // SAFETY: `fprog` points to a valid `sock_filter` array of length `fprog.len`
-    // and `PR_SET_NO_NEW_PRIVS` was enabled above.
+    // and `PR_SET_NO_NEW_PRIVS` was enabled by `apply_pre_seccomp_confinement`.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_seccomp,
@@ -762,7 +1240,7 @@ fn install_renderer_seccomp() -> Result<(), String> {
     Ok(())
 }
 
-fn run_sandbox_probe() -> String {
+fn run_sandbox_probe(report: &SandboxReport, pre_seccomp_limits: (i32, u64, u64)) -> String {
     // SAFETY: Probing forbidden `openat("/etc/passwd")` under seccomp; NUL-terminated path.
     let open_rc = unsafe { libc::openat(libc::AT_FDCWD, c"/etc/passwd".as_ptr(), libc::O_RDONLY) };
     let open_errno = if open_rc < 0 {
@@ -804,6 +1282,17 @@ fn run_sandbox_probe() -> String {
         0
     };
 
+    // SAFETY: Probing forbidden `fcntl(3, F_DUPFD_CLOEXEC, 0)` under seccomp
+    // (only `F_GET_SEALS` is permitted).
+    let fcntl_rc = unsafe { libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 0) };
+    let fcntl_errno = if fcntl_rc < 0 {
+        io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    } else {
+        // SAFETY: Close unexpected duplicated fd if sandbox were broken.
+        unsafe { libc::close(fcntl_rc) };
+        0
+    };
+
     let env_count = env::vars_os().count();
     let fmt_errno = |e: i32| -> &'static str {
         match e {
@@ -812,12 +1301,90 @@ fn run_sandbox_probe() -> String {
             _ => "OTHER",
         }
     };
+    let (dumpable, rlim_core, rlim_fsize) = pre_seccomp_limits;
     format!(
-        "openat={},socket={},fork={},env={env_count}",
+        "openat={},socket={},fork={},fcntl_dup={},env={env_count},dumpable={dumpable},rlimit_core={rlim_core},rlimit_fsize={rlim_fsize},ipc=memfd_ring,{}",
         fmt_errno(open_errno),
         fmt_errno(sock_errno),
-        fmt_errno(fork_errno)
+        fmt_errno(fork_errno),
+        fmt_errno(fcntl_errno),
+        report.format_kv(),
     )
+}
+
+fn run_shared_code_probe(
+    wasm: &[u8],
+    code_cache: Arc<RendererBrokerCodeCache>,
+) -> Result<String, String> {
+    // 1. Directly fetch the sealed `SharedCodeMemfd` via `CodeCache::load_shared_memfd`
+    //    and verify kernel seals block `write`, `ftruncate`, and `mprotect(RW)`.
+    let key =
+        CodeCacheKey::for_cranelift(code_cache.hash_wasm(wasm), shoken::CompileConfig::default());
+    let Some((memfd, _meta)) = code_cache.load_shared_memfd(&key) else {
+        return Err("shared code cache miss".to_owned());
+    };
+    let one = [0x90u8; 1];
+    // SAFETY: Adversarial probe verifying `write` fails on sealed `SharedCodeMemfd`
+    // (denied by `F_SEAL_WRITE` -> `EPERM` or `RLIMIT_FSIZE=0` -> `EFBIG`).
+    let w_rc = unsafe { libc::write(memfd.as_raw_fd(), one.as_ptr().cast(), 1) };
+    let w_err = io::Error::last_os_error().raw_os_error();
+    let w_ok = w_rc == -1 && matches!(w_err, Some(libc::EPERM | libc::EFBIG));
+    // SAFETY: Adversarial probe verifying `mmap(PROT_READ | PROT_WRITE, MAP_SHARED)`
+    // fails strictly with `EPERM` due to `F_SEAL_WRITE`.
+    let rw_map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            memfd.as_raw_fd(),
+            0,
+        )
+    };
+    let rw_map_denied = rw_map == libc::MAP_FAILED
+        && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if rw_map != libc::MAP_FAILED {
+        // SAFETY: Unmap unexpected writable mapping if kernel seal check were broken.
+        unsafe {
+            libc::munmap(rw_map, 4096);
+        }
+    }
+    let arena = memfd
+        .to_code_arena()
+        .map_err(|e| format!("to_code_arena failed: {e}"))?;
+    // SAFETY: Adversarial probe verifying `mprotect(RW)` fails on sealed `MAP_SHARED` RX mapping.
+    let mp_rc = unsafe {
+        libc::mprotect(
+            arena.base() as *mut libc::c_void,
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )
+    };
+    let mp_denied = mp_rc == -1 && rw_map_denied;
+    drop(arena);
+    drop(memfd);
+
+    // 2. Compile via `shoken::Engine::compile_optimized` backed by `code_cache`
+    //    (maps sealed `SharedCodeMemfd` RX + runs `verify_x64_v3` fail-closed!)
+    //    and execute exported `add(19, 23)`.
+    let engine = Engine::new().with_code_cache(code_cache);
+    let module = engine
+        .compile_optimized(wasm)
+        .map_err(|e| format!("compile_optimized failed: {e}"))?;
+    let mut inst = Instance::instantiate(module, &Imports::new(), InstanceConfig::default())
+        .map_err(|e| format!("instantiate failed: {e}"))?;
+    let res = inst
+        .call("add", &[Val::I32(19), Val::I32(23)])
+        .map_err(|e| format!("call add failed: {e}"))?;
+    let sum = match res.as_slice() {
+        [Val::I32(v)] => *v,
+        other => return Err(format!("unexpected add result: {other:?}")),
+    };
+    Ok(format!(
+        "shared_hit=1,write_denied={},mprotect_rw_denied={},sum={sum}",
+        u8::from(w_ok),
+        u8::from(mp_denied),
+    ))
 }
 
 fn format_js_exception(rt: &mut Runtime) -> String {
@@ -834,40 +1401,112 @@ fn format_js_exception(rt: &mut Runtime) -> String {
 
 /// Entrypoint for the jailed `websho --internal-renderer-fd <fd>` child process.
 ///
-/// Installs `PR_SET_NO_NEW_PRIVS` + `seccomp-bpf` BEFORE reading any IPC frames
-/// or initializing page state, then runs the native `shomado-js` browser loop.
-pub fn run_renderer_child(ipc_fd: RawFd, fuel_budget: u64) -> ExitCode {
-    if install_renderer_seccomp().is_err() {
+/// Receives the sealed `memfd` SPSC IPC rings via `SCM_RIGHTS`, applies
+/// pre-seccomp OS confinement (`PR_SET_DUMPABLE(0)`, safe `rlimit`s,
+/// opportunistic/strict namespaces, `PR_SET_NO_NEW_PRIVS`) while single-threaded,
+/// installs `seccomp-bpf` BEFORE reading any untrusted page input, and enters
+/// the native `shomado-js` browser loop.
+pub fn run_renderer_child(args: InternalRendererArgs) -> ExitCode {
+    let Ok(p2c_ring) = OsProcessChannel::recv_from_peer(args.control_fd) else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(c2p_ring) = OsProcessChannel::recv_from_peer(args.control_fd) else {
+        return ExitCode::FAILURE;
+    };
+
+    let policy = SandboxPolicy {
+        mode: if args.strict_sandbox {
+            SandboxMode::Strict
+        } else {
+            SandboxMode::BestEffort
+        },
+        ..SandboxPolicy::default()
+    };
+    // Ignore `SIGXFSZ` so `RLIMIT_FSIZE = 0` returns `EFBIG` instead of
+    // terminating the process on any disallowed file-size-extending write.
+    // SAFETY: Setting `SIG_IGN` disposition for `SIGXFSZ` takes only scalars.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    }
+
+    let peer_fd = Some(args.control_fd);
+    let mut report = match apply_pre_seccomp_confinement(&policy) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = write_ring_frame(&c2p_ring, TAG_REPLY_ERROR, err.as_bytes(), peer_fd, None);
+            return ExitCode::FAILURE;
+        }
+    };
+    // Snapshot live kernel dumpable & rlimit values BEFORE seccomp blocks `prctl`/`getrlimit`.
+    let pre_seccomp_limits = query_current_confinement();
+
+    if let Err(err) = install_renderer_seccomp() {
+        let _ = write_ring_frame(&c2p_ring, TAG_REPLY_ERROR, err.as_bytes(), peer_fd, None);
+        return ExitCode::FAILURE;
+    }
+    report.seccomp_active = true;
+
+    if write_ring_frame(
+        &c2p_ring,
+        TAG_READY,
+        report.format_kv().as_bytes(),
+        peer_fd,
+        None,
+    )
+    .is_err()
+    {
         return ExitCode::FAILURE;
     }
 
-    let _io = enter_host_io(Box::new(RendererHostIo { ipc_fd }));
+    let ipc = Arc::new(Mutex::new(ChildIpcClient {
+        control_fd: args.control_fd,
+        p2c_ring,
+        c2p_ring,
+    }));
+    let code_cache = Arc::new(RendererBrokerCodeCache {
+        ipc: Arc::clone(&ipc),
+        main_thread: std::thread::current().id(),
+    });
+
+    let _io = enter_host_io(Box::new(RendererHostIo {
+        ipc: Arc::clone(&ipc),
+    }));
     let mut rt = Box::new(Runtime::new());
     rt.eval_compiler = Some(runtime_eval_hook);
     rt.direct_eval_compiler = Some(runtime_direct_eval_hook);
+    rt.code_cache = Some(code_cache.clone());
 
     loop {
-        let Ok((tag, payload)) = read_frame(ipc_fd, None) else {
+        let frame = {
+            let guard = ipc.lock().unwrap_or_else(|p| p.into_inner());
+            read_ring_frame(&guard.p2c_ring, peer_fd, None)
+        };
+        let Ok((tag, payload)) = frame else {
             return ExitCode::SUCCESS;
         };
+        let send_reply = |rtag: u8, body: &[u8]| -> bool {
+            let guard = ipc.lock().unwrap_or_else(|p| p.into_inner());
+            write_ring_frame(&guard.c2p_ring, rtag, body, peer_fd, None).is_ok()
+        };
+
         match tag {
             TAG_BOOT => match boot_browser_host(&mut rt, &payload) {
                 Ok(()) => {
-                    if fuel_budget > 0 && rt.fuel_remaining == u64::MAX {
-                        rt.fuel_remaining = fuel_budget;
+                    if args.fuel_budget > 0 && rt.fuel_remaining == u64::MAX {
+                        rt.fuel_remaining = args.fuel_budget;
                     }
-                    if write_frame(ipc_fd, TAG_REPLY_VALUE, b"ok").is_err() {
+                    if !send_reply(TAG_REPLY_VALUE, b"ok") {
                         return ExitCode::SUCCESS;
                     }
                 }
                 Err(JsThrow) => {
                     let msg = format_js_exception(&mut rt);
-                    let _ = write_frame(ipc_fd, TAG_REPLY_ERROR, msg.as_bytes());
+                    let _ = send_reply(TAG_REPLY_ERROR, msg.as_bytes());
                 }
             },
             TAG_EVAL => {
                 let Ok(script) = std::str::from_utf8(&payload) else {
-                    let _ = write_frame(ipc_fd, TAG_REPLY_ERROR, b"Error: invalid UTF-8 script");
+                    let _ = send_reply(TAG_REPLY_ERROR, b"Error: invalid UTF-8 script");
                     continue;
                 };
                 match eval_script_source(&mut rt, script, false) {
@@ -883,12 +1522,12 @@ pub fn run_renderer_child(ipc_fd: RawFd, fuel_budget: u64) -> ExitCode {
                         }
                         match reply {
                             Ok(s) => {
-                                if write_frame(ipc_fd, TAG_REPLY_VALUE, s.as_bytes()).is_err() {
+                                if !send_reply(TAG_REPLY_VALUE, s.as_bytes()) {
                                     return ExitCode::SUCCESS;
                                 }
                             }
                             Err(e) => {
-                                if write_frame(ipc_fd, TAG_REPLY_ERROR, e.as_bytes()).is_err() {
+                                if !send_reply(TAG_REPLY_ERROR, e.as_bytes()) {
                                     return ExitCode::SUCCESS;
                                 }
                             }
@@ -898,20 +1537,34 @@ pub fn run_renderer_child(ipc_fd: RawFd, fuel_budget: u64) -> ExitCode {
                         let msg = format_js_exception(&mut rt);
                         let _ = rt.run_event_loop();
                         rt.pending_exception = JsValue::UNDEFINED;
-                        if write_frame(ipc_fd, TAG_REPLY_ERROR, msg.as_bytes()).is_err() {
+                        if !send_reply(TAG_REPLY_ERROR, msg.as_bytes()) {
                             return ExitCode::SUCCESS;
                         }
                     }
                 }
             }
             TAG_PROBE_SANDBOX => {
-                let report = run_sandbox_probe();
-                if write_frame(ipc_fd, TAG_REPLY_VALUE, report.as_bytes()).is_err() {
+                let summary = run_sandbox_probe(&report, pre_seccomp_limits);
+                if !send_reply(TAG_REPLY_VALUE, summary.as_bytes()) {
                     return ExitCode::SUCCESS;
                 }
             }
+            TAG_PROBE_SHARED_CODE => {
+                match run_shared_code_probe(&payload, Arc::clone(&code_cache)) {
+                    Ok(summary) => {
+                        if !send_reply(TAG_REPLY_VALUE, summary.as_bytes()) {
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                    Err(e) => {
+                        if !send_reply(TAG_REPLY_ERROR, e.as_bytes()) {
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                }
+            }
             _ => {
-                let _ = write_frame(ipc_fd, TAG_REPLY_ERROR, b"Error: unknown renderer IPC tag");
+                let _ = send_reply(TAG_REPLY_ERROR, b"Error: unknown renderer IPC tag");
             }
         }
     }

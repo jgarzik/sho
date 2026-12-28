@@ -48,10 +48,13 @@ pub(crate) mod io;
 pub(crate) mod ipc;
 pub(crate) mod kernel;
 pub(crate) mod memory;
+pub mod os_ipc;
 pub(crate) mod runtime;
+pub mod sandbox;
 pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
+pub mod verify;
 pub(crate) mod vm_abi;
 pub(crate) mod wx_arena;
 pub(crate) mod x64;
@@ -59,23 +62,29 @@ pub(crate) mod x64;
 pub use binary::{
     DecodeConfig, DecodeError, GlobalType, HeapType, Limits, MemType, RefType, TableType, ValType,
 };
-pub use cache::{CodeCache, CodeCacheKey};
+pub use cache::{
+    CACHE_TIER_CRANELIFT, CACHE_TIER_JS_SSA, CodeCache, CodeCacheKey,
+    split_cached_pic_for_shared_memfd,
+};
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use gc::{GcRef, I31};
 pub use ipc::{
-    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, DomainId, NetAddrRule, NetPolicy,
-    ProcPolicy, Rights, ServiceHandler,
+    CapError, CapHandle, CapTable, ChannelEndpoint, ChannelError, ChannelTransport, DomainId,
+    NetAddrRule, NetPolicy, ProcPolicy, Rights, ServiceHandler,
 };
 pub use kernel::{
     CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel,
     LogSink, NativeRing, NativeRingCancelHandle, NativeSqe, PrecompiledModule, RingError, Sqe,
 };
+pub use os_ipc::{MAX_SCM_FDS, OsChannelFds, OsProcessChannel, SharedCodeMemfd};
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
     HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, Store,
     TableHandle, TagHandle, Val,
 };
+pub use sandbox::{ChildCgroupGuard, SandboxMode, SandboxPolicy, SandboxReport};
 pub use trap::Trap;
+pub use verify::{VerifyError, VerifyMetadata, VerifyMode, VerifyStats, verify_x64_v3};
 
 /// Reusable WebAssembly compilation engine holding decode/compile limits and
 /// an optional authenticated [`CodeCache`] for Cranelift Tier-2 artifacts.

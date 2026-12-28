@@ -26,7 +26,10 @@ use cranelift_codegen::{Context, FinalizedRelocTarget};
 use cranelift_frontend::FunctionBuilderContext;
 
 use crate::binary::{BlockType, CompositeType, Instr, ValType};
-use crate::cache::{CodeCache, CodeCacheKey, decode_cached_pic, encode_cached_pic};
+use crate::cache::{
+    CodeCache, CodeCacheKey, decode_and_verify_shared_pic_memfd, decode_cached_pic,
+    encode_cached_pic,
+};
 use crate::compile::{
     CompileConfig, CompileError, CompiledBacking, CompiledModule, DynamicCompiledData,
     PicCompilation,
@@ -536,6 +539,35 @@ impl CompiledModule {
             (Some(_), Some(hash)) => Some(CodeCacheKey::for_cranelift(hash, config)),
             _ => None,
         };
+        if let (Some(c), Some(key)) = (cache, cache_key.as_ref())
+            && let Some((memfd, meta)) = c.load_shared_memfd(key)
+            && let Some(shared) = decode_and_verify_shared_pic_memfd(
+                &memfd,
+                &meta,
+                key,
+                total_funcs,
+                num_imported,
+                config.max_code_bytes,
+            )
+        {
+            return Ok(Self::from_parts(
+                shared.arena,
+                CompiledBacking::Dynamic(Box::new(DynamicCompiledData {
+                    validated,
+                    func_offsets: shared.func_offsets,
+                    clif_deltas: shared.clif_deltas,
+                    traps: shared.traps,
+                    fuel_in_r13: shared.fuel_in_r13,
+                    epoch_preemption: shared.epoch_preemption,
+                    try_tables: Vec::new(),
+                    try_spans: Vec::new(),
+                    catch_clauses: Vec::new(),
+                    stack_maps: Vec::new(),
+                    stack_map_offsets: Vec::new(),
+                    osr_sites: Vec::new(),
+                })),
+            ));
+        }
         let pic = if let (Some(c), Some(key)) = (cache, cache_key.as_ref())
             && let Some(raw) = c.load(key)
             && let Some(decoded) =
@@ -551,6 +583,7 @@ impl CompiledModule {
             }
             compiled
         };
+        pic.verify(num_imported).map_err(CompileError::Verify)?;
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
 
         Ok(Self::from_parts(
@@ -744,6 +777,17 @@ pub(crate) fn compile_osr_entry(
     }
 
     pb.traps.sort_unstable_by_key(|t| t.pc_off);
+    let osr_entries = [bridge_off, osr_entry_off];
+    let osr_traps: Vec<u32> = pb.traps.iter().map(|t| t.pc_off).collect();
+    let osr_meta = crate::verify::VerifyMetadata {
+        mode: crate::verify::VerifyMode::Universal,
+        entry_offsets: &osr_entries,
+        trap_pcs: &osr_traps,
+        stack_map_pcs: &[],
+        handler_pcs: &[],
+        trusted_trampoline_end: 0,
+    };
+    crate::verify::verify_x64_v3(&pb.code, &osr_meta).map_err(CompileError::Verify)?;
     let arena = CodeArena::publish(&pb.code).map_err(CompileError::Memory)?;
     Ok(Some(Arc::new(OsrEntry {
         arena,

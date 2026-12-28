@@ -210,6 +210,19 @@ impl CodeCache for DiskCodeCache {
             let _ = unlink_at(dir_fd, &name);
             return None;
         }
+        // Refresh mtime on verified cache hits so eviction behaves as LRU and
+        // frequently used large built-in bundles are not displaced by cold kernels.
+        // SAFETY: `dir_fd` is a pinned directory fd, `name` is NUL-terminated,
+        // and `times = NULL` atomically sets atime/mtime to `UTIME_NOW` without
+        // following symlinks (`AT_SYMLINK_NOFOLLOW`).
+        let _ = unsafe {
+            libc::utimensat(
+                dir_fd,
+                name.as_ptr(),
+                std::ptr::null(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
         Some(payload.to_vec())
     }
 
@@ -705,5 +718,30 @@ mod tests {
             .count();
         assert!(count <= 2, "eviction must cap entries to 2, got {count}");
         let _ = fs::remove_dir_all(&dir);
+
+        // LRU touch test: loading an older hot entry refreshes its mtime so it
+        // survives eviction ahead of a newer cold entry.
+        let lru_dir = temp_cache_dir("lru");
+        let lru = DiskCodeCache::with_limits(lru_dir.clone(), 1024 * 1024, 2);
+        let k_hot = CodeCacheKey::for_cranelift([10u8; 32], shoken::CompileConfig::default());
+        let k_cold = CodeCacheKey::for_cranelift([20u8; 32], shoken::CompileConfig::default());
+        let k_new = CodeCacheKey::for_cranelift([30u8; 32], shoken::CompileConfig::default());
+        lru.store(&k_hot, b"hot-bundle");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        lru.store(&k_cold, b"cold-kernel");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(lru.load(&k_hot).as_deref(), Some(b"hot-bundle".as_slice()));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        lru.store(&k_new, b"new-kernel");
+        assert_eq!(
+            lru.load(&k_hot).as_deref(),
+            Some(b"hot-bundle".as_slice()),
+            "recently loaded hot entry must survive LRU eviction"
+        );
+        assert!(
+            lru.load(&k_cold).is_none(),
+            "least-recently-used cold entry must be evicted"
+        );
+        let _ = fs::remove_dir_all(&lru_dir);
     }
 }

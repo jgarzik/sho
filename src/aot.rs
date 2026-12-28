@@ -1051,6 +1051,8 @@ pub fn emit_builtin_from_bytes_with_config(
     } else {
         compile_to_pic(&validated, config)?
     };
+    pic.verify(validated.num_imported_funcs())
+        .map_err(CompileError::Verify)?;
     let folded = fold_aot_module(&validated)?;
 
     let out_dir = out_dir.as_ref();
