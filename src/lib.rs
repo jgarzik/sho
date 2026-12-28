@@ -52,6 +52,7 @@ pub(crate) mod runtime;
 pub(crate) mod simd;
 pub(crate) mod trap;
 pub(crate) mod uring;
+pub mod verify;
 pub(crate) mod vm_abi;
 pub(crate) mod wx_arena;
 pub(crate) mod x64;
@@ -76,6 +77,7 @@ pub use runtime::{
     TableHandle, TagHandle, Val,
 };
 pub use trap::Trap;
+pub use verify::{VerifyError, VerifyMetadata, VerifyMode, VerifyStats, verify_x64_v3};
 
 /// Reusable WebAssembly compilation engine holding decode/compile limits and
 /// an optional authenticated [`CodeCache`] for Cranelift Tier-2 artifacts.
