@@ -81,10 +81,11 @@ pub struct PendingFuncMeta {
     pub has_direct_eval: bool,
     pub uses_new_target: bool,
     /// True when the compiled function reads an enclosing `JsEnv` (directly,
-    /// via direct `eval`, or via a nested closure). When false, `MakeClosure`
-    /// passes `env_raw = u32::MAX` to avoid retaining outer envs and skip
-    /// per-call closure GC rooting on fast register-ABI calls/getters.
+    /// via direct `eval`, or via a nested closure).
     pub needs_outer_env: bool,
+    /// True when Tier-1's `pre_reserve_fast_nested_function` proved this
+    /// non-global hoisted `FuncDecl` has an immutable binding in its enclosing scope.
+    pub is_immutable_self_fn: bool,
     pub fast_arity: u8,
     pub export_idx: u32,
     pub fast_export_idx: u32,
@@ -93,11 +94,34 @@ pub struct PendingFuncMeta {
     pub name: String,
 }
 
+impl PendingFuncMeta {
+    pub(super) fn script_entry(is_strict: bool, is_async: bool, export_idx: u32) -> Self {
+        Self {
+            arity: 0,
+            is_arrow: false,
+            is_constructor: false,
+            is_strict,
+            is_generator: false,
+            is_async,
+            has_direct_eval: false,
+            uses_new_target: false,
+            needs_outer_env: true,
+            is_immutable_self_fn: false,
+            fast_arity: 0xFF,
+            export_idx,
+            fast_export_idx: u32::MAX,
+            lazy_idx: u32::MAX,
+            name: String::new(),
+        }
+    }
+}
+
 /// Self-contained compiled module produced from a JS [`Program`].
 pub struct CompiledProgram {
     pub clif: std::sync::Arc<crate::wasm_emit::ClifModule>,
     pub funcs: Vec<PendingFuncMeta>,
     pub func_asts: Vec<Option<std::sync::Arc<FuncNode>>>,
+    pub func_outer_envs: Vec<Vec<crate::feedback::EnvBindingInfo>>,
     pub lazy_funcs: Vec<LazyFuncEntry>,
     pub num_exports: u32,
     pub const_strings: Vec<JsString>,
@@ -160,6 +184,7 @@ pub(super) struct ModuleCompiler<'a> {
     fast_reg_types: [u32; 4],
     pub(super) funcs: Vec<PendingFuncMeta>,
     pub(super) func_asts: Vec<Option<std::sync::Arc<FuncNode>>>,
+    pub(super) func_outer_envs: Vec<Vec<crate::feedback::EnvBindingInfo>>,
     pub(super) lazy_funcs: Vec<LazyFuncEntry>,
     /// Optional `(defined_func_idx, fast_arity)` per `fn_idx` for direct static calls.
     pub(super) fast_wasm_fns: Vec<Option<(usize, u8)>>,
@@ -224,6 +249,7 @@ impl<'a> ModuleCompiler<'a> {
             fast_reg_types,
             funcs: Vec::new(),
             func_asts: Vec::new(),
+            func_outer_envs: Vec::new(),
             lazy_funcs: Vec::new(),
             fast_wasm_fns: Vec::new(),
             const_strings: Vec::new(),
@@ -266,6 +292,7 @@ impl<'a> ModuleCompiler<'a> {
             clif,
             funcs: self.funcs.clone(),
             func_asts: self.func_asts,
+            func_outer_envs: self.func_outer_envs,
             lazy_funcs: self.lazy_funcs.clone(),
             num_exports,
             const_strings: self.const_strings.clone(),
@@ -372,22 +399,11 @@ impl<'a> ModuleCompiler<'a> {
 
     pub(super) fn compile_script(&mut self, prog: &Program) -> CompileResult<()> {
         let export_idx = self.wasm.export_count();
-        let fn_idx = self.reserve_func(PendingFuncMeta {
-            arity: 0,
-            is_arrow: false,
-            is_constructor: false,
-            is_strict: prog.strict,
-            is_generator: false,
-            is_async: false,
-            has_direct_eval: false,
-            uses_new_target: false,
-            needs_outer_env: true,
-            fast_arity: 0xFF,
+        let fn_idx = self.reserve_func(PendingFuncMeta::script_entry(
+            prog.strict,
+            false,
             export_idx,
-            fast_export_idx: u32::MAX,
-            lazy_idx: u32::MAX,
-            name: String::new(),
-        });
+        ));
         let slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
@@ -416,22 +432,11 @@ impl<'a> ModuleCompiler<'a> {
         outer_envs: &[Vec<EnvVarInfo>],
     ) -> CompileResult<()> {
         let export_idx = self.wasm.export_count();
-        let fn_idx = self.reserve_func(PendingFuncMeta {
-            arity: 0,
-            is_arrow: false,
-            is_constructor: false,
-            is_strict: prog.strict,
-            is_generator: false,
-            is_async: false,
-            has_direct_eval: false,
-            uses_new_target: false,
-            needs_outer_env: true,
-            fast_arity: 0xFF,
+        let fn_idx = self.reserve_func(PendingFuncMeta::script_entry(
+            prog.strict,
+            false,
             export_idx,
-            fast_export_idx: u32::MAX,
-            lazy_idx: u32::MAX,
-            name: String::new(),
-        });
+        ));
         let slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{fn_idx}"), self.js_fn_type);
@@ -461,22 +466,8 @@ impl<'a> ModuleCompiler<'a> {
     ) -> CompileResult<()> {
         // f0: Hoisted function declaration initializer (runs at link time before any module body).
         let init_export_idx = self.wasm.export_count();
-        let init_idx = self.reserve_func(PendingFuncMeta {
-            arity: 0,
-            is_arrow: false,
-            is_constructor: false,
-            is_strict: true,
-            is_generator: false,
-            is_async: false,
-            has_direct_eval: false,
-            uses_new_target: false,
-            needs_outer_env: true,
-            fast_arity: 0xFF,
-            export_idx: init_export_idx,
-            fast_export_idx: u32::MAX,
-            lazy_idx: u32::MAX,
-            name: String::new(),
-        });
+        let init_idx =
+            self.reserve_func(PendingFuncMeta::script_entry(true, false, init_export_idx));
         let init_slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{init_idx}"), self.js_fn_type);
@@ -484,22 +475,11 @@ impl<'a> ModuleCompiler<'a> {
         // f1: Module body evaluator (runs at evaluation time with `this = undefined`, `P_ENV = module.env`).
         let has_tla = crate::modules::program_has_top_level_await(&prog.body);
         let entry_export_idx = self.wasm.export_count();
-        let entry_idx = self.reserve_func(PendingFuncMeta {
-            arity: 0,
-            is_arrow: false,
-            is_constructor: false,
-            is_strict: true,
-            is_generator: false,
-            is_async: has_tla,
-            has_direct_eval: false,
-            uses_new_target: false,
-            needs_outer_env: true,
-            fast_arity: 0xFF,
-            export_idx: entry_export_idx,
-            fast_export_idx: u32::MAX,
-            lazy_idx: u32::MAX,
-            name: String::new(),
-        });
+        let entry_idx = self.reserve_func(PendingFuncMeta::script_entry(
+            true,
+            has_tla,
+            entry_export_idx,
+        ));
         let entry_slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{entry_idx}"), self.js_fn_type);
@@ -583,6 +563,7 @@ impl<'a> ModuleCompiler<'a> {
         let idx = self.funcs.len() as u32;
         self.funcs.push(meta);
         self.func_asts.push(None);
+        self.func_outer_envs.push(Vec::new());
         self.fast_wasm_fns.push(None);
         idx
     }
@@ -669,6 +650,7 @@ impl<'a> ModuleCompiler<'a> {
             has_direct_eval: false,
             uses_new_target: false,
             needs_outer_env: true,
+            is_immutable_self_fn: true,
             fast_arity,
             export_idx,
             fast_export_idx: export_idx + 1,
@@ -793,6 +775,7 @@ impl<'a> ModuleCompiler<'a> {
                 has_direct_eval: lazy.has_direct_eval,
                 uses_new_target: false,
                 needs_outer_env: true,
+                is_immutable_self_fn: false,
                 fast_arity: 0xFF,
                 export_idx: u32::MAX,
                 fast_export_idx: u32::MAX,
@@ -865,6 +848,7 @@ impl<'a> ModuleCompiler<'a> {
                 has_direct_eval: false,
                 uses_new_target: false,
                 needs_outer_env: true,
+                is_immutable_self_fn: false,
                 fast_arity,
                 export_idx,
                 fast_export_idx,
@@ -891,6 +875,11 @@ impl<'a> ModuleCompiler<'a> {
             || disallow_fast_reg;
         if crate::jit_ssa::is_ssa_ast_retainable(func, ssa_bad) {
             self.func_asts[fn_idx as usize] = Some(std::sync::Arc::new(func.clone()));
+            self.func_outer_envs[fn_idx as usize] = crate::feedback::EnvBindingInfo::collect(
+                outer_envs
+                    .iter()
+                    .map(|layer| layer.iter().map(|v| (v.name.as_str(), v.slot, v.is_const))),
+            );
         }
         if let Some((fast_slot_idx, fast_arity, analysis)) = fast_info {
             let is_leaf = !analysis.has_calls && inline_pure_fields.is_none();

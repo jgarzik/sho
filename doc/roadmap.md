@@ -18,25 +18,25 @@ Formalize the multi-product catalog and native OS backends:
 
 ## 2. Two-tier OS-process isolation and hardening
 
-Plug the macro security boundary behind `ChannelTransport` and `sho.ring_enter`
-for multi-origin untrusted web content without changing guest WASM code:
+`websho` already runs per-site renderers in `seccomp-bpf`-confined child
+processes over host-brokered IPC. Remaining macro isolation hardening:
 
-- **Cross-process transport:** Implement `OsProcess` channels over Linux
-  `socketpair` and `memfd` ring buffers integrated with worker `io_uring`,
-  plus read-only shared mappings for compiled browser WASM code.
-- **Linux process sandboxing:** Confine child site and utility processes with
-  `seccomp-bpf`, user/mount/network namespaces, `rlimit`/cgroup memory caps,
-  and brokered fd passing.
+- **Cross-process transport:** Extend `OsProcess` channels with Linux
+  `memfd` ring buffers integrated with worker `io_uring`, plus read-only
+  shared mappings for compiled browser WASM code.
+- **Additional Linux confinement:** Add user/mount/network namespaces,
+  `rlimit`/cgroup memory caps, and brokered fd passing for site and utility
+  processes.
 - **Native-code verification:** Structural verification of emitted x86-64-v3
   code (SFI invariants, no raw jumps or unguarded memory accesses).
 
 ## 3. Expanding `websho` and `shomado` browser modules
 
-The Browser MVP foundation (`wasm/js --features browser` Web IDL DOM/Events/
+The Browser MVP foundation (`sho-js --features browser` Web IDL DOM/Events/
 CSS/CSSOM View geometry/MutationObserver/DOMParser/live `<script>` +
 `document.write()` passing 100% of upstream `html5lib-tests` `scripted_*.dat`,
-plus the default-deny `websho` CLI with `--screenshot`, isolated host
-compositor, and WebSocket + Protobuf v1 server under
+plus the `seccomp-bpf`-sandboxed `websho` CLI with `--screenshot`, isolated
+host compositor, and WebSocket + Protobuf v1 server under
 `interfaces/websho/v1/browser.proto`) is in place. Remaining browser
 milestones:
 
@@ -53,12 +53,22 @@ milestones:
   and continuous testing against Web Platform Tests (WPT), including reftests
   now that pages can be rendered.
 
-## 4. `shoken` x86-64-v3 performance and kernel tuning
+## 4. `sho-js` and `shoken` x86-64-v3 performance and kernel tuning
 
 Measured x86-64-v3 engine and Linux `io_uring` kernel optimizations prioritized
 by P-core and E-core A/B impact (always keeping strict single-mapping W^X and
 x86-64-v3 compliance; dual-mapped/PKU code arenas and `%gs` linear-memory base
 were explicitly rejected on security and latency grounds):
+
+- **`sho-js` Tier-2 JS-SSA (`jit_ssa`) & runtime next wins:** Rank-3 `jit_ssa`
+  (aggregates, escape analysis/SRA, `PreserveAll` trampolines, closures,
+  polymorphic prototype methods/getters, loop unswitching, `EnvSlot` register
+  promotion, inline small ASCII strings, Tier-0 eval cache, and Tier-1
+  `DiskCodeCache`) reached `0.77x` P-core / `0.79x` E-core steady geomean of
+  V8 and `1.22x` on `lib_32k`. Next highest-ROI items: specialize CommonJS
+  module-wrapper `outer_envs` constant bindings (`const` arrays/functions in
+  CLI scripts), lower `for..of` generator iterators and Promise microtask
+  chains directly, and extend `jit_ssa` string/JSON intrinsics.
 
 - **Cranelift Tier-2 & OSR codegen:** Rotate loops so the back-edge is the sole
   taken branch (closing the tight-loop gap on both P-cores and E-cores), inline

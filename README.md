@@ -1,29 +1,33 @@
 # sho
 
 `sho` is a pure-Rust `>= x86-64-v3` WebAssembly microkernel and platform stack
-powering four tightly integrated components: an embeddable WebAssembly Core 3.0
-engine (`shoken`), modular zero-C `.wasm` runtime and browser components
-(`shomado`), a fast Node.js/TypeScript runtime (`shojs`), and a default-deny
-headless browser (`websho`).
+powering five tightly integrated components: an embeddable WebAssembly Core 3.0
+engine (`shoken`), a native x86-64-v3 JavaScript/TypeScript engine (`sho-js`),
+modular zero-C `.wasm` platform components (`shomado`), a fast Node.js/TS/WASI
+runtime (`shojs`), and a `seccomp-bpf`-sandboxed headless browser (`websho`).
 
 Instead of shipping separate C++ engines for WebAssembly, JavaScript, HTML,
-CSS, and I/O, `sho` builds every layer in pure Rust on one native kernel and
-runs language and browser subsystems as SFI-isolated WebAssembly components
-over a single completion-ring ABI (`sho.ring_enter`).
+CSS, and I/O, `sho` builds every layer in pure Rust on one native kernel:
+JavaScript executes natively on x86-64-v3 via direct Cranelift Tier-1/Tier-2
+JS-semantic SSA compilation (`sho-js`), while WASI and browser document/visual
+subsystems run as SFI-isolated WebAssembly components (`shomado`) over one
+completion-ring ABI (`sho.ring_enter` / `NativeRing`).
 
 ```text
 +----------------------------------------------------------------------------+
 | Applications & embedders                                                   |
-|   shojs (Node.js / TS / WASI CLI)    websho (sandboxed headless browser)   |
+|   shojs (Node.js / TS / WASI CLI)    websho (seccomp headless browser)     |
 |   Rust embedders (shoken::Engine, Store, Kernel, CompletionRing, aot)      |
 +----------------------------------------------------------------------------+
-                                      |
-+----------------------------------------------------------------------------+
-| shomado: modular zero-C .wasm platform components (SFI-isolated guests)    |
-|   js (ES2025/TS) | wasi (0.1-0.3) | dom | html | css | regexp | unicode    |
-+----------------------------------------------------------------------------+
-                                      |
-         Shared wire ABI: sho-abi / sho.ring_enter (zero-copy DMA)
+                       |                                    |
++--------------------------------------+  +----------------------------------+
+| sho-js: native x86-64-v3 JS/TS JIT   |  | shomado: zero-C .wasm components |
+|   T0 bytecode | T1 Cranelift (clif)  |  |   wasi (0.1-0.3) | dom | html    |
+|   T2 JS-SSA (jit_ssa) + user stack   |  |   css | layout | font | image    |
+|   maps | Generational NaN-boxed GC   |  |   raster | regexp | unicode      |
++--------------------------------------+  +----------------------------------+
+                       |                                    |
+         Shared wire ABI: sho-abi / sho.ring_enter / NativeRing
                                       |
 +----------------------------------------------------------------------------+
 | shoken: pure-Rust >= x86-64-v3 WebAssembly Core 3.0 microkernel            |
@@ -73,14 +77,29 @@ Root library crate (`shoken`) exposing a curated Rust embedding API (`Engine`,
   lockless `IORING_OP_MSG_RING` wakeups, zero-copy guest linear-memory DMA,
   and inline `OP_IPC_CALL` service brokers.
 
+### `sho-js` — native x86-64-v3 JavaScript and TypeScript engine
+
+Workspace library crate (`sho-js/`) executing ES2025 JavaScript and erasable
+TypeScript natively on 64-bit `x86-64-v3` without a WASM intermediate hop.
+
+- **Three execution tiers:** Selective Tier-0 bytecode VM (with a bounded
+  GC-safe direct-`eval` cache), direct Cranelift Tier-1 (`clif_emit` with
+  persistent `DiskCodeCache` for large modules), and a Rank-3 JS-semantic SSA
+  optimizing compiler (`jit_ssa`) with speculative monomorphic/polymorphic
+  inlining, escape analysis/SRA, loop unswitching, `EnvSlot` register
+  promotion, LICM, counted/masked BCE, and pure-prefix/mid-function deopt.
+- **Precise generational GC:** 64-bit NaN-boxed values, hidden-class shapes,
+  inline small ASCII strings (`<= 30` bytes inside 64 B `StringArenaSlot`s),
+  dense unboxed `i32`/`f64` arrays, and Cranelift `user_stack_maps` GC root
+  walking with zero `ShadowStack` traffic in fast-ABI SSA frames.
+
 ### `shomado` — modular pure-Rust `.wasm` platform components
 
 Standalone `wasm32-unknown-unknown` crates under `wasm/` with zero external
 Cargo dependencies on `wasm32`, linked inside `shoken` or embedded via AOT.
 
-- **JavaScript & WASI (`wasm/js`, `wasm/wasi`):** Compiled JS-to-WASM engine
-  supporting ES2025, erasable TypeScript, NaN-boxed GC with hidden-class
-  shapes, and a unified WASI 0.1 / 0.2 / 0.3 Component Model runtime.
+- **WASI (`wasm/wasi`):** Unified WASI 0.1 / 0.2 / 0.3 Component Model runtime
+  and HTTP incoming-handler server.
 - **Document engine (`wasm/dom`, `wasm/html`, `wasm/css`):** Linked DOM tree,
   Shadow DOM, MutationObserver, WHATWG HTML5 streaming tokenizer/tree builder,
   and Selectors Level 4 cascade with shorthands, Media Queries 4, and
@@ -116,9 +135,10 @@ services with low memory overhead and opt-in capability sandboxing.
 
 ### `websho` — default-deny headless browser for automation and AI agents
 
-Standalone binary (`websho/`) assembling `shoken` with AOT-embedded `shomado`
-document, scripting, and visual modules (`unicode`, `regexp`, `dom`, `html`,
-`css`, `font`, `image`, `layout`, `raster`, and `js --features browser`).
+Standalone binary (`websho/`) assembling `shoken` with native `sho-js
+--features browser` and AOT-embedded `shomado` document and visual modules
+(`unicode`, `regexp`, `dom`, `html`, `css`, `font`, `image`, `layout`,
+`raster`) inside `seccomp-bpf`-confined per-site child renderers.
 
 - **Strict per-navigation domain & compositor isolation:** Every navigation
   runs in a fresh default-deny `shoken` domain (`dom`/`html`/`css`/`font`/
@@ -142,22 +162,26 @@ document, scripting, and visual modules (`unicode`, `regexp`, `dom`, `html`,
 
 ## Performance and standards
 
-Measured on `x86-64-v3` Linux against Node.js `v26.15.0` with byte-exact
-output verification (ratios report `node / shojs`, `>1.0x` means `shojs` is
-faster; see [doc/benchmark.md](doc/benchmark.md) for hardware, methodology,
-sustained I/O, steady-state JIT trade-offs, and reproduction scripts):
+Measured on an Intel Core Ultra 9 285K (`x86-64-v3` Linux 6.8, pinned P-core
+`cpu2` and E-core `cpu12`) against Node.js `v26.15.1` with byte-exact output
+verification (ratios report `node / shojs`, `>1.0x` means `shojs` is faster;
+see [doc/benchmark.md](doc/benchmark.md) for full P/E-core tables, sustained
+I/O, Layer-A WASM kernels, and reproduction scripts):
 
 | Benchmark | `shojs` | `node` | Speedup |
 | :--- | ---: | ---: | ---: |
-| Cold startup (`print ok`) | 4.31 ms | 17.76 ms | 4.12x |
-| Cold CLI (18-case geomean) | 16.5–18.4 MiB RSS | 45–56 MiB RSS | 2.92x |
-| HTTP/1.1 loopback + `fetch` (50 reqs) | 15.38 ms | 59.14 ms | 3.85x |
-| Node.js workload suite (5/5 wins) | — | — | 1.99x–4.12x |
+| Cold startup (`print ok`) | 1.31 ms | 14.44 ms | 11.0x |
+| Cold CLI (22-case geomean, P-core / E-core) | 18.4–19.1 MiB RSS | 46–57 MiB RSS | 3.98x / 3.98x |
+| Steady JS (22-case geomean, P-core / E-core) | — | — | 0.77x / 0.79x |
+| Steady `lib_32k` kernels (4-case geomean, P-core) | — | — | 1.22x |
+| JS compute + JSON (5k objects) | 3.62 ms | 19.72 ms | 5.45x |
+| Crypto SHA-256 + Zlib gzip (50x) | 14.56 ms | 19.83 ms | 1.36x |
+| HTTP/1.1 loopback + `fetch` (50 reqs) | 45.06 ms | 83.92 ms | 1.86x |
 | WASI 0.2 HTTP `--serve` (1 worker) | 30,085 req/s (33.2 µs/req) | — | — |
 
-On sustained in-process I/O, `shojs` reaches `0.81x` geomean of Node.js (up to
-`2.27x` faster on bulk loopback TCP); long-running steady-state JS loops trail
-V8 while Layer-A raw WebAssembly kernels reach `0.82x`–`0.84x` of V8 TurboFan.
+On sustained in-process I/O, `shojs` reaches `1.03x` P-core / `1.00x` E-core
+geomean vs Node.js (up to `2.38x` faster on bulk loopback TCP), while Layer-A
+raw WebAssembly kernels reach `0.85x` geomean of V8 TurboFan.
 
 ## Quick start
 

@@ -221,6 +221,17 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
         let empty_callees = HashMap::default();
         let empty_by_id = HashMap::default();
         let empty_props = HashMap::default();
+        let empty_poly_props = HashMap::default();
+        let empty_gvars = HashMap::default();
+        let empty_glex = HashMap::default();
+        let shapes = rt.build_literal_shape_catalog(&[ast.as_ref()]);
+        let outer_envs = rt
+            .scripts
+            .get(meta.script_id as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.feedback.func_outer_envs.get(meta.func_idx as usize))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let ctx = crate::jit_ssa::BuildContext {
             script_id: meta.script_id,
             func_idx: meta.func_idx,
@@ -228,6 +239,12 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
             callees_by_name: &empty_callees,
             callees_by_id: &empty_by_id,
             mono_props: &empty_props,
+            poly_props: &empty_poly_props,
+            shapes: &shapes,
+            global_var_slots: &empty_gvars,
+            global_lex_slots: &empty_glex,
+            hot_closures: &[],
+            outer_envs,
         };
         if let Some(mut new_ssa) = crate::jit_ssa::build_ssa_func(ast, &ctx)
             && crate::jit_ssa::optimize_ssa_func(&mut new_ssa)
@@ -405,6 +422,35 @@ fn resume_ssa_deopt(
     rt.vm_stack.push(this_val);
     rt.vm_stack
         .resize(stack_base + 1 + val_count, JsValue::UNDEFINED);
+    // Rematerialize pure SSA constants and boxed/negated constants directly from
+    // `func` so cold mid-deopt stubs never spill constants onto the stack.
+    let mut remat_const = vec![false; val_count];
+    for b in &func.blocks {
+        for inst in &b.insts {
+            let cv = match inst.op {
+                SsaOp::ConstI32(n) => Some(JsValue::from_i32(n)),
+                SsaOp::ConstF64(bits) => Some(JsValue::from_number(f64::from_bits(bits))),
+                SsaOp::ConstBool(flag) => Some(JsValue::from_bool(flag)),
+                SsaOp::ConstBits(bits) => Some(JsValue::from_bits(bits)),
+                SsaOp::BoxI32(v) | SsaOp::BoxF64(v) | SsaOp::BoxBool(v)
+                    if remat_const[v.0 as usize] =>
+                {
+                    Some(rt.vm_stack[stack_base + 1 + v.0 as usize])
+                }
+                SsaOp::F64Neg(v) if remat_const[v.0 as usize] => {
+                    let n = rt.vm_stack[stack_base + 1 + v.0 as usize]
+                        .as_number()
+                        .unwrap_or(f64::NAN);
+                    Some(JsValue::from_number(-n))
+                }
+                _ => None,
+            };
+            if let Some(v) = cv {
+                rt.vm_stack[stack_base + 1 + inst.id.0 as usize] = v;
+                remat_const[inst.id.0 as usize] = true;
+            }
+        }
+    }
     for (&vid, &val) in live_ids.iter().zip(live_vals.iter()) {
         rt.vm_stack[stack_base + 1 + vid.0 as usize] = val;
     }
@@ -513,6 +559,7 @@ fn eval_ssa_op_general(
         | SsaOp::BoxI32(val)
         | SsaOp::BoxF64(val)
         | SsaOp::BoxBool(val)
+        | SsaOp::BoxObj(val)
         | SsaOp::I32ToU32(val)
         | SsaOp::U32ToI32(val) => Ok(get_v(rt, *val)),
         SsaOp::GuardShape { obj, .. }
@@ -524,8 +571,9 @@ fn eval_ssa_op_general(
         | SsaOp::GuardLoopBound { .. }
         | SsaOp::GuardFastMathValid { .. }
         | SsaOp::GuardFastTaValid { .. }
+        | SsaOp::GuardFastArrayValid { .. }
         | SsaOp::BoundsCheck { .. } => Ok(JsValue::TRUE),
-        SsaOp::I32ToF64(v) => {
+        SsaOp::I32ToF64(v) | SsaOp::U32ToF64(v) => {
             let n = rt.to_number(get_v(rt, *v))?;
             Ok(JsValue::from_number(n))
         }
@@ -608,6 +656,13 @@ fn eval_ssa_op_general(
         SsaOp::F64Floor(a) => Ok(JsValue::from_number(rt.to_number(get_v(rt, *a))?.floor())),
         SsaOp::F64Ceil(a) => Ok(JsValue::from_number(rt.to_number(get_v(rt, *a))?.ceil())),
         SsaOp::F64Trunc(a) => Ok(JsValue::from_number(rt.to_number(get_v(rt, *a))?.trunc())),
+        SsaOp::F64Round(a) => {
+            let x = rt.to_number(get_v(rt, *a))?;
+            let f = x.floor();
+            let r = if x - f >= 0.5 { f + 1.0 } else { f };
+            let r = if r == 0.0 { 0.0f64.copysign(x) } else { r };
+            Ok(JsValue::from_number(r))
+        }
 
         SsaOp::I32Cmp { cc, lhs, rhs } | SsaOp::F64Cmp { cc, lhs, rhs } => {
             let a = get_v(rt, *lhs);
@@ -638,12 +693,44 @@ fn eval_ssa_op_general(
             prop_name,
             val,
             ..
+        }
+        | SsaOp::StoreObjPropTransition {
+            obj_ref,
+            prop_name,
+            val,
+            ..
         } => {
             let sym = rt.interner.intern(prop_name);
             let obj = get_v(rt, *obj_ref);
             let v = get_v(rt, *val);
             rt.set_property_sym(obj, sym, v, meta.is_strict)?;
             Ok(JsValue::TRUE)
+        }
+        SsaOp::AllocObj { shape, slots } => {
+            let vals: Vec<JsValue> = slots.iter().map(|&s| get_v(rt, s)).collect();
+            rt.maybe_gc_with_extra(&vals, &[]);
+            let mut obj = crate::gc::JsObject::new_ordinary(Some(rt.intrinsics.object_proto));
+            obj.shape = *shape;
+            obj.slots = crate::gc::PropSlots::from_vec(vals);
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        SsaOp::AllocArr { elems, .. } => {
+            let vals: Vec<JsValue> = elems.iter().map(|&e| get_v(rt, e)).collect();
+            rt.maybe_gc_with_extra(&vals, &[]);
+            let mut obj = crate::gc::JsObject::new_ordinary(Some(rt.intrinsics.array_proto));
+            let mut arr = crate::gc::JsArray::new();
+            for v in vals {
+                arr.push(v);
+            }
+            obj.kind = crate::gc::ObjectKind::Array(arr);
+            Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
+        }
+        SsaOp::ArrayPush { arr_ref, val, .. } => {
+            let arr_v = get_v(rt, *arr_ref);
+            let elem_v = get_v(rt, *val);
+            let sym_push = rt.interner.intern("push");
+            let push_fn = rt.get_property_sym(arr_v, sym_push)?;
+            rt.call_value(push_fn, arr_v, &[elem_v])
         }
         SsaOp::LoadTaPtr { ta_ref } => Ok(get_v(rt, *ta_ref)),
         SsaOp::LoadArrPtr { arr_ref } => Ok(get_v(rt, *arr_ref)),
@@ -676,6 +763,127 @@ fn eval_ssa_op_general(
             let v = get_v(rt, *val);
             rt.set_property_val(o, k, v, meta.is_strict)?;
             Ok(JsValue::TRUE)
+        }
+        SsaOp::LoadGlobalSlot { name, .. } => {
+            let sym = rt.interner.intern(name);
+            let g = JsValue::from_object(rt.global_obj);
+            rt.get_property_sym(g, sym)
+        }
+        SsaOp::LoadGlobalLex { name, .. } => {
+            let sym = rt.interner.intern(name);
+            if let Some(ref vm_lex) = rt.vm_active_lex
+                && let Some(&(v, _)) = vm_lex.get(&sym)
+            {
+                if v.is_empty() {
+                    rt.throw_reference_error(&format!(
+                        "Cannot access '{name}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(v);
+            }
+            if let Some(&idx) = rt.global_lex_idx.get(&sym)
+                && let Some(cell) = rt.global_lex_cells.get(idx as usize)
+                && cell.flags != crate::gc::GLOBAL_LEX_UNDECLARED
+            {
+                if cell.val.is_empty() {
+                    rt.throw_reference_error(&format!(
+                        "Cannot access '{name}' before initialization"
+                    ));
+                    return Err(JsThrow);
+                }
+                return Ok(cell.val);
+            }
+            let g = JsValue::from_object(rt.global_obj);
+            rt.get_property_sym(g, sym)
+        }
+        SsaOp::IsCallee {
+            callee,
+            expected_table_slot,
+        } => {
+            let ok = get_v(rt, *callee).as_object_ref().is_some_and(|r| {
+                match &rt.heap.get_object(r).kind {
+                    crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) => {
+                        cf.table_slot == *expected_table_slot
+                    }
+                    _ => false,
+                }
+            });
+            Ok(JsValue::from_bool(ok))
+        }
+        SsaOp::LoadFnEnv { callee } => {
+            let env_ref = get_v(rt, *callee)
+                .as_object_ref()
+                .and_then(|r| match &rt.heap.get_object(r).kind {
+                    crate::gc::ObjectKind::Function(crate::gc::JsFunction::Compiled(cf)) => {
+                        cf.env()
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    rt.throw_type_error("Internal Tier-2 SSA closure environment missing");
+                    JsThrow
+                })?;
+            Ok(JsValue::from_env(env_ref))
+        }
+        SsaOp::LoadEnvSlot { env_ref, slot, .. } => {
+            let ev = get_v(rt, *env_ref);
+            let er = ev
+                .as_env_ref()
+                .or_else(|| ev.as_object_ref())
+                .ok_or_else(|| {
+                    rt.throw_type_error("Internal Tier-2 SSA env_ref invalid");
+                    JsThrow
+                })?;
+            let val = rt
+                .heap
+                .get_env(er)
+                .slots
+                .get(*slot as usize)
+                .copied()
+                .unwrap_or(JsValue::EMPTY);
+            if val.is_empty() {
+                rt.throw_reference_error("Cannot access lexical variable before initialization");
+                return Err(JsThrow);
+            }
+            Ok(val)
+        }
+        SsaOp::StoreEnvSlot {
+            env_ref, slot, val, ..
+        } => {
+            let ev = get_v(rt, *env_ref);
+            let er = ev
+                .as_env_ref()
+                .or_else(|| ev.as_object_ref())
+                .ok_or_else(|| {
+                    rt.throw_type_error("Internal Tier-2 SSA env_ref invalid");
+                    JsThrow
+                })?;
+            let cur = rt
+                .heap
+                .get_env(er)
+                .slots
+                .get(*slot as usize)
+                .copied()
+                .unwrap_or(JsValue::EMPTY);
+            if cur.is_empty() {
+                rt.throw_reference_error("Cannot access lexical variable before initialization");
+                return Err(JsThrow);
+            }
+            let new_val = get_v(rt, *val);
+            rt.heap.get_env_mut(er).slots[*slot as usize] = new_val;
+            Ok(JsValue::TRUE)
+        }
+        SsaOp::CallJsVal { callee, args } => {
+            let fn_v = get_v(rt, *callee);
+            let avals: Vec<JsValue> = args.iter().map(|&a| get_v(rt, a)).collect();
+            rt.call_value(fn_v, JsValue::UNDEFINED, &avals)
+        }
+        SsaOp::GuardProtoEpoch { .. } => Ok(JsValue::TRUE),
+        SsaOp::GuardPolyProto { obj, .. } => Ok(get_v(rt, *obj)),
+        SsaOp::LoadPolyOwnProp { obj, prop_name, .. } => {
+            let sym = rt.interner.intern(prop_name);
+            rt.get_property_sym(get_v(rt, *obj), sym)
         }
         SsaOp::CallSelfFast { args } => {
             let arg_vals: Vec<JsValue> = args.iter().map(|&a| get_v(rt, a)).collect();

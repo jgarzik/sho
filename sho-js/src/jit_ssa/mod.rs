@@ -13,13 +13,17 @@
 //! 4. `deopt`: pure-prefix entry restart, post-effect mid-function general-JS
 //!    SSA continuation, and native frame-pointer `user_stack_maps` GC walker.
 
+pub mod agg;
 mod ast_scan;
 pub mod build;
+mod build_calls;
 pub mod deopt;
 pub mod ir;
 pub mod lower;
 pub mod opt;
+pub mod sra;
 
+pub use agg::LiteralShapeCatalog;
 pub(crate) use ast_scan::{collect_direct_callees_in_stmt, is_ssa_ast_retainable};
 pub use build::{BuildContext, CalleeTarget, MonoPropHint, build_ssa_func};
 pub use deopt::{
@@ -66,6 +70,7 @@ mod tests {
                             ast: Arc::new(f.clone()),
                             immutable_binding: true,
                             global_slot: None,
+                            outer_envs: Vec::new(),
                         },
                     );
                 }
@@ -100,6 +105,12 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
+            shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -154,6 +165,12 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
+            shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&outer, &ctx).expect("build SSA with inlining");
@@ -219,6 +236,12 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
+            shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for TypedArray + mono prop");
@@ -309,6 +332,12 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
+            shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA for dense Array");
@@ -367,6 +396,12 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
+            shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
+            outer_envs: &[],
         };
 
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
@@ -448,6 +483,12 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
+            shapes: &LiteralShapeCatalog::default(),
+            global_var_slots: &HashMap::default(),
+            global_lex_slots: &HashMap::default(),
+            hot_closures: &[],
+            outer_envs: &[],
         };
         let mut ssa = build_ssa_func(&func, &ctx).expect("build SSA");
         optimize_ssa_func(&mut ssa);
@@ -476,7 +517,7 @@ mod tests {
             .collect();
         for sid in sids {
             for _ in 0..8 {
-                rt.maybe_tier_up_script(sid, true, 1);
+                rt.maybe_tier_up_script(sid, false, 65_536);
             }
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1000,5 +1041,1014 @@ mod tests {
             got.split(',').all(|s| s == "true"),
             "all ECMA-262 Tier-2 SSA edge cases must be true, got: {got}"
         );
+    }
+
+    #[test]
+    fn ssa_hoists_callee_and_math_guards_past_ta_stores_and_elides_short_loop_polls() {
+        let mut rt = Box::new(crate::runtime::Runtime::new());
+        // Force lazy parsing on every function so eager global callee
+        // delazification (including epilogue helpers after loops) is exercised.
+        rt.lazy_parse_config = crate::parser::LazyParseConfig {
+            min_script_bytes: 0,
+            min_func_tokens: 16,
+        };
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function rotMix(x, k) {
+                x = x | 0; k = k | 0;
+                return (((x << k) | (x >>> (32 - k))) ^ Math.imul(x, 0x45d9f3b)) | 0;
+            }
+            function arxKernel(src, dst, n, seed) {
+                n = n | 0; seed = seed | 0;
+                var acc = seed;
+                for (var i = 0; i < n; i = (i + 1) | 0) {
+                    var v = (src[i] + acc) | 0;
+                    v = rotMix(v, 7);
+                    dst[i] = v;
+                    acc = (acc ^ Math.imul(v, 0x27d4eb2d)) | 0;
+                }
+                return acc;
+            }
+            function epilogueMix(h) {
+                h = h | 0;
+                h = h ^ (h >>> 16);
+                h = Math.imul(h, 0x85ebca6b | 0);
+                return (h ^ (h >>> 13)) | 0;
+            }
+            function hashKernel(arr, n, seed) {
+                n = n | 0; seed = seed | 0;
+                var h = seed;
+                for (var i = 0; i < n; i = (i + 1) | 0) {
+                    var k = Math.imul(arr[i], 0xcc9e2d51 | 0);
+                    h = (Math.imul(h ^ k, 5) + (0xe6546b64 | 0)) | 0;
+                }
+                return epilogueMix(h ^ n);
+            }
+            function shortMat(mat, vec, out) {
+                let acc = 0.0;
+                for (let r = 0; r < 16; r++) {
+                    const base = r * 16;
+                    let row = 0.0;
+                    for (let c = 0; c < 16; c++) {
+                        row = row + mat[base + c] * vec[c];
+                    }
+                    out[r] = row;
+                    acc = acc + row;
+                }
+                return acc;
+            }
+            const s = new Int32Array(64), d = new Int32Array(64);
+            for (let i = 0; i < 64; i++) s[i] = (i * 13 + 7) | 0;
+            const fm = new Float64Array(256), fv = new Float64Array(16), fo = new Float64Array(16);
+            for (let i = 0; i < 256; i++) fm[i] = 0.5;
+            for (let i = 0; i < 16; i++) fv[i] = 2.0;
+            for (let k = 0; k < 12; k++) {
+                arxKernel(s, d, 64, 1);
+                hashKernel(s, 64, 1);
+                shortMat(fm, fv, fo);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function outerFib(n) {
+                function fib(k) { return k <= 1 ? k : fib(k - 1) + fib(k - 2); }
+                return fib(n);
+            }
+            outerFib(10);
+            "#,
+            false,
+        )
+        .expect("warmup outerFib");
+        force_tier2_all(&mut rt);
+
+        let names: Vec<String> = rt
+            .ssa_tier2_metas
+            .values()
+            .map(|m| m.ssa_func.name.clone())
+            .collect();
+        for expected in ["arxKernel", "hashKernel", "fib", "shortMat"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "expected `{expected}` to compile to Tier-2 SSA, got: {names:?}"
+            );
+        }
+
+        // `shortMat` (`0..16` inner/outer loops) must elide all LoopTickCheck ops
+        // and all inner-loop I32AddChecked on `base + c`.
+        let sm = rt
+            .ssa_tier2_metas
+            .values()
+            .find(|m| m.ssa_func.name == "shortMat")
+            .unwrap();
+        let polls = sm
+            .ssa_func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.op, SsaOp::LoopTickCheck | SsaOp::LoopTickCheckIv(_)))
+            .count();
+        assert_eq!(
+            polls, 0,
+            "short constant loops (<4096) must elide LoopTickCheck"
+        );
+
+        // Verify semantic results + fuel enforcement still triggers on long loops.
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            "outerFib(12) + '|' + shortMat(fm, fv, fo)",
+            false,
+        )
+        .expect("eval results");
+        assert_eq!(rt.format_display(r), "144|256");
+
+        // Verify global rebinding of `rotMix` still deopts `arxKernel` soundly.
+        let r2 = crate::compiler::eval_script_source(
+            &mut rt,
+            "rotMix = function(x) { return x + 1; }; arxKernel(new Int32Array([10]), new Int32Array(1), 1, 0);",
+            false,
+        )
+        .expect("deopt after global rebind");
+        let expected_rebound = 11i32.wrapping_mul(0x27d4_eb2d_u32 as i32).to_string();
+        assert_eq!(rt.format_display(r2), expected_rebound);
+    }
+
+    #[test]
+    fn ssa_aggregates_array_push_math_round_and_sieve_bce_soundness() {
+        let mut rt = crate::runtime::Runtime::new();
+        rt.heap.gc_stress = true;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function makeAndMutate(n) {
+                const o = { a: 1, b: 2, c: 3 };
+                o.d = n;
+                o.e = n + 1;
+                let s = 0;
+                for (let i = 0; i < 8; i++) {
+                    o.a = i;
+                    s += o.a + o.b + o.c + o.d + o.e;
+                }
+                return s;
+            }
+            function makeBodies(steps) {
+                const bodies = [
+                    { x: 0.0, y: 0.0, z: 0.0, vx: 0.1, vy: 0.2, vz: 0.3, m: 1.0 },
+                    { x: 1.0, y: 2.0, z: 3.0, vx: -0.1, vy: 0.0, vz: 0.1, m: 2.0 },
+                ];
+                for (let s = 0; s < steps; s++) {
+                    for (let i = 0; i < 2; i++) {
+                        bodies[i].x += bodies[i].vx;
+                        bodies[i].y += bodies[i].vy;
+                    }
+                }
+                return Math.round((bodies[0].x + bodies[1].x) * 100);
+            }
+            function roundVal(x) {
+                return Math.round(x);
+            }
+            function sievePush(limit) {
+                const isPrime = [];
+                for (let i = 0; i <= limit; i++) isPrime.push(1);
+                isPrime[0] = 0;
+                isPrime[1] = 0;
+                for (let p = 2; p * p <= 100; p++) {
+                    if (isPrime[p] !== 0) {
+                        for (let m = p * p; m <= 100; m += p) {
+                            isPrime[m] = 0;
+                        }
+                    }
+                }
+                let count = 0;
+                for (let i = 2; i <= limit; i++) {
+                    if (isPrime[i] !== 0) count++;
+                }
+                return count;
+            }
+            for (let k = 0; k < 6; k++) {
+                makeAndMutate(5);
+                makeBodies(4);
+                roundVal(1.5);
+                sievePush(100);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        force_tier2_all(&mut rt);
+
+        let names: Vec<String> = rt
+            .ssa_tier2_metas
+            .values()
+            .map(|m| m.ssa_func.name.clone())
+            .collect();
+        for expected in ["makeAndMutate", "makeBodies", "roundVal", "sievePush"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "expected `{expected}` to compile to Tier-2 SSA, got: {names:?}"
+            );
+        }
+
+        // Verify exact execution under `gc_stress = true`.
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            "makeAndMutate(5) + '|' + makeBodies(4) + '|' + sievePush(100)",
+            false,
+        )
+        .expect("eval aggregates");
+        // sum_{i=0..8} (i + 2 + 3 + 5 + 6) = 28 + 8*16 = 156
+        // bodies[0].x = 0.4, bodies[1].x = 0.6 -> round(100) = 100
+        // primes <= 100 = 25
+        assert_eq!(rt.format_display(r), "156|100|25");
+
+        // Verify exact ECMA-262 Math.round edge cases including `-0.0` and `0.49999999999999994`.
+        let r_round = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            [
+                Object.is(roundVal(-0.0), -0),
+                Object.is(roundVal(-0.5), -0),
+                Object.is(roundVal(-0.2), -0),
+                Object.is(roundVal(0.0), 0),
+                roundVal(0.49999999999999994) === 0,
+                roundVal(0.5) === 1,
+                roundVal(-0.5000000000000001) === -1,
+                Number.isNaN(roundVal(NaN)),
+                roundVal(Infinity) === Infinity,
+                roundVal(-Infinity) === -Infinity,
+                roundVal(4503599627370497) === 4503599627370497
+            ].join(',')
+            "#,
+            false,
+        )
+        .expect("eval Math.round edge cases");
+        assert_eq!(
+            rt.format_display(r_round),
+            "true,true,true,true,true,true,true,true,true,true,true"
+        );
+
+        // Adversarial mid-function deopt #1: `sievePush(10)` triggers `GuardLoopBound(101, len=11)`
+        // after `AllocArr` + `ArrayPush`, resuming cleanly via general-JS SSA continuation.
+        let r_deopt1 = crate::compiler::eval_script_source(&mut rt, "sievePush(10)", false)
+            .expect("mid-deopt sievePush(10)");
+        assert_eq!(rt.format_display(r_deopt1), "4");
+
+        // Adversarial mid-function deopt #2: `makeAndMutate` with non-numeric argument forces
+        // mid-function `GuardNumber` deopt after `AllocObj` + `StoreObjPropTransition`.
+        let r_deopt2 = crate::compiler::eval_script_source(&mut rt, "makeAndMutate('x')", false)
+            .expect("mid-deopt makeAndMutate('x')");
+        assert_eq!(
+            rt.format_display(r_deopt2),
+            "05xx16xx17xx18xx19xx110xx111xx112xx1"
+        );
+
+        // Adversarial deopt #3: monkey-patching `Array.prototype.push` invalidates
+        // `GuardFastArrayValid` and executes the patched method.
+        let r_deopt3 = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            let pushCalls = 0;
+            const origPush = Array.prototype.push;
+            Array.prototype.push = function(v) { pushCalls++; return origPush.call(this, v); };
+            const c = sievePush(20);
+            Array.prototype.push = origPush;
+            c + '|' + pushCalls;
+            "#,
+            false,
+        )
+        .expect("Array.prototype.push deopt");
+        assert_eq!(rt.format_display(r_deopt3), "8|21");
+    }
+
+    #[test]
+    fn ssa_sra_eliminates_non_escaping_and_cyclic_objects_while_preserving_escapes_and_deopts() {
+        let mut rt = crate::runtime::Runtime::new();
+        rt.heap.gc_stress = true;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function nonEscapingLoop(n) {
+                const o = { a: 1, b: 2, c: 3 };
+                let s = 0;
+                for (let i = 0; i < 5000; i++) {
+                    o.a = i;
+                    s += o.a + o.b + o.c;
+                }
+                return s + n;
+            }
+            function cyclicYoungDead() {
+                const out = { tag: 42 };
+                for (let i = 0; i < 5000; i++) {
+                    const a = { v: i };
+                    const b = { a: a, w: i + 1 };
+                    a.b = b;
+                }
+                return out.tag;
+            }
+            function escapingReturn(x) {
+                const a = { v: x };
+                const b = { inner: a };
+                return b;
+            }
+            function escapingIntoDeopt(x, y) {
+                const p = { k: 10, m: 20 };
+                p.k = 30;
+                // `x + y` can trigger mid-function GuardNumber deopt after `p` exists.
+                return (x + y) + p.k + p.m;
+            }
+            for (let k = 0; k < 6; k++) {
+                nonEscapingLoop(1);
+                cyclicYoungDead();
+                escapingReturn(7);
+                escapingIntoDeopt(1, 2);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        force_tier2_all(&mut rt);
+
+        let count_allocs = |name: &str| -> usize {
+            let meta = rt
+                .ssa_tier2_metas
+                .values()
+                .find(|m| m.ssa_func.name == name)
+                .unwrap_or_else(|| panic!("expected `{name}` in Tier-2 SSA"));
+            meta.ssa_func
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .filter(|i| matches!(i.op, SsaOp::AllocObj { .. }))
+                .count()
+        };
+
+        assert_eq!(
+            count_allocs("nonEscapingLoop"),
+            0,
+            "non-escaping object must be fully scalar-replaced"
+        );
+        assert_eq!(
+            count_allocs("cyclicYoungDead"),
+            0,
+            "closed non-escaping cyclic pair must be fully eliminated by SRA"
+        );
+        assert_eq!(
+            count_allocs("escapingReturn"),
+            2,
+            "transitively escaping objects (`b -> a`) must stay allocated"
+        );
+
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            "nonEscapingLoop(5) + '|' + cyclicYoungDead() + '|' + escapingReturn(9).inner.v + '|' + escapingIntoDeopt(1, 2)",
+            false,
+        )
+        .expect("eval SRA results");
+        // sum_{i=0..5000} (i + 5) + 5 = 4999*5000/2 + 25000 + 5 = 12522505
+        assert_eq!(rt.format_display(r), "12522505|42|9|53");
+
+        // Mid-function deopt when `escapingIntoDeopt` gets non-numeric args must
+        // preserve `p.k == 30` and `p.m == 20`.
+        let r_deopt =
+            crate::compiler::eval_script_source(&mut rt, "escapingIntoDeopt('hi', '!')", false)
+                .expect("eval SRA deopt");
+        assert_eq!(rt.format_display(r_deopt), "hi!3020");
+    }
+
+    #[test]
+    fn ssa_closure_calls_env_upvalues_and_fallback_soundness() {
+        let mut rt = crate::runtime::Runtime::new();
+        rt.heap.gc_stress = true;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            const GLOBAL_OFFSET = 7;
+            function mkPair(start) {
+                let acc = start;
+                return [
+                    (x) => { acc += x; return acc; },
+                    () => acc,
+                ];
+            }
+            function mkCounter(b) {
+                let acc = b;
+                return (x) => { acc += x; return acc; };
+            }
+            function runCounter(n) {
+                const f = mkCounter(0);
+                let r = 0;
+                for (let i = 0; i < n; i++) r = f(1);
+                return r + GLOBAL_OFFSET;
+            }
+            function runCounterInit(init, n) {
+                const p = mkPair(init);
+                const f = p[0];
+                let r = 0;
+                for (let i = 0; i < n; i++) r = f(1);
+                return String(r) + ':' + String(p[1]());
+            }
+            function runSwappable(fn1, fn2, n) {
+                let f = fn1;
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    if (i === 5) f = fn2;
+                    s += f(2);
+                }
+                return s;
+            }
+            for (let k = 0; k < 6; k++) {
+                runCounter(10);
+                runCounterInit(0, 10);
+                const c = mkCounter(0);
+                runSwappable(c, (x) => x * 10, 10);
+            }
+            "#,
+            false,
+        )
+        .expect("warmup");
+        force_tier2_all(&mut rt);
+
+        let names: Vec<String> = rt
+            .ssa_tier2_metas
+            .values()
+            .map(|m| m.ssa_func.name.clone())
+            .collect();
+        let rc = rt
+            .ssa_tier2_metas
+            .values()
+            .find(|m| m.ssa_func.name == "runCounter")
+            .unwrap_or_else(|| panic!("runCounter must compile to Tier-2 SSA, got: {names:?}"));
+        assert!(
+            rc.ssa_func.inlined_calls >= 1,
+            "runCounter must inline closure call `f(1)`"
+        );
+
+        let r = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            const pair = mkPair(10);
+            const r1 = runCounter(100);
+            const r2 = runSwappable(pair[0], (x) => x * 10, 10);
+            const r3 = runCounter(0);
+            const r4 = runCounterInit(10, 5);
+            const r5 = runCounterInit('keep', 0);
+            const r6 = runCounterInit('hi', 4);
+            r1 + '|' + r2 + '|' + pair[1]() + '|' + r3 + '|' + r4 + '|' + r5 + '|' + r6;
+            "#,
+            false,
+        )
+        .expect("eval closure results");
+        assert_eq!(
+            rt.format_display(r),
+            "107|180|20|7|15:15|0:keep|hi1111:hi1111"
+        );
+
+        let r_err = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            let threw = '';
+            try { runSwappable(mkCounter(0), 123, 10); } catch (e) { threw = e.name; }
+            threw;
+            "#,
+            false,
+        )
+        .expect("eval non-function fallback");
+        assert_eq!(rt.format_display(r_err), "TypeError");
+
+        let r_rebind = crate::compiler::eval_script_source(
+            &mut rt,
+            "mkCounter = function(b) { return function(x) { return b + x + 5; }; }; runCounter(3);",
+            false,
+        )
+        .expect("eval global rebind");
+        assert_eq!(rt.format_display(r_rebind), "13");
+    }
+
+    #[test]
+    fn ssa_poly_proto_methods_getters_and_deopt_soundness() {
+        let setup_src = r#"
+            class Base {
+                constructor(x) { this.x = x; }
+                get val() { return this.x + 1; }
+                step(k) { return this.val + k; }
+            }
+            const o1 = new Base(1);
+            const o2 = new Base(2); o2.a = 10;
+            const o3 = new Base(3); o3.b = 20; o3.c = 30;
+            const o4 = new Base(4); o4.d = 40;
+            const arr = [o1, o2, o3, o4];
+            function runPoly(list, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += list[i & 3].step(i & 7);
+                }
+                return s;
+            }
+            for (let k = 0; k < 6; k++) runPoly(arr, 16);
+        "#;
+
+        let make_tier2_rt = || {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.heap.gc_stress = true;
+            crate::compiler::eval_script_source(&mut rt, setup_src, false).expect("warmup");
+            force_tier2_all(&mut rt);
+            let rp = rt
+                .ssa_tier2_metas
+                .values()
+                .find(|m| m.ssa_func.name == "runPoly")
+                .expect("runPoly must compile to Tier-2 SSA");
+            assert!(
+                rp.ssa_func.inlined_calls >= 2,
+                "runPoly must inline both prototype method `step` and prototype getter `val`, got {}",
+                rp.ssa_func.inlined_calls
+            );
+            let sid = rp.script_id;
+            let fi = rp.func_idx;
+            (rt, sid, fi)
+        };
+
+        // 1. Steady-state polymorphic 4-shape execution under gc_stress must NOT deopt.
+        {
+            let (mut rt, sid, fi) = make_tier2_rt();
+            let r1 = crate::compiler::eval_script_source(&mut rt, "runPoly(arr, 16)", false)
+                .expect("steady poly");
+            assert_eq!(rt.format_display(r1), "112");
+            let fb = &rt.scripts[sid as usize].as_ref().unwrap().feedback.funcs[fi as usize];
+            assert_eq!(fb.deopt_count, 0, "steady polymorphic path must not deopt");
+        }
+
+        // 2–6. Each adversarial mutation must trigger Tier-2 SSA deopt (`deopt_count >= 1`)
+        //      and still return the exact ECMA-262 result.
+        let cases = [
+            (
+                "unseen 5th shape",
+                "const o5 = new Base(100); o5.e = 1; runPoly([o1, o2, o3, o5], 4);",
+                "116",
+            ),
+            (
+                "own method shadow",
+                "const shad = new Base(1); shad.step = function(k) { return 900 + k; }; runPoly([shad, o2, o3, o4], 4);",
+                "918",
+            ),
+            (
+                "setPrototypeOf",
+                "const alt = new Base(5); Object.setPrototypeOf(alt, { step(k) { return 500 + k; } }); runPoly([alt, o2, o3, o4], 4);",
+                "518",
+            ),
+            (
+                "defineProperty getter",
+                "Object.defineProperty(Base.prototype, 'val', { get() { return this.x * 10; }, configurable: true }); runPoly(arr, 4);",
+                "106",
+            ),
+            (
+                "proto method reassign",
+                "Base.prototype.step = function(k) { return this.x + 1000 + k; }; runPoly(arr, 4);",
+                "4016",
+            ),
+        ];
+
+        for (label, expr, expected) in cases {
+            let (mut rt, sid, fi) = make_tier2_rt();
+            let r = crate::compiler::eval_script_source(&mut rt, expr, false)
+                .unwrap_or_else(|_| panic!("{label} threw unexpectedly"));
+            assert_eq!(rt.format_display(r), expected, "{label} result mismatch");
+            let fb = &rt.scripts[sid as usize].as_ref().unwrap().feedback.funcs[fi as usize];
+            assert!(fb.deopt_count >= 1, "{label} must trigger Tier-2 SSA deopt");
+        }
+    }
+
+    fn eval_tier1_vs_tier2(setup: &str, warmup: &str, probe: &str) -> (String, String) {
+        let run_one = |tier2: bool| -> String {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+            crate::compiler::eval_script_source(&mut rt, setup, false).expect("setup");
+            crate::compiler::eval_script_source(&mut rt, warmup, false).expect("warmup");
+            if tier2 {
+                force_tier2_all(&mut rt);
+            }
+            match crate::compiler::eval_script_source(&mut rt, probe, false) {
+                Ok(v) => format!("ok:{}", rt.format_display(v)),
+                Err(_) => format!("err:{}", rt.format_display(rt.pending_exception)),
+            }
+        };
+        (run_one(false), run_one(true))
+    }
+
+    #[test]
+    fn ssa_heap_invalidation_bce_shape_merge_and_proto_setter_soundness() {
+        // 1. Array/object layout facts must be invalidated across arbitrary calls.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fRead(cb) { const a = [1, 2, 3]; cb(a); return a[1]; }
+            function fWrite(cb, lo, hi) { const a = [1, 2, 3, 4]; cb(a); a[2] = lo | 0; a[3] = hi | 0; return a[1]; }
+            function fObjDel(cb) { const o = { x: 1, y: 2 }; cb(o); return o.x; }
+            function fObjAdd(cb) { const o = { x: 1 }; cb(o); o.y = 2; return Object.keys(o).join(','); }
+            "#,
+            r#"
+            const noop = () => {};
+            for (let i = 0; i < 16; i++) {
+                fRead(noop);
+                fWrite(noop, 1, 2);
+                fObjDel(noop);
+                fObjAdd(noop);
+            }
+            "#,
+            r#"
+            [
+                fRead(a => { a[1] = 2.5; }),
+                fRead(a => { a[1] = 'str'; }),
+                fWrite(a => { a[0] = 's'; }, 0, 1073217536),
+                String(fObjDel(o => { delete o.x; })),
+                fObjAdd(o => { o.q = 10; o.r = 20; }),
+            ].join('|')
+            "#,
+        );
+        assert_eq!(t2, t1, "CallJsVal must invalidate array/object facts");
+
+        // 2. Branch/loop shape transitions must not leak across control-flow merges.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fBranch(c) {
+                const o = { a: 1 };
+                if (c > 0) o.b = 2;
+                o.c = 3;
+                return JSON.stringify(o);
+            }
+            function fLoopZero(n) {
+                const o = { a: 1 };
+                for (let i = 0; i < n; i++) { o.b = i; }
+                return String(o.b);
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) { fBranch(1); fBranch(0); fLoopZero(2); }",
+            "fBranch(1) + '|' + fBranch(0) + '|' + fLoopZero(0)",
+        );
+        assert_eq!(t2, t1, "branch/loop shape transitions must stay sound");
+
+        // 3. Loop retry widening must restore fast-builtin guard flags.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fMathRetry(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) { let t = Math.floor(i / 2); s = s + t; }
+                return s;
+            }
+            function fPushRetry(n) {
+                const a = [];
+                let s = 0;
+                for (let i = 0; i < n; i++) { a.push(i); s = s + (i / 2); }
+                return a.length;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) { fMathRetry(8); fPushRetry(8); }",
+            r#"
+            Math.floor = () => 1000;
+            Array.prototype.push = function() { return 0; };
+            fMathRetry(10) + '|' + fPushRetry(10);
+            "#,
+        );
+        assert_eq!(t2, t1, "loop retry must preserve fast-builtin entry guards");
+
+        // 4. Adding a property must respect setters / non-writable props on Object.prototype.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fAddProp(k) { const o = { a: 1 }; o.b = k; return o; }
+            "#,
+            "for (let i = 0; i < 16; i++) fAddProp(i);",
+            r#"
+            let hits = 0;
+            Object.defineProperty(Object.prototype, 'b', {
+                set(v) { hits += v; },
+                configurable: true,
+            });
+            const r = fAddProp(7);
+            const own = Object.prototype.hasOwnProperty.call(r, 'b');
+            delete Object.prototype.b;
+            hits + '|' + own;
+            "#,
+        );
+        assert_eq!(
+            t2, t1,
+            "StoreObjPropTransition must respect Object.prototype setters"
+        );
+
+        // 5. Wrapping `(i + k) | 0` and `Math.imul(p, p)` loop starts must NEVER
+        //    skip sign/bounds checks on TypedArrays.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fWrapAdd(a) {
+                let s = 0;
+                for (let i = 0; i < 3; i++) {
+                    for (let j = (i + 2147483647) | 0; j < 16; j++) {
+                        s = (s + a[j]) | 0;
+                        if (j < 0) break;
+                    }
+                }
+                return s;
+            }
+            function fWrapMul(a) {
+                let s = 0;
+                for (let p = 46340; p <= 46341; p++) {
+                    for (let m = Math.imul(p, p); m < 16; m++) {
+                        s = (s + a[m]) | 0;
+                        if (m < 0) break;
+                    }
+                }
+                return s;
+            }
+            "#,
+            "const ta = new Int32Array(64); for (let i = 0; i < 16; i++) { fWrapAdd(ta); fWrapMul(ta); }",
+            "fWrapAdd(ta) + '|' + fWrapMul(ta)",
+        );
+        assert_eq!(
+            t2, t1,
+            "wrapping loop start must never elide negative bounds check"
+        );
+    }
+
+    #[test]
+    fn ssa_capture_shadowing_array_push_arrow_method_and_index_key_soundness() {
+        // #3: Captured outer variables/functions/methods must never resolve to same-named globals.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            let scale = 1;
+            function helper(x) { return x + 100; }
+            function mkClosure(scale) { return function g(x) { return x * scale; }; }
+            function mkCall(helper) { return function c(x) { return helper(x); }; }
+            function mkMethodClass(scale) {
+                return class C {
+                    constructor(x) { this.x = x; }
+                    mul() { return this.x * scale; }
+                };
+            }
+            const h = mkClosure(10);
+            const hc = mkCall(x => x * 3);
+            const C = mkMethodClass(10);
+            const ci = new C(3);
+            function callMethod(o) { return o.mul(); }
+            "#,
+            "for (let i = 0; i < 16; i++) { h(2); hc(2); callMethod(ci); }",
+            "h(2) + '|' + hc(2) + '|' + callMethod(ci)",
+        );
+        assert_eq!(
+            t2, t1,
+            "captured vars must not resolve to same-named globals"
+        );
+
+        // #7: Inlined ArrayPush must respect subclass overrides and Object.preventExtensions.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            class SubArr extends Array {
+                push(v) { return super.push(v * 2); }
+            }
+            function fPushSub(a, v) { a.push(v); return a[a.length - 1]; }
+            function fPushNonExt(a, v) {
+                try { a.push(v); return 'ok:' + a.length; }
+                catch (e) { return 'err:' + e.name; }
+            }
+            "#,
+            r#"
+            for (let i = 0; i < 16; i++) {
+                const a = [1, 2];
+                fPushSub(a, 3);
+                const b = [1, 2, 3, 4]; b.pop();
+                fPushNonExt(b, 9);
+            }
+            "#,
+            r#"
+            const sa = new SubArr(1, 2);
+            const r1 = fPushSub(sa, 3);
+            const ne = [1, 2, 3, 4]; ne.pop(); Object.preventExtensions(ne);
+            const r2 = fPushNonExt(ne, 9);
+            r1 + '|' + r2;
+            "#,
+        );
+        assert_eq!(
+            t2, t1,
+            "ArrayPush must respect subclass push and preventExtensions"
+        );
+
+        // #10: User-defined `push` receiver must be evaluated once.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            class Q {
+                constructor() { this.n = 0; }
+                push(v) { this.n += v; return this.n; }
+            }
+            function fUserPush(arr) { let i = 0; arr[i++].push(1); return i; }
+            "#,
+            "const qs = [new Q(), new Q(), new Q()]; for (let k = 0; k < 16; k++) fUserPush(qs);",
+            "fUserPush(qs)",
+        );
+        assert_eq!(
+            t2, t1,
+            "user-defined push receiver must only be evaluated once"
+        );
+
+        // #12: Arrow function stored on a prototype must NOT bind `this` to receiver.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function P() { this.tag = 5; }
+            P.prototype.who = () => this.tag;
+            function fArrowMethod(o) { return String(o.who()); }
+            "#,
+            "const p = new P(); for (let i = 0; i < 16; i++) fArrowMethod(p);",
+            "fArrowMethod(p)",
+        );
+        assert_eq!(t2, t1, "arrow prototype method must keep lexical `this`");
+
+        // #13: Object literals with numeric-looking keys must enumerate in index order.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fIndexKeys(k) { return { "b": k, "1": 2, "0": 3 }; }
+            "#,
+            "for (let i = 0; i < 16; i++) fIndexKeys(i);",
+            "Object.keys(fIndexKeys(5)).join(',')",
+        );
+        assert_eq!(
+            t2, t1,
+            "numeric-looking literal keys must enumerate in index order"
+        );
+    }
+
+    #[test]
+    fn ssa_sra_nested_alias_panic_resilience_and_nested_loop_env_soundness() {
+        // #5: SRA must not forward stale init value of a nested object mutated via alias.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fNestedMut(k) {
+                const b = { x: 1 };
+                const a = { p: b };
+                a.p.x = k;
+                return b.x;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fNestedMut(i);",
+            "fNestedMut(5)",
+        );
+        assert_eq!(
+            t2, t1,
+            "nested alias write a.p.x = k must be visible via b.x"
+        );
+        assert_eq!(t2, "ok:5");
+
+        // #5b: Escaping nested object through call on `a.p` must also invalidate `b.x`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function mutateObj(o, k) { o.x = k; }
+            function fNestedCallEscape(k) {
+                const b = { x: 1 };
+                const a = { p: b };
+                mutateObj(a.p, k);
+                return b.x;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fNestedCallEscape(i);",
+            "fNestedCallEscape(7)",
+        );
+        assert_eq!(
+            t2, t1,
+            "nested object passed via a.p to callee must reflect callee mutation"
+        );
+        assert_eq!(t2, "ok:7");
+
+        // #6: Loop env promotion must NOT hoist an env update inside an inner loop to the outer loop.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function mkCounter() {
+                let c = 0;
+                return () => { c = c + 1; return c; };
+            }
+            function fNestedEnvLoop(n) {
+                const g = mkCounter();
+                let last = 0;
+                for (let i = 0; i < n; i++) {
+                    let j = 0;
+                    do {
+                        last = g();
+                        j = (j + 1) | 0;
+                    } while (j < 3);
+                }
+                return last;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fNestedEnvLoop(4);",
+            "fNestedEnvLoop(10)",
+        );
+        assert_eq!(
+            t2, t1,
+            "nested inner loop env update must execute all inner iterations"
+        );
+        assert_eq!(t2, "ok:30");
+
+        // #11: Nested object literal `({p: {x: k}}).p.x` must compile cleanly without panicking
+        // in SRA/lowering or leaving `pending_tier2_scripts` stuck.
+        let mut rt = crate::runtime::Runtime::new();
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function fNestedLit(k) {
+                return ({ p: { x: k } }).p.x;
+            }
+            for (let i = 0; i < 16; i++) fNestedLit(i);
+            "#,
+            false,
+        )
+        .expect("warmup fNestedLit");
+        force_tier2_all(&mut rt);
+        assert!(
+            rt.pending_tier2_scripts.is_empty(),
+            "pending_tier2_scripts must drain cleanly"
+        );
+        assert!(
+            rt.ssa_tier2_metas
+                .values()
+                .any(|m| m.ssa_func.name == "fNestedLit"),
+            "fNestedLit must compile cleanly to Tier-2 SSA"
+        );
+        let res = crate::compiler::eval_script_source(&mut rt, "fNestedLit(42)", false)
+            .expect("eval fNestedLit");
+        assert_eq!(res.as_int(), Some(42));
+    }
+
+    #[test]
+    fn ssa_mid_deopt_bitop_arr_len_var_redecl_and_ushr_soundness() {
+        // #14: Mid-function overflow deopt must NOT lose trailing `| 0` (ToInt32).
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fBitOrDeopt(ta, k) {
+                ta[0] = 1;
+                let s = 2147483647;
+                s = s + k;
+                return s | 0;
+            }
+            "#,
+            "const ta = new Int32Array(2); for (let i = 0; i < 16; i++) fBitOrDeopt(ta, -5);",
+            "fBitOrDeopt(ta, 1)",
+        );
+        assert_eq!(
+            t2, t1,
+            "mid-function overflow deopt must preserve trailing `| 0`"
+        );
+        assert_eq!(t2, "ok:-2147483648");
+
+        // #15: OOB dense-array store deopt must NOT reuse stale CSE'd `arr.length`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fArrLenAfterOob(arr) {
+                arr[0] = 1;
+                arr[8] = 1;
+                return arr.length;
+            }
+            "#,
+            "const big = [0,1,2,3,4,5,6,7,8,9]; for (let i = 0; i < 16; i++) fArrLenAfterOob(big);",
+            "fArrLenAfterOob([0,1,2,3,4,5,6,7])",
+        );
+        assert_eq!(
+            t2, t1,
+            "OOB dense-array store deopt must observe grown arr.length"
+        );
+        assert_eq!(t2, "ok:9");
+
+        // #16: `var x;` redeclaration without initializer must NOT overwrite `x` with `undefined`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fVarRedecl(n) {
+                var x = n;
+                var x;
+                return x;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fVarRedecl(i);",
+            "fVarRedecl(5)",
+        );
+        assert_eq!(
+            t2, t1,
+            "uninitialized `var` redeclaration must preserve existing value"
+        );
+        assert_eq!(t2, "ok:5");
+
+        // #17: `x >>> 0` with negative `x` after a side effect must return `4294967295`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fUshrZero(ta, x) {
+                ta[0] = 1;
+                return x >>> 0;
+            }
+            "#,
+            "const ta = new Int32Array(2); for (let i = 0; i < 16; i++) fUshrZero(ta, 1);",
+            "fUshrZero(ta, -1)",
+        );
+        assert_eq!(
+            t2, t1,
+            "`x >>> 0` after side effect must produce unsigned uint32 value"
+        );
+        assert_eq!(t2, "ok:4294967295");
     }
 }

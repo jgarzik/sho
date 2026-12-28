@@ -113,6 +113,17 @@ pub(crate) fn compile_direct_tier0(
     compile::try_compile_program(rt, script_id, prog, true, outer_env_specs)
 }
 
+/// Executes a cached single-entry direct-`eval` Tier-0 [`BytecodeModule`].
+#[inline]
+pub(crate) fn exec_cached_direct_tier0(
+    rt: &mut Runtime,
+    module: &Rc<BytecodeModule>,
+    cur_env: Option<GcRef>,
+    this_val: JsValue,
+) -> JsResult<JsValue> {
+    exec::exec_bytecode(rt, module, 0, this_val, &[], cur_env)
+}
+
 /// Executes a precompiled Tier-0 direct `eval`.
 pub(crate) fn run_direct_tier0(
     rt: &mut Runtime,
@@ -558,5 +569,38 @@ mod tests {
                 .and_then(|s| s.module_specifier.as_deref()),
             Some("/tmp/lib/big.cjs")
         );
+    }
+
+    #[test]
+    fn direct_eval_cache_respects_strictness_env_layout_and_gc_stress() {
+        let mut rt = Runtime::new();
+        rt.eval_compiler = Some(crate::abi::runtime_eval_hook);
+        rt.direct_eval_compiler = Some(crate::abi::runtime_direct_eval_hook);
+        rt.heap.gc_stress = true;
+        let out = crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function envA(x) { let pad = 100; return eval('x + 1'); }
+            function envB(y, x) { return eval('x + 1'); }
+            function sloppyEval() { return eval('typeof this'); }
+            function strictEval() { 'use strict'; return eval('typeof this'); }
+            let sum = 0;
+            for (let r = 0; r < 3; r++) {
+                for (let i = 0; i < 20; i++) {
+                    sum += eval(i + ' + 1');
+                }
+            }
+            const a1 = envA(10), a2 = envA(20);
+            const b1 = envB(999, 30), b2 = envB(888, 40);
+            const s1 = sloppyEval(), s2 = strictEval();
+            sum + '|' + a1 + ',' + a2 + '|' + b1 + ',' + b2 + '|' + s1 + ',' + s2;
+            "#,
+            false,
+        )
+        .unwrap_or_else(|_| {
+            let exc = rt.format_display(rt.pending_exception);
+            panic!("eval cache test threw: {exc}");
+        });
+        assert_eq!(rt.format_display(out), "630|11,21|31,41|object,undefined");
     }
 }

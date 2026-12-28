@@ -52,6 +52,25 @@ impl Runtime {
         for m in &self.vm_active_modules {
             roots.extend(m.const_strings.iter().copied().map(GcRoot::String));
         }
+        if is_major {
+            self.eval_cache.clear();
+        } else {
+            for entry in self.eval_cache.iter().flatten() {
+                roots.extend(
+                    entry
+                        .module
+                        .const_strings
+                        .iter()
+                        .copied()
+                        .map(GcRoot::String),
+                );
+                for &v in &entry.module.const_vals {
+                    if let Some(r) = v.as_gc_root() {
+                        roots.push(r);
+                    }
+                }
+            }
+        }
         for cell in &self.global_lex_cells {
             if let Some(r) = cell.val.as_gc_root() {
                 roots.push(r);

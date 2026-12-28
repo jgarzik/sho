@@ -548,64 +548,129 @@ impl Runtime {
             };
             if let Some(clif) = clif_opt {
                 let export_slots = script.export_slots.clone();
-                // Eagerly delazify cold global helper callees only when NOT
-                // inside `js_rt_loop_check` (where `gc_inhibit > 0` forbids GC
-                // allocation because hoisted raw `LoadTaPtr`/`LoadArrPtr`
-                // pointers may be live in registers).
-                if !gc_inhibited {
-                    let mut referenced_callees = crate::fxhash::FxHashSet::default();
-                    for ast in script.feedback.func_asts.iter().flatten() {
-                        for stmt in &ast.body {
-                            crate::jit_ssa::collect_direct_callees_in_stmt(
-                                stmt,
-                                &mut referenced_callees,
-                            );
-                        }
+                let is_delazified = script.is_delazified;
+                let mut referenced_callees = crate::fxhash::FxHashSet::default();
+                for ast in script.feedback.func_asts.iter().flatten() {
+                    for stmt in &ast.body {
+                        crate::jit_ssa::collect_direct_callees_in_stmt(
+                            stmt,
+                            &mut referenced_callees,
+                        );
                     }
+                }
+                // Eagerly delazify cold global helper callees only when NOT
+                // inside `js_rt_loop_check` (`gc_inhibited`). If a referenced
+                // global callee is still lazy while GC is inhibited, defer
+                // Tier-2 submission until the next non-GC-inhibited entry so
+                // the helper is delazified and available for SSA inlining.
+                if gc_inhibited {
+                    if referenced_callees
+                        .iter()
+                        .any(|cname| self.has_lazy_global_callee(cname))
+                    {
+                        if let Some(Some(s)) = self.scripts.get_mut(script_id as usize) {
+                            s.hotness = s.tier_up_threshold.saturating_sub(1);
+                        }
+                        return;
+                    }
+                } else {
                     for cname in referenced_callees {
                         self.eagerly_delazify_global_callee(&cname);
                     }
                 }
                 // Collect Rank-2 JS-SSA snapshot data while holding `&mut self`
                 // cleanly (all `Send + 'static` for the background compiler thread).
+                let hot_slots: crate::fxhash::FxHashSet<u32> = self
+                    .scripts
+                    .get(script_id as usize)
+                    .and_then(|s| s.as_ref())
+                    .map(|s| {
+                        let mut hs = crate::fxhash::FxHashSet::default();
+                        for (i, fm) in s.funcs.iter().enumerate() {
+                            if s.feedback.funcs.get(i).is_some_and(|fb| fb.call_count > 0) {
+                                hs.insert(fm.table_slot);
+                                if fm.fast_table_slot != u32::MAX {
+                                    hs.insert(fm.fast_table_slot);
+                                }
+                            }
+                        }
+                        hs
+                    })
+                    .unwrap_or_default();
                 let ssa_job = self.snapshot_ssa_tier2_job(script_id);
                 let slot = std::sync::Arc::new(std::sync::OnceLock::new());
                 let job_slot = slot.clone();
                 let cache = self.code_cache.clone();
                 let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
-                    let ssa_funcs = ssa_job.compile_all();
-                    let mut slot_overrides = crate::fxhash::FxHashMap::default();
-                    if !ssa_funcs.is_empty() {
-                        let mut ssa_slots = crate::fxhash::FxHashSet::default();
-                        for e in &ssa_funcs {
-                            ssa_slots.insert(e.table_slot);
-                            if let Some(fs) = e.fast_table_slot {
-                                ssa_slots.insert(fs);
-                            }
-                        }
-                        let mut exp_i = 0usize;
-                        for (def_idx, func) in clif.funcs.iter().enumerate() {
-                            if !func.export_name.is_empty() {
-                                if let Some(&slot) = export_slots.get(exp_i)
-                                    && ssa_slots.contains(&slot)
-                                {
-                                    slot_overrides.insert(def_idx as u32, slot);
+                    let bundle =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let ssa_funcs = ssa_job.compile_all();
+                            let mut slot_overrides = crate::fxhash::FxHashMap::default();
+                            let mut needs_baseline = ssa_funcs.is_empty();
+                            if !ssa_funcs.is_empty() {
+                                let mut ssa_slots = crate::fxhash::FxHashSet::default();
+                                for e in &ssa_funcs {
+                                    ssa_slots.insert(e.table_slot);
+                                    if let Some(fs) = e.fast_table_slot {
+                                        ssa_slots.insert(fs);
+                                    }
                                 }
-                                exp_i += 1;
+                                let mut uncovered_defs = Vec::new();
+                                let mut exp_i = 0usize;
+                                for (def_idx, func) in clif.funcs.iter().enumerate() {
+                                    if !func.export_name.is_empty() {
+                                        if let Some(&slot) = export_slots.get(exp_i) {
+                                            if ssa_slots.contains(&slot) {
+                                                slot_overrides.insert(def_idx as u32, slot);
+                                            } else if is_delazified || func.export_name != "f0" {
+                                                if hot_slots.contains(&slot) {
+                                                    needs_baseline = true;
+                                                } else {
+                                                    uncovered_defs.push(def_idx);
+                                                }
+                                            }
+                                        }
+                                        exp_i += 1;
+                                    }
+                                }
+                                if !needs_baseline && !slot_overrides.is_empty() {
+                                    needs_baseline = uncovered_defs.into_iter().any(|d| {
+                                        clif.funcs[d].ops.iter().any(|op| {
+                                            matches!(
+                                                op,
+                                                crate::clif_ir::ClifOp::CallDefined(callee)
+                                                    if slot_overrides.contains_key(callee)
+                                            )
+                                        })
+                                    });
+                                }
                             }
-                        }
-                    }
-                    let baseline = crate::clif_emit::compile_clif_module_with_slot_overrides(
-                        &clif,
-                        true,
-                        cache.as_deref(),
-                        &slot_overrides,
-                    )
-                    .ok();
-                    let _ = job_slot.set(crate::runtime::Tier2Bundle {
-                        baseline,
-                        ssa_funcs,
-                    });
+                            // Skip baseline Tier-2 Cranelift compilation when every hot
+                            // or SSA-calling callable export is covered by `ssa_funcs`
+                            // (Tier-1 remains installed as the cold deopt fallback).
+                            let baseline = if !needs_baseline {
+                                None
+                            } else {
+                                crate::clif_emit::compile_clif_module_with_slot_overrides(
+                                    &clif,
+                                    true,
+                                    cache.as_deref(),
+                                    &slot_overrides,
+                                )
+                                .ok()
+                            };
+                            crate::runtime::Tier2Bundle {
+                                baseline,
+                                ssa_funcs,
+                            }
+                        }))
+                        .unwrap_or_else(|_| {
+                            crate::runtime::Tier2Bundle {
+                                baseline: None,
+                                ssa_funcs: Vec::new(),
+                            }
+                        });
+                    let _ = job_slot.set(bundle);
                 });
                 let Some(Some(script)) = self.scripts.get_mut(script_id as usize) else {
                     return;
@@ -628,8 +693,23 @@ impl Runtime {
     }
 
     /// Snapshots script feedback, retained function ASTs, monomorphic own-data
-    /// property hints, and global callee slots for background JS-SSA Tier-2.
-    fn snapshot_ssa_tier2_job(&self, script_id: u32) -> SsaTier2Job {
+    /// property hints, pre-built literal shapes, and global callee slots for
+    /// background JS-SSA Tier-2.
+    fn snapshot_ssa_tier2_job(&mut self, script_id: u32) -> SsaTier2Job {
+        let Some(Some(script)) = self.scripts.get(script_id as usize) else {
+            return SsaTier2Job::default();
+        };
+        let target_asts: Vec<std::sync::Arc<crate::ast::FuncNode>> = script
+            .feedback
+            .func_asts
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let target_ast_refs: Vec<&crate::ast::FuncNode> =
+            target_asts.iter().map(|a| a.as_ref()).collect();
+        let shapes = self.build_literal_shape_catalog(&target_ast_refs);
+        let poly_props = self.snapshot_poly_props(script_id);
         let Some(Some(script)) = self.scripts.get(script_id as usize) else {
             return SsaTier2Job::default();
         };
@@ -654,7 +734,7 @@ impl Runtime {
                 let hint = crate::jit_ssa::MonoPropHint {
                     shape: sid,
                     slot: e0.slot as u16,
-                    is_inline: slot_usize < crate::gc::INLINE_PROP_SLOTS,
+                    is_inline: shape.props.len() <= crate::gc::INLINE_PROP_SLOTS,
                     writable: prop.attrs.writable(),
                 };
                 mono_props
@@ -682,7 +762,64 @@ impl Runtime {
         let global_shape = global_obj.shape;
         let mut callees_by_name = crate::fxhash::FxHashMap::default();
         let mut callees_by_id = crate::fxhash::FxHashMap::default();
+        let mut global_var_slots = crate::fxhash::FxHashMap::default();
+        let mut global_lex_slots = crate::fxhash::FxHashMap::default();
+        let mut hot_closure_pairs: Vec<(u32, crate::jit_ssa::CalleeTarget)> = Vec::new();
         let mut targets = Vec::new();
+
+        // Snapshot main-realm top-level global lexical (`let`/`const`) cells.
+        if self.vm_active_lex.is_none() {
+            for (&sym, &slot_idx) in &self.global_lex_idx {
+                if let Some(cell) = self.global_lex_cells.get(slot_idx as usize)
+                    && cell.flags != crate::gc::GLOBAL_LEX_UNDECLARED
+                    && !cell.val.is_empty()
+                {
+                    let (arr_elem_kind, ta_kind) = if let Some(r) = cell.val.as_object_ref() {
+                        match &self.heap.get_object(r).kind {
+                            ObjectKind::Array(a) => (Some(a.elem_kind()), None),
+                            ObjectKind::TypedArray(ta) => (None, Some(ta.kind)),
+                            _ => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    let name = self.interner.get(sym).into_owned();
+                    global_lex_slots.insert(
+                        name,
+                        crate::jit_ssa::build::GlobalLexHint {
+                            slot: slot_idx,
+                            is_const: cell.flags == crate::gc::GLOBAL_LEX_CONST,
+                            arr_elem_kind,
+                            ta_kind,
+                        },
+                    );
+                }
+            }
+        }
+
+        // Snapshot non-shadowed global `FuncDecl` / data slots from `script.funcs`
+        // (including functions like `mk` whose AST was not retained for SSA).
+        for meta in &script.funcs {
+            let fname = self.interner.get(meta.name_sym).into_owned();
+            if fname.is_empty()
+                || global_var_slots.contains_key(&fname)
+                || self.get_global_lex_entry(meta.name_sym).is_some()
+            {
+                continue;
+            }
+            let gp = if let Some(dict) = global_obj.dict.as_deref() {
+                dict.lookup(meta.name_sym)
+            } else {
+                self.shapes.lookup(global_shape, meta.name_sym)
+            };
+            if let Some(gp) = gp
+                && !gp.attrs.is_accessor()
+                && gp.slot <= u16::MAX as u32
+            {
+                global_var_slots
+                    .insert(fname, (self.global_obj.0, self.proto_epoch, gp.slot as u16));
+            }
+        }
 
         // Also scan other live scripts (e.g. delazified sibling helpers like
         // `rotlMix` or `fmix32`) for global functions so cross-script
@@ -735,8 +872,19 @@ impl Runtime {
                         ast: oast,
                         immutable_binding: false,
                         global_slot: Some((self.global_obj.0, self.proto_epoch, gp.slot as u16)),
+                        outer_envs: other
+                            .feedback
+                            .func_outer_envs
+                            .get(ofidx)
+                            .cloned()
+                            .unwrap_or_default(),
                     };
-                    callees_by_name.insert(ofname, target.clone());
+                    callees_by_name.insert(ofname.clone(), target.clone());
+                    global_var_slots.entry(ofname).or_insert((
+                        self.global_obj.0,
+                        self.proto_epoch,
+                        gp.slot as u16,
+                    ));
                     callees_by_id.insert((other_sid, ofidx as u32), target);
                 }
             }
@@ -780,11 +928,17 @@ impl Runtime {
             } else {
                 None
             };
-            // A non-global nested `FuncDecl` compiled with `needs_outer_env == false`
-            // was proven immutable in its enclosing scope by Tier-1's `outer_direct_fns`
-            // analysis; allow unguarded direct self-recursion ONLY (never cross-fn inlining).
+            // A non-global nested `FuncDecl` proven immutable in its enclosing
+            // scope by Tier-1's `pre_reserve_fast_nested_function` analysis may
+            // use unguarded direct self-recursion ONLY (never cross-fn inlining).
             let self_immutable =
-                !fname.is_empty() && global_slot.is_none() && !meta.needs_outer_env;
+                !fname.is_empty() && global_slot.is_none() && meta.is_immutable_self_fn;
+            let outer_envs = script
+                .feedback
+                .func_outer_envs
+                .get(fidx)
+                .cloned()
+                .unwrap_or_default();
             let target = crate::jit_ssa::CalleeTarget {
                 script_id,
                 func_idx: fidx as u32,
@@ -792,11 +946,12 @@ impl Runtime {
                 ast: ast.clone(),
                 immutable_binding: self_immutable,
                 global_slot,
+                outer_envs: outer_envs.clone(),
             };
             if !fname.is_empty() && global_slot.is_some() {
-                callees_by_name.insert(fname, target.clone());
+                callees_by_name.insert(fname.clone(), target.clone());
             }
-            callees_by_id.insert((script_id, fidx as u32), target);
+            callees_by_id.insert((script_id, fidx as u32), target.clone());
 
             let fb = script
                 .feedback
@@ -804,6 +959,9 @@ impl Runtime {
                 .get(fidx)
                 .cloned()
                 .unwrap_or_else(|| crate::feedback::FunctionFeedback::new(meta.arity as usize));
+            if !outer_envs.is_empty() || fname.is_empty() {
+                hot_closure_pairs.push((fb.call_count, target));
+            }
             if fb.deopt_count >= 4 {
                 continue;
             }
@@ -815,14 +973,23 @@ impl Runtime {
                 is_strict: meta.is_strict,
                 ast,
                 feedback: fb,
+                outer_envs,
             });
         }
+
+        hot_closure_pairs.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let hot_closures = hot_closure_pairs.into_iter().map(|(_, t)| t).collect();
 
         SsaTier2Job {
             script_id,
             mono_props: resolved_props,
+            poly_props,
+            shapes,
             callees_by_name,
             callees_by_id,
+            global_var_slots,
+            global_lex_slots,
+            hot_closures,
             targets,
         }
     }
@@ -1704,6 +1871,9 @@ pub extern "C" fn js_rt_loop_check(rt_ptr: usize) -> i32 {
     // raw pointers in Tier-2 JS-SSA registers can never be freed mid-loop.
     {
         let mut guard = crate::runtime::GcInhibitGuard::new(rt);
+        if !guard.pending_tier2_scripts.is_empty() {
+            guard.poll_pending_tier2();
+        }
         if guard.unoptimized_scripts != 0
             && let Some(&sid) = guard.active_scripts.last()
             && sid >= guard.reserved_aot_scripts
@@ -1722,14 +1892,20 @@ struct SsaTier2Target {
     is_strict: bool,
     ast: std::sync::Arc<crate::ast::FuncNode>,
     feedback: crate::feedback::FunctionFeedback,
+    outer_envs: Vec<crate::feedback::EnvBindingInfo>,
 }
 
 #[derive(Default)]
 struct SsaTier2Job {
     script_id: u32,
     mono_props: crate::fxhash::FxHashMap<String, crate::jit_ssa::MonoPropHint>,
+    poly_props: crate::fxhash::FxHashMap<String, Vec<crate::jit_ssa::agg::PolyPropKind>>,
+    shapes: crate::jit_ssa::LiteralShapeCatalog,
     callees_by_name: crate::fxhash::FxHashMap<String, crate::jit_ssa::CalleeTarget>,
     callees_by_id: crate::fxhash::FxHashMap<(u32, u32), crate::jit_ssa::CalleeTarget>,
+    global_var_slots: crate::fxhash::FxHashMap<String, (u32, u32, u16)>,
+    global_lex_slots: crate::fxhash::FxHashMap<String, crate::jit_ssa::build::GlobalLexHint>,
+    hot_closures: Vec<crate::jit_ssa::CalleeTarget>,
     targets: Vec<SsaTier2Target>,
 }
 
@@ -1744,6 +1920,12 @@ impl SsaTier2Job {
                 callees_by_name: &self.callees_by_name,
                 callees_by_id: &self.callees_by_id,
                 mono_props: &self.mono_props,
+                poly_props: &self.poly_props,
+                shapes: &self.shapes,
+                global_var_slots: &self.global_var_slots,
+                global_lex_slots: &self.global_lex_slots,
+                hot_closures: &self.hot_closures,
+                outer_envs: &t.outer_envs,
             };
             let Some(mut ssa) = crate::jit_ssa::build_ssa_func(&t.ast, &ctx) else {
                 continue;

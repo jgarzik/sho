@@ -87,7 +87,31 @@ fn instantiate_compiled_program(
     compiled: &CompiledProgram,
     keep_clif: bool,
 ) -> JsResult<InstantiatedProgram> {
-    let native = match crate::clif_emit::compile_clif_module(&compiled.clif, false) {
+    // For non-cached Tier-1 scripts (`total_ops < TIER1_DISK_CACHE_MIN_OPS`),
+    // pre-allocate `func_table` slots and route intra-module `CallDefined`
+    // calls through `rt.func_table[slot]` so top-level CLI scripts immediately
+    // enter Tier-2 JS-SSA specializations once `poll_pending_tier2()` installs
+    // them (even while `f0` is still executing on Tier-1).
+    let route_via_table = keep_clif
+        && compiled.clif.total_ops() < crate::clif_emit::TIER1_DISK_CACHE_MIN_OPS
+        && compiled.clif.funcs.len() > 1;
+    let mut pre_slots = Vec::new();
+    let mut slot_overrides = crate::fxhash::FxHashMap::default();
+    if route_via_table {
+        for (def_idx, func) in compiled.clif.funcs.iter().enumerate() {
+            if !func.export_name.is_empty() {
+                let slot = rt.alloc_func_table_slot(std::ptr::null());
+                pre_slots.push(slot);
+                slot_overrides.insert(def_idx as u32, slot);
+            }
+        }
+    }
+    let native = match crate::clif_emit::compile_clif_module_with_slot_overrides(
+        &compiled.clif,
+        false,
+        rt.code_cache.as_deref(),
+        &slot_overrides,
+    ) {
         Ok(m) => m,
         Err(msg) => {
             rt.throw_range_error(&format!("Failed to compile native JS module: {msg}"));
@@ -95,12 +119,22 @@ fn instantiate_compiled_program(
         }
     };
     let base = native.arena.base();
-    let mut table_slots = Vec::with_capacity(native.export_offsets.len());
-    for &off in &native.export_offsets {
-        // SAFETY: `off.0` is an in-bounds function entry offset returned by `compile_clif_module`.
-        let ptr = unsafe { base.add(off.0) };
-        table_slots.push(rt.alloc_func_table_slot(ptr));
-    }
+    let table_slots = if route_via_table {
+        for (&slot, &off) in pre_slots.iter().zip(native.export_offsets.iter()) {
+            // SAFETY: `off.0` is an in-bounds function entry offset returned by `compile_clif_module`.
+            let ptr = unsafe { base.add(off.0) };
+            rt.patch_func_table_slot(slot, ptr);
+        }
+        pre_slots
+    } else {
+        let mut slots = Vec::with_capacity(native.export_offsets.len());
+        for &off in &native.export_offsets {
+            // SAFETY: `off.0` is an in-bounds function entry offset returned by `compile_clif_module`.
+            let ptr = unsafe { base.add(off.0) };
+            slots.push(rt.alloc_func_table_slot(ptr));
+        }
+        slots
+    };
     Ok(InstantiatedProgram {
         mod_id: next_native_mod_id(),
         table_slots,
@@ -153,6 +187,7 @@ fn instantiate_and_run_compiled(
                 has_direct_eval: m.has_direct_eval,
                 uses_new_target: m.uses_new_target,
                 needs_outer_env: m.needs_outer_env,
+                is_immutable_self_fn: m.is_immutable_self_fn,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
@@ -229,7 +264,11 @@ fn instantiate_and_run_compiled(
     let entry_slot = funcs[0].table_slot;
     let ic_count = compiled.prop_ic_count as usize;
     let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
-    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
+    let feedback = crate::feedback::ScriptFeedback::new(
+        &arities,
+        compiled.func_asts,
+        compiled.func_outer_envs,
+    );
     rt.register_script(
         script_id,
         CompiledScript {
@@ -306,7 +345,7 @@ fn eval_script_source_inner(
     let lazy_cfg = rt.lazy_parse_config;
     enum ScriptPlan {
         Tier0(crate::vm::CompiledBytecode),
-        Wasm(CompiledProgram),
+        Wasm(Box<CompiledProgram>),
     }
     let plan = (|| -> crate::error::CompileResult<ScriptPlan> {
         let prog = parse_program_with_lazy(src, force_strict, lazy_cfg)?;
@@ -322,13 +361,13 @@ fn eval_script_source_inner(
         if let Some(bc) = crate::vm::compile_script_tier0(rt, script_id, &prog) {
             return Ok(ScriptPlan::Tier0(bc));
         }
-        compile_program_to_wasm(rt, script_id, &prog).map(ScriptPlan::Wasm)
+        compile_program_to_wasm(rt, script_id, &prog).map(|c| ScriptPlan::Wasm(Box::new(c)))
     })();
     let compiled = match plan {
         Ok(ScriptPlan::Tier0(bc)) => {
             return crate::vm::run_script_tier0(rt, script_id, src, bc, module_specifier);
         }
-        Ok(ScriptPlan::Wasm(c)) => c,
+        Ok(ScriptPlan::Wasm(c)) => *c,
         Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
@@ -487,6 +526,7 @@ pub fn delazify_function(
                 has_direct_eval: m.has_direct_eval,
                 uses_new_target: m.uses_new_target,
                 needs_outer_env: m.needs_outer_env,
+                is_immutable_self_fn: m.is_immutable_self_fn,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
@@ -546,7 +586,11 @@ pub fn delazify_function(
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
     let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
-    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
+    let feedback = crate::feedback::ScriptFeedback::new(
+        &arities,
+        compiled.func_asts,
+        compiled.func_outer_envs,
+    );
     rt.register_script(
         child_script_id,
         CompiledScript {
@@ -644,14 +688,67 @@ pub fn eval_direct_source(
         })
         .unwrap_or_default();
 
-    let script_id = reserve_script_id(rt);
-    let lazy_cfg = rt.lazy_parse_config;
     let can_tier0 = mod_ctx.import_names.is_empty()
         && mod_ctx.import_ns_names.is_empty()
         && mod_ctx.module_meta.is_none();
+
+    // Direct-mapped 1024-slot Tier-0 eval bytecode cache (zero-allocation hit path).
+    const EVAL_CACHE_SLOTS: usize = 1024;
+    const EVAL_CACHE_MAX_SRC: usize = 256;
+    let cache_slot = if can_tier0 && src.len() <= EVAL_CACHE_MAX_SRC {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in src.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= u64::from(caller_strict) | (u64::from(allow_new_target) << 1);
+        let mut ec = cur_env;
+        while let Some(er) = ec {
+            let env = rt.heap.get_env(er);
+            h ^= (env.names.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for &(sym, is_c) in &env.names {
+                h ^= u64::from(sym.0) ^ (u64::from(is_c) << 31);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            ec = env.parent;
+        }
+        let slot = (h as usize) & (EVAL_CACHE_SLOTS - 1);
+        if let Some(Some(entry)) = rt.eval_cache.get(slot)
+            && entry.strict == caller_strict
+            && entry.allow_new_target == allow_new_target
+            && entry.src == src
+        {
+            let mut env_ok = true;
+            let mut ec = cur_env;
+            let mut depth = 0usize;
+            while let Some(er) = ec {
+                let env = rt.heap.get_env(er);
+                if entry
+                    .env_frames
+                    .get(depth)
+                    .is_none_or(|f| f.as_slice() != env.names.as_slice())
+                {
+                    env_ok = false;
+                    break;
+                }
+                depth += 1;
+                ec = env.parent;
+            }
+            if env_ok && depth == entry.env_frames.len() {
+                let module = entry.module.clone();
+                return crate::vm::exec_cached_direct_tier0(rt, &module, cur_env, this_val);
+            }
+        }
+        Some(slot)
+    } else {
+        None
+    };
+
+    let script_id = reserve_script_id(rt);
+    let lazy_cfg = rt.lazy_parse_config;
     enum DirectPlan {
         Tier0(crate::vm::CompiledBytecode),
-        Wasm(CompiledProgram),
+        Wasm(Box<CompiledProgram>),
     }
     let plan = (|| -> crate::error::CompileResult<DirectPlan> {
         let prog = parse_eval_program_with_lazy(src, caller_strict, allow_new_target, lazy_cfg)?;
@@ -684,13 +781,36 @@ pub fn eval_direct_source(
         mc.module_imports = mod_ctx.import_names.clone();
         mc.module_ns_imports = mod_ctx.import_ns_names.clone();
         mc.compile_direct_eval(&prog, &outer_envs)?;
-        Ok(DirectPlan::Wasm(mc.finish()))
+        Ok(DirectPlan::Wasm(Box::new(mc.finish())))
     })();
     let compiled = match plan {
         Ok(DirectPlan::Tier0(bc)) => {
+            if let Some(slot) = cache_slot
+                && bc.lazy_entries.is_empty()
+                && bc.module.funcs.len() == 1
+                && bc.module.lazy_descs.is_empty()
+            {
+                if rt.eval_cache.len() < EVAL_CACHE_SLOTS {
+                    rt.eval_cache.resize_with(EVAL_CACHE_SLOTS, || None);
+                }
+                let mut env_frames = Vec::new();
+                let mut ec = cur_env;
+                while let Some(er) = ec {
+                    let env = rt.heap.get_env(er);
+                    env_frames.push(env.names.clone());
+                    ec = env.parent;
+                }
+                rt.eval_cache[slot] = Some(crate::runtime::EvalCacheEntry {
+                    src: src.to_owned(),
+                    strict: caller_strict,
+                    allow_new_target,
+                    env_frames,
+                    module: bc.module.clone(),
+                });
+            }
             return crate::vm::run_direct_tier0(rt, script_id, src, bc, cur_env, this_val);
         }
-        Ok(DirectPlan::Wasm(c)) => c,
+        Ok(DirectPlan::Wasm(c)) => *c,
         Err(err) => {
             rt.throw_compile_error(&err);
             return Err(JsThrow);
@@ -788,6 +908,7 @@ pub fn compile_and_instantiate_module(
                 has_direct_eval: m.has_direct_eval,
                 uses_new_target: m.uses_new_target,
                 needs_outer_env: m.needs_outer_env,
+                is_immutable_self_fn: m.is_immutable_self_fn,
                 lazy_idx: m.lazy_idx,
                 name_sym,
                 name_str,
@@ -833,7 +954,11 @@ pub fn compile_and_instantiate_module(
     rt.inc_unoptimized_scripts();
     let ic_count = compiled.prop_ic_count as usize;
     let arities: Vec<u32> = funcs.iter().map(|f| f.arity).collect();
-    let feedback = crate::feedback::ScriptFeedback::new(&arities, compiled.func_asts);
+    let feedback = crate::feedback::ScriptFeedback::new(
+        &arities,
+        compiled.func_asts,
+        compiled.func_outer_envs,
+    );
     rt.register_script(
         script_id,
         CompiledScript {

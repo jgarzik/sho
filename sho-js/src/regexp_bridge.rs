@@ -107,14 +107,13 @@ impl RegExpEngine {
     ) -> Result<Option<Vec<(i32, i32)>>, RegExpBridgeError> {
         let h = shomado_regexp::RegExpHandle::from_raw(handle)
             .ok_or(RegExpBridgeError::InvalidHandle)?;
-        let res = match input {
-            crate::js_string::JsString::Ascii(st) => {
-                let units: Vec<u16> = st.bytes().map(u16::from).collect();
-                self.store.exec(h, &units, start_utf16, sticky_override)
-            }
-            crate::js_string::JsString::Utf16(units) => {
-                self.store.exec(h, units, start_utf16, sticky_override)
-            }
+        let res = if let Some(bytes) = input.as_ascii_bytes() {
+            let units: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
+            self.store.exec(h, &units, start_utf16, sticky_override)
+        } else if let crate::js_string::JsString::Utf16(units) = input {
+            self.store.exec(h, units, start_utf16, sticky_override)
+        } else {
+            unreachable!()
         };
         match res {
             Ok(Some(m)) => Ok(Some(m.groups)),

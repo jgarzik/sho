@@ -124,6 +124,11 @@ pub fn compile_clif_module_cached(
     compile_clif_module_with_slot_overrides(module, opt_speed, cache, &empty)
 }
 
+/// Minimum CLIF op count before Tier-1 (`opt_speed = false`) consults the
+/// persistent `DiskCodeCache` (avoids disk overhead for tiny cold scripts
+/// while caching large built-in bundles and user libraries).
+pub(crate) const TIER1_DISK_CACHE_MIN_OPS: usize = 1024;
+
 /// Compiles `module` to x86-64-v3 W^X machine code while routing any
 /// intra-module `ClifOp::CallDefined(def_idx)` present in `slot_overrides`
 /// through `Runtime::func_table[table_slot]`.
@@ -143,9 +148,12 @@ pub fn compile_clif_module_with_slot_overrides(
                 .iter()
                 .any(|op| matches!(op, ClifOp::CallDefined(d) if slot_overrides.contains_key(d)))
         });
-    let cache_key = if opt_speed {
+    let cache_key = if opt_speed || module.total_ops() >= TIER1_DISK_CACHE_MIN_OPS {
         cache.map(|c| {
             let mut fp = module.encode_fingerprint();
+            if !opt_speed {
+                fp.extend_from_slice(b"CLIF_T1");
+            }
             if has_active_override {
                 let mut pairs: Vec<(u32, u32)> =
                     slot_overrides.iter().map(|(&d, &s)| (d, s)).collect();
@@ -199,7 +207,10 @@ pub fn compile_clif_module_with_slot_overrides(
         ctx.func.signature = build_signature(sig);
         ctx.func.name = UserFuncName::user(0, def_idx as u32);
 
-        let isa = if opt_speed && func.ops.len() <= LARGE_FUNC_FAST_OPT_OPS {
+        let isa = if opt_speed
+            && func.ops.len() <= LARGE_FUNC_FAST_OPT_OPS
+            && !slot_overrides.contains_key(&(def_idx as u32))
+        {
             speed_isa
         } else {
             fast_isa
@@ -1283,5 +1294,80 @@ mod tests {
         let valid = serialize_cached_native(&[CodeOffset(0)], 8, &[0], &[0xC3; 16]);
         assert!(deserialize_cached_native(&valid, 2).is_none());
         assert!(deserialize_cached_native(&valid, 1).is_some());
+    }
+
+    #[test]
+    fn tier1_code_cache_skips_tiny_modules_and_caches_large_modules_separately() {
+        use crate::clif_ir::ClifFunc;
+        use crate::wasm_emit::{FuncSig, WasmType};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MemCache {
+            entries: Mutex<crate::fxhash::FxHashMap<[u8; 32], Vec<u8>>>,
+            loads: Mutex<usize>,
+            stores: Mutex<usize>,
+        }
+        impl CodeCache for MemCache {
+            fn hash_wasm(&self, bytes: &[u8]) -> [u8; 32] {
+                let mut h = [0u8; 32];
+                for (i, &b) in bytes.iter().enumerate() {
+                    let slot = i & 31;
+                    h[slot] = h[slot].wrapping_mul(31).wrapping_add(b);
+                }
+                h
+            }
+            fn load(&self, key: &CodeCacheKey) -> Option<Vec<u8>> {
+                *self.loads.lock().unwrap() += 1;
+                self.entries.lock().unwrap().get(&key.wasm_hash).cloned()
+            }
+            fn store(&self, key: &CodeCacheKey, bytes: &[u8]) {
+                *self.stores.lock().unwrap() += 1;
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert(key.wasm_hash, bytes.to_vec());
+            }
+        }
+
+        let make_mod = |n_nops: usize| -> ClifModule {
+            let mut ops = vec![ClifOp::I32Const(1)];
+            for _ in 0..n_nops {
+                ops.push(ClifOp::I32Const(0));
+                ops.push(ClifOp::I32Add);
+            }
+            ClifModule {
+                types: vec![FuncSig {
+                    params: vec![],
+                    results: vec![WasmType::I32],
+                }],
+                imports: vec![],
+                funcs: vec![ClifFunc {
+                    export_name: "f0".to_owned(),
+                    type_idx: 0,
+                    locals: vec![],
+                    ops,
+                }],
+            }
+        };
+
+        let cache = MemCache::default();
+        // Tiny Tier-1 module (< 1024 ops) must bypass disk cache completely.
+        let tiny = make_mod(4);
+        compile_clif_module_cached(&tiny, false, Some(&cache)).expect("tiny T1");
+        assert_eq!(*cache.loads.lock().unwrap(), 0);
+        assert_eq!(*cache.stores.lock().unwrap(), 0);
+
+        // Large Tier-1 module (>= 1024 ops) populates cache on first compile and hits on second.
+        let large = make_mod(600);
+        compile_clif_module_cached(&large, false, Some(&cache)).expect("large T1 miss");
+        assert_eq!(*cache.stores.lock().unwrap(), 1);
+        compile_clif_module_cached(&large, false, Some(&cache)).expect("large T1 hit");
+        assert_eq!(*cache.stores.lock().unwrap(), 1);
+        assert_eq!(*cache.loads.lock().unwrap(), 2);
+
+        // Tier-2 (`opt_speed = true`) uses a distinct fingerprint key from Tier-1.
+        compile_clif_module_cached(&large, true, Some(&cache)).expect("large T2 miss");
+        assert_eq!(*cache.stores.lock().unwrap(), 2);
     }
 }

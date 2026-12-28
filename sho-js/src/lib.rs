@@ -680,10 +680,17 @@ mod native_jit_tests {
             "Tier-2 promotion should patch func_table slot to newly compiled CodeArena"
         );
         let script = rt.scripts[script_id as usize].as_ref().unwrap();
-        assert_eq!(
-            script.retired_arenas.len(),
-            1,
-            "Tier-1 arena must be retained in retired_arenas until script unload"
+        let tier1_retained = script
+            .native_code
+            .iter()
+            .chain(script.retired_arenas.iter())
+            .any(|a| {
+                let addr = tier1_ptr as usize;
+                addr >= a.base() as usize && addr < a.end()
+            });
+        assert!(
+            tier1_retained,
+            "Tier-1 arena must remain alive in native_code or retired_arenas until script unload"
         );
 
         // Invoke again through Tier-2 (now also eligible for fast-ABI dispatch).
@@ -691,6 +698,58 @@ mod native_jit_tests {
             .call_value(fn_val, JsValue::UNDEFINED, &[JsValue::from_i32(100)])
             .expect("tier2 call");
         assert_eq!(r2.as_int(), Some(4950));
+    }
+
+    #[test]
+    fn single_script_loop_polls_and_enters_tier2_sibling_via_func_table() {
+        let mut rt = make_native_rt();
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        let val = eval_script_source(
+            &mut rt,
+            r#"
+            function innerSum(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s += i;
+                return s;
+            }
+            let total = 0;
+            for (let r = 0; r < 60; r++) {
+                total += innerSum(5000);
+            }
+            total;
+            "#,
+            false,
+        )
+        .expect("single-script loop");
+        assert_eq!(rt.format_display(val), "749850000");
+        assert!(
+            rt.ssa_tier2_metas
+                .values()
+                .any(|m| m.ssa_func.name == "innerSum")
+                || !rt.pending_tier2_scripts.is_empty(),
+            "single-script loop must trigger Tier-2 promotion via loop check"
+        );
+        // Drain any still-in-flight background compilation and verify `innerSum`
+        // actually installs into `ssa_tier2_metas` and executes accurately.
+        for _ in 0..2000 {
+            rt.poll_pending_tier2();
+            if rt.pending_tier2_scripts.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            rt.pending_tier2_scripts.is_empty(),
+            "pending Tier-2 background compilation must complete cleanly"
+        );
+        assert!(
+            rt.ssa_tier2_metas
+                .values()
+                .any(|m| m.ssa_func.name == "innerSum"),
+            "innerSum must install into ssa_tier2_metas"
+        );
+        let t2_val = eval_script_source(&mut rt, "innerSum(5000)", false).expect("tier2 innerSum");
+        assert_eq!(rt.format_display(t2_val), "12497500");
     }
 
     #[test]

@@ -2,11 +2,12 @@
 //! loop-carried variable discovery, `f64` widening hints, and inline budgeting.
 
 use crate::ast::{
-    AssignOp, AssignTarget, BinOp, CallArg, Expr, ForInit, FuncNode, MemberProp, Pattern, Stmt,
-    UnaryOp, VarKind,
+    ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, Expr, ForInit, FuncNode, MemberProp,
+    ObjProp, Pattern, Stmt, UnaryOp, VarKind,
 };
 use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::{ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, TypedArrayKind};
+use crate::jit_ssa::agg::{MAX_SSA_ARR_LIT_ELEMS, extract_plain_obj_keys};
 use crate::jit_ssa::ir::SsaType;
 
 /// Iteratively verifies that `func` is SSA-eligible and has bounded AST depth
@@ -94,6 +95,27 @@ pub(crate) fn is_ssa_ast_retainable(func: &FuncNode, has_synthetic_class_ctx: bo
             }
             match expr {
                 Expr::Number(_) | Expr::Bool(_) | Expr::Null | Expr::This | Expr::Ident(_) => {}
+                Expr::Object(props) => {
+                    if extract_plain_obj_keys(props).is_none() {
+                        return false;
+                    }
+                    for p in props {
+                        if let ObjProp::Prop(_, val) = p {
+                            expr_stack.push((val, edepth + 1));
+                        }
+                    }
+                }
+                Expr::Array(elems) => {
+                    if elems.len() > MAX_SSA_ARR_LIT_ELEMS {
+                        return false;
+                    }
+                    for el in elems {
+                        match el {
+                            ArrayElem::Expr(e) => expr_stack.push((e, edepth + 1)),
+                            ArrayElem::Spread(_) | ArrayElem::Hole => return false,
+                        }
+                    }
+                }
                 Expr::Unary(_, a) => expr_stack.push((a, edepth + 1)),
                 Expr::Binary(_, l, r) => {
                     expr_stack.push((l, edepth + 1));
@@ -361,6 +383,20 @@ pub(super) fn collect_mutated_in_expr(expr: &Expr, out: &mut HashSet<String>) {
                 collect_mutated_in_expr(p, out);
             }
         }
+        Expr::Object(props) => {
+            for p in props {
+                if let ObjProp::Prop(_, val) = p {
+                    collect_mutated_in_expr(val, out);
+                }
+            }
+        }
+        Expr::Array(elems) => {
+            for el in elems {
+                if let ArrayElem::Expr(e) | ArrayElem::Spread(e) = el {
+                    collect_mutated_in_expr(e, out);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -409,6 +445,13 @@ fn expr_contains_f64(expr: &Expr) -> bool {
             let i = *n as i32;
             f64::from(i) != *n
         }
+        // Bitwise operations always truncate their result to a signed 32-bit int.
+        Expr::Binary(
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            _,
+            _,
+        )
+        | Expr::Unary(UnaryOp::BitNot, _) => false,
         Expr::Binary(BinOp::Div, _, _) => true,
         Expr::Binary(_, left, right) => expr_contains_f64(left) || expr_contains_f64(right),
         Expr::Unary(UnaryOp::Pos, _) => true,
@@ -418,7 +461,7 @@ fn expr_contains_f64(expr: &Expr) -> bool {
             Expr::Member {
                 prop: MemberProp::Named(m),
                 ..
-            } if matches!(m.as_str(), "sqrt" | "abs" | "floor" | "ceil" | "trunc" | "min" | "max")
+            } if matches!(m.as_str(), "sqrt" | "abs" | "floor" | "ceil" | "trunc" | "round" | "min" | "max")
         ),
         _ => false,
     }
@@ -426,20 +469,111 @@ fn expr_contains_f64(expr: &Expr) -> bool {
 
 pub(super) fn count_ast_nodes(stmts: &[Stmt]) -> usize {
     let mut n = 0usize;
-    for s in stmts {
+    let mut stmt_stack: Vec<&Stmt> = stmts.iter().collect();
+    let mut expr_stack: Vec<&Expr> = Vec::new();
+    while let Some(s) = stmt_stack.pop() {
         n += 1;
         match s {
-            Stmt::Block(b) => n += count_ast_nodes(b),
-            Stmt::If { cons, alt, .. } => {
-                n += count_ast_nodes(std::slice::from_ref(cons));
-                if let Some(a) = alt {
-                    n += count_ast_nodes(std::slice::from_ref(a));
+            Stmt::Block(b) => stmt_stack.extend(b.iter()),
+            Stmt::VarDecl { decls, .. } => {
+                for d in decls {
+                    if let Some(e) = &d.init {
+                        expr_stack.push(e);
+                    }
                 }
             }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
-                n += count_ast_nodes(std::slice::from_ref(body));
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => expr_stack.push(e),
+            Stmt::If { test, cons, alt } => {
+                expr_stack.push(test);
+                stmt_stack.push(cons);
+                if let Some(a) = alt {
+                    stmt_stack.push(a);
+                }
+            }
+            Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+                expr_stack.push(test);
+                stmt_stack.push(body);
+            }
+            Stmt::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                if let Some(fi) = init.as_deref() {
+                    match fi {
+                        ForInit::Expr(e) => expr_stack.push(e),
+                        ForInit::Var(_, decls) => {
+                            for d in decls {
+                                if let Some(e) = &d.init {
+                                    expr_stack.push(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = test {
+                    expr_stack.push(t);
+                }
+                if let Some(u) = update {
+                    expr_stack.push(u);
+                }
+                stmt_stack.push(body);
             }
             _ => {}
+        }
+        while let Some(e) = expr_stack.pop() {
+            n += 1;
+            match e {
+                Expr::Unary(_, a) => expr_stack.push(a),
+                Expr::Binary(_, l, r) | Expr::Logical(_, l, r) => {
+                    expr_stack.push(l);
+                    expr_stack.push(r);
+                }
+                Expr::Assign { left, right, .. } => {
+                    if let AssignTarget::Member { obj, prop } = left {
+                        expr_stack.push(obj);
+                        if let MemberProp::Computed(p) = prop {
+                            expr_stack.push(p);
+                        }
+                    }
+                    expr_stack.push(right);
+                }
+                Expr::Conditional { test, cons, alt } => {
+                    expr_stack.push(test);
+                    expr_stack.push(cons);
+                    expr_stack.push(alt);
+                }
+                Expr::Sequence(es) => expr_stack.extend(es.iter()),
+                Expr::Member { obj, prop, .. } => {
+                    expr_stack.push(obj);
+                    if let MemberProp::Computed(p) = prop {
+                        expr_stack.push(p);
+                    }
+                }
+                Expr::Call { callee, args, .. } => {
+                    expr_stack.push(callee);
+                    for a in args {
+                        let (CallArg::Expr(ae) | CallArg::Spread(ae)) = a;
+                        expr_stack.push(ae);
+                    }
+                }
+                Expr::Object(props) => {
+                    for p in props {
+                        if let ObjProp::Prop(_, val) = p {
+                            expr_stack.push(val);
+                        }
+                    }
+                }
+                Expr::Array(elems) => {
+                    for el in elems {
+                        if let ArrayElem::Expr(ae) | ArrayElem::Spread(ae) = el {
+                            expr_stack.push(ae);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     n
@@ -534,6 +668,20 @@ pub(super) fn ast_contains_this(stmts: &[Stmt]) -> bool {
                     for a in args {
                         let (CallArg::Expr(ae) | CallArg::Spread(ae)) = a;
                         expr_stack.push(ae);
+                    }
+                }
+                Expr::Object(props) => {
+                    for p in props {
+                        if let ObjProp::Prop(_, val) = p {
+                            expr_stack.push(val);
+                        }
+                    }
+                }
+                Expr::Array(elems) => {
+                    for el in elems {
+                        if let ArrayElem::Expr(ae) | ArrayElem::Spread(ae) = el {
+                            expr_stack.push(ae);
+                        }
                     }
                 }
                 _ => {}
@@ -636,6 +784,20 @@ fn collect_direct_callees_in_expr(expr: &Expr, out: &mut HashSet<String>) {
             collect_direct_callees_in_expr(obj, out);
             if let MemberProp::Computed(p) = prop {
                 collect_direct_callees_in_expr(p, out);
+            }
+        }
+        Expr::Object(props) => {
+            for p in props {
+                if let ObjProp::Prop(_, val) = p {
+                    collect_direct_callees_in_expr(val, out);
+                }
+            }
+        }
+        Expr::Array(elems) => {
+            for el in elems {
+                if let ArrayElem::Expr(e) | ArrayElem::Spread(e) = el {
+                    collect_direct_callees_in_expr(e, out);
+                }
             }
         }
         _ => {}

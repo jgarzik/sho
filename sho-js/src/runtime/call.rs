@@ -172,13 +172,42 @@ impl Runtime {
         Ok(compiled)
     }
 
+    /// Returns `true` if `name` on `globalThis` resolves to a lazily compiled
+    /// or bytecode-backed function that has not been delazified yet.
+    pub(crate) fn has_lazy_global_callee(&self, name: &str) -> bool {
+        let Some(sym) = self.interner.lookup(name) else {
+            return false;
+        };
+        let gobj = self.heap.get_object(self.global_obj);
+        let prop = if let Some(dict) = gobj.dict.as_deref() {
+            dict.lookup(sym)
+        } else {
+            self.shapes.lookup(gobj.shape, sym)
+        };
+        let Some(gp) = prop else {
+            return false;
+        };
+        if gp.attrs.is_accessor() {
+            return false;
+        }
+        let Some(fn_ref) = gobj
+            .slots
+            .get(gp.slot as usize)
+            .and_then(|v| v.as_object_ref())
+        else {
+            return false;
+        };
+        match &self.heap.get_object(fn_ref).kind {
+            ObjectKind::Function(JsFunction::Bytecode(bf)) => bf.parent_lazy.is_some(),
+            ObjectKind::Function(JsFunction::Compiled(cf)) => cf.is_lazy(),
+            _ => false,
+        }
+    }
+
     /// Eagerly delazifies a global helper function referenced by a hot Tier-2
     /// SSA caller so its AST and compiled `table_slot` are available for
     /// speculative inlining (never leaves a pending exception on failure).
     pub(crate) fn eagerly_delazify_global_callee(&mut self, name: &str) {
-        if !self.pending_exception.is_empty() {
-            return;
-        }
         let Some(sym) = self.interner.lookup(name) else {
             return;
         };
@@ -218,6 +247,7 @@ impl Runtime {
             _ => None,
         };
         if let Some(act) = action {
+            let saved_exc = self.pending_exception;
             match act {
                 Action::Bytecode(bf, parent_sid, lazy_idx) => {
                     let _ = self.promote_bytecode_fn(fn_ref, &bf, parent_sid, lazy_idx);
@@ -226,7 +256,7 @@ impl Runtime {
                     let _ = self.ensure_compiled_fn(fn_ref, cf);
                 }
             }
-            self.pending_exception = JsValue::EMPTY;
+            self.pending_exception = saved_exc;
         }
     }
 

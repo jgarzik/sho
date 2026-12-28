@@ -433,7 +433,9 @@ impl<'a> JsonParser<'a> {
             }
             b'"' => {
                 let s = match self.parse_string_fast()? {
-                    ParsedJsonString::AsciiBorrowed(raw) => JsString::Ascii(raw.to_owned()),
+                    ParsedJsonString::AsciiBorrowed(raw) => {
+                        JsString::from_ascii_bytes(raw.as_bytes())
+                    }
                     ParsedJsonString::Owned(owned) => owned,
                 };
                 Ok(rt.alloc_string(s))
@@ -573,11 +575,7 @@ impl<'a> JsonParser<'a> {
             if b == b'"' {
                 self.pos += 1;
                 let js = if all_ascii {
-                    let mut s = String::with_capacity(units.len());
-                    for u in units {
-                        s.push(u as u8 as char);
-                    }
-                    JsString::Ascii(s)
+                    JsString::from_utf16(units)
                 } else {
                     JsString::Utf16(units)
                 };

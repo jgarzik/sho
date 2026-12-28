@@ -268,6 +268,11 @@ define_rt_abi! {
     LoopCheck => js_rt_loop_check(usize) -> i32;
     SsaDeoptEntry => js_rt_ssa_deopt_entry [crate::jit_ssa::deopt::js_rt_ssa_deopt_entry] (usize, u64, u32, u32, u64, usize, u32) -> u64;
     SsaDeoptMid => js_rt_ssa_deopt_mid [crate::jit_ssa::deopt::js_rt_ssa_deopt_mid] (usize, u64, u32, u32, u64, usize, u32) -> u64;
+    SsaAllocObj => js_rt_ssa_alloc_obj [crate::jit_ssa::agg::js_rt_ssa_alloc_obj] (usize, u32, usize, u32) -> u32;
+    SsaAllocArr => js_rt_ssa_alloc_arr [crate::jit_ssa::agg::js_rt_ssa_alloc_arr] (usize, u32, usize, u32) -> u32;
+    SsaArrayPush => js_rt_ssa_array_push [crate::jit_ssa::agg::js_rt_ssa_array_push] (usize, u32, u32, u64) -> i32;
+    SsaObjSetTransition => js_rt_ssa_obj_set_transition [crate::jit_ssa::agg::js_rt_ssa_obj_set_transition] (usize, u32, u32, u32, u64) -> i32;
+    SsaCallJs => js_rt_ssa_call_js [crate::jit_ssa::agg::js_rt_ssa_call_js] (usize, u64, usize, u32) -> u64;
 }
 
 #[cfg(test)]
@@ -281,6 +286,6 @@ mod tests {
             assert!(f.name().starts_with("js_rt_"));
             assert!(seen.insert(f.name()), "duplicate rt abi name {}", f.name());
         }
-        assert_eq!(RtFn::ALL.len(), 127);
+        assert_eq!(RtFn::ALL.len(), 132);
     }
 }
