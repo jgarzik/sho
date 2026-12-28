@@ -261,6 +261,8 @@ pub enum SsaOp {
     /// Boxes a guarded `ObjRef` (`u32`) into a NaN-boxed `JsValue` (`TAG_OBJECT`).
     BoxObj(ValId),
     I32ToF64(ValId),
+    /// Converts an unsigned 32-bit integer (`SsaType::U32`) to an exact IEEE-754 `f64`.
+    U32ToF64(ValId),
     /// JavaScript `ToInt32` (`| 0`) truncation of `f64` -> `i32`.
     F64ToI32Trunc(ValId),
     I32ToU32(ValId),
@@ -625,6 +627,7 @@ impl SsaOp {
                 | Self::BoxBool(_)
                 | Self::BoxObj(_)
                 | Self::I32ToF64(_)
+                | Self::U32ToF64(_)
                 | Self::F64ToI32Trunc(_)
                 | Self::I32ToU32(_)
                 | Self::U32ToI32(_)
@@ -696,6 +699,7 @@ impl SsaOp {
             | Self::BoxBool(val)
             | Self::BoxObj(val)
             | Self::I32ToF64(val)
+            | Self::U32ToF64(val)
             | Self::F64ToI32Trunc(val)
             | Self::I32ToU32(val)
             | Self::U32ToI32(val)
@@ -854,6 +858,7 @@ impl SsaOp {
             | Self::BoxBool(val)
             | Self::BoxObj(val)
             | Self::I32ToF64(val)
+            | Self::U32ToF64(val)
             | Self::F64ToI32Trunc(val)
             | Self::I32ToU32(val)
             | Self::U32ToI32(val)

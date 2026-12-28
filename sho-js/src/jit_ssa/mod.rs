@@ -1976,4 +1976,79 @@ mod tests {
             .expect("eval fNestedLit");
         assert_eq!(res.as_int(), Some(42));
     }
+
+    #[test]
+    fn ssa_mid_deopt_bitop_arr_len_var_redecl_and_ushr_soundness() {
+        // #14: Mid-function overflow deopt must NOT lose trailing `| 0` (ToInt32).
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fBitOrDeopt(ta, k) {
+                ta[0] = 1;
+                let s = 2147483647;
+                s = s + k;
+                return s | 0;
+            }
+            "#,
+            "const ta = new Int32Array(2); for (let i = 0; i < 16; i++) fBitOrDeopt(ta, -5);",
+            "fBitOrDeopt(ta, 1)",
+        );
+        assert_eq!(
+            t2, t1,
+            "mid-function overflow deopt must preserve trailing `| 0`"
+        );
+        assert_eq!(t2, "ok:-2147483648");
+
+        // #15: OOB dense-array store deopt must NOT reuse stale CSE'd `arr.length`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fArrLenAfterOob(arr) {
+                arr[0] = 1;
+                arr[8] = 1;
+                return arr.length;
+            }
+            "#,
+            "const big = [0,1,2,3,4,5,6,7,8,9]; for (let i = 0; i < 16; i++) fArrLenAfterOob(big);",
+            "fArrLenAfterOob([0,1,2,3,4,5,6,7])",
+        );
+        assert_eq!(
+            t2, t1,
+            "OOB dense-array store deopt must observe grown arr.length"
+        );
+        assert_eq!(t2, "ok:9");
+
+        // #16: `var x;` redeclaration without initializer must NOT overwrite `x` with `undefined`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fVarRedecl(n) {
+                var x = n;
+                var x;
+                return x;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fVarRedecl(i);",
+            "fVarRedecl(5)",
+        );
+        assert_eq!(
+            t2, t1,
+            "uninitialized `var` redeclaration must preserve existing value"
+        );
+        assert_eq!(t2, "ok:5");
+
+        // #17: `x >>> 0` with negative `x` after a side effect must return `4294967295`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fUshrZero(ta, x) {
+                ta[0] = 1;
+                return x >>> 0;
+            }
+            "#,
+            "const ta = new Int32Array(2); for (let i = 0; i < 16; i++) fUshrZero(ta, 1);",
+            "fUshrZero(ta, -1)",
+        );
+        assert_eq!(
+            t2, t1,
+            "`x >>> 0` after side effect must produce unsigned uint32 value"
+        );
+        assert_eq!(t2, "ok:4294967295");
+    }
 }

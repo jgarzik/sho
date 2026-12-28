@@ -207,9 +207,13 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
     let mut func_has_heap_any_write = false;
     let mut func_has_obj_shape_write = false;
     let mut func_has_arr_mut_write = false;
+    let mut func_has_bounds_check = false;
     let mut written_obj_props: HashSet<(ShapeId, u16)> = HashSet::default();
     for b in &func.blocks {
         for i in &b.insts {
+            if matches!(i.op, SsaOp::BoundsCheck { .. }) {
+                func_has_bounds_check = true;
+            }
             match i.op.write_alias() {
                 AliasClass::HeapAny => func_has_heap_any_write = true,
                 AliasClass::ObjShape => func_has_obj_shape_write = true,
@@ -386,7 +390,7 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                     }
                     GuardKey::EnvSlot(_, _) => true,
                     GuardKey::ArrPtr(_) | GuardKey::ArrLen(_) => {
-                        func_has_heap_any_write || func_has_arr_mut_write
+                        func_has_heap_any_write || func_has_arr_mut_write || func_has_bounds_check
                     }
                     GuardKey::Shape(..) | GuardKey::PolyProto(..) => {
                         func_has_heap_any_write || func_has_obj_shape_write
@@ -441,7 +445,7 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                         )
                     });
                 }
-                SsaOp::ArrayPush { .. } => {
+                SsaOp::ArrayPush { .. } | SsaOp::BoundsCheck { .. } => {
                     seen_guards
                         .retain(|k, _| !matches!(k, GuardKey::ArrPtr(_) | GuardKey::ArrLen(_)));
                 }
@@ -456,24 +460,35 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 inst.op = folded;
             }
 
-            // 4. Algebraic identities (`x | 0` -> `x`, `x + 0` -> `x` on i32).
+            // 4. Algebraic identities (`x | 0` -> `x`, `x + 0` -> `x` on i32)
+            //    ONLY when `x` is guaranteed to be a JS signed 32-bit int even
+            //    under mid-function deopt replay (never fold across `I32AddChecked`
+            //    or `GuardInt32`, where deopt replay may hold an f64 or string).
             match inst.op {
                 SsaOp::I32BitOr(a, b) | SsaOp::I32BitXor(a, b) | SsaOp::I32Add(a, b) => {
-                    if matches!(defs.get(&b), Some((_, SsaOp::ConstI32(0)))) {
+                    if matches!(defs.get(&b), Some((_, SsaOp::ConstI32(0))))
+                        && is_guaranteed_js_int32(defs.get(&a).map(|(_, op)| op))
+                    {
                         replacements.insert(inst.id, a);
                         continue;
                     }
-                    if matches!(defs.get(&a), Some((_, SsaOp::ConstI32(0)))) {
+                    if matches!(defs.get(&a), Some((_, SsaOp::ConstI32(0))))
+                        && is_guaranteed_js_int32(defs.get(&b).map(|(_, op)| op))
+                    {
                         replacements.insert(inst.id, b);
                         continue;
                     }
                 }
                 SsaOp::I32AddChecked { lhs, rhs, .. } => {
-                    if matches!(defs.get(&rhs), Some((_, SsaOp::ConstI32(0)))) {
+                    if matches!(defs.get(&rhs), Some((_, SsaOp::ConstI32(0))))
+                        && is_guaranteed_js_int32(defs.get(&lhs).map(|(_, op)| op))
+                    {
                         replacements.insert(inst.id, lhs);
                         continue;
                     }
-                    if matches!(defs.get(&lhs), Some((_, SsaOp::ConstI32(0)))) {
+                    if matches!(defs.get(&lhs), Some((_, SsaOp::ConstI32(0))))
+                        && is_guaranteed_js_int32(defs.get(&rhs).map(|(_, op)| op))
+                    {
                         replacements.insert(inst.id, rhs);
                         continue;
                     }
@@ -500,6 +515,36 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
 
     // Eliminate trivial block params (all incoming edges pass identical ValId).
     eliminate_trivial_block_params(func);
+}
+
+/// True iff `op` always produces an exact JS signed 32-bit integer even when
+/// replayed under general-JS semantics in mid-function deopt (`deopt.rs`).
+fn is_guaranteed_js_int32(op: Option<&SsaOp>) -> bool {
+    matches!(
+        op,
+        Some(
+            SsaOp::ConstI32(_)
+                | SsaOp::I32Add(_, _)
+                | SsaOp::I32Sub(_, _)
+                | SsaOp::I32Mul(_, _)
+                | SsaOp::I32BitAnd(_, _)
+                | SsaOp::I32BitOr(_, _)
+                | SsaOp::I32BitXor(_, _)
+                | SsaOp::I32Shl(_, _)
+                | SsaOp::I32Shr(_, _)
+                | SsaOp::I32BitNot(_)
+                | SsaOp::F64ToI32Trunc(_)
+                | SsaOp::LoadTaElem {
+                    kind: TypedArrayKind::Int8
+                        | TypedArrayKind::Uint8
+                        | TypedArrayKind::Uint8Clamped
+                        | TypedArrayKind::Int16
+                        | TypedArrayKind::Uint16
+                        | TypedArrayKind::Int32,
+                    ..
+                }
+        )
+    )
 }
 
 fn try_fold_const(op: &SsaOp, defs: &HashMap<ValId, (BlockId, SsaOp)>) -> Option<SsaOp> {
@@ -544,9 +589,10 @@ fn try_fold_const(op: &SsaOp, defs: &HashMap<ValId, (BlockId, SsaOp)>) -> Option
         )),
         SsaOp::I32Ushr(a, b) => {
             let r = (get_i32(a)? as u32).wrapping_shr(get_i32(b)? as u32);
-            Some(SsaOp::ConstI32(r as i32))
+            (r <= i32::MAX as u32).then_some(SsaOp::ConstI32(r as i32))
         }
         SsaOp::I32ToF64(a) => Some(SsaOp::ConstF64(f64::from(get_i32(a)?).to_bits())),
+        SsaOp::U32ToF64(a) => Some(SsaOp::ConstF64(f64::from(get_i32(a)? as u32).to_bits())),
         SsaOp::F64ToI32Trunc(a) => {
             let n = get_f64(a)?;
             let i = if !n.is_finite() || n == 0.0 {
@@ -1008,8 +1054,22 @@ pub fn opt_licm(func: &mut SsaFunc) {
                     bb == lp.header || lp.tails.iter().all(|&t| dom.dominates(bb, t));
                 let mut kept = Vec::with_capacity(func.blocks[bb.0 as usize].insts.len());
                 let insts = std::mem::take(&mut func.blocks[bb.0 as usize].insts);
+                let loop_has_arr_store = loop_writes.contains(&AliasClass::ArrayData);
+                let mut seen_bounds_check_in_blk = false;
                 for inst in insts {
+                    if matches!(inst.op, SsaOp::BoundsCheck { .. }) {
+                        seen_bounds_check_in_blk = true;
+                    }
                     let mut all_invariant = inst.op.is_hoistable();
+                    if all_invariant
+                        && seen_bounds_check_in_blk
+                        && loop_has_arr_store
+                        && matches!(inst.op, SsaOp::LoadArrLen { .. } | SsaOp::LoadArrPtr { .. })
+                    {
+                        // Do not hoist `arr.length`/data-ptr loads past a `BoundsCheck`
+                        // in a loop with `StoreArrElem` (an OOB store deopt may grow `arr`).
+                        all_invariant = false;
+                    }
                     if all_invariant {
                         let is_guard = inst_deopt_id(&inst.op).is_some();
                         let reads_mem = inst.op.read_alias() != AliasClass::None;

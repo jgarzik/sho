@@ -172,9 +172,6 @@ impl Runtime {
         Ok(compiled)
     }
 
-    /// Eagerly delazifies a global helper function referenced by a hot Tier-2
-    /// SSA caller so its AST and compiled `table_slot` are available for
-    /// speculative inlining (never leaves a pending exception on failure).
     /// Returns `true` if `name` on `globalThis` resolves to a lazily compiled
     /// or bytecode-backed function that has not been delazified yet.
     pub(crate) fn has_lazy_global_callee(&self, name: &str) -> bool {
@@ -207,6 +204,9 @@ impl Runtime {
         }
     }
 
+    /// Eagerly delazifies a global helper function referenced by a hot Tier-2
+    /// SSA caller so its AST and compiled `table_slot` are available for
+    /// speculative inlining (never leaves a pending exception on failure).
     pub(crate) fn eagerly_delazify_global_callee(&mut self, name: &str) {
         let Some(sym) = self.interner.lookup(name) else {
             return;

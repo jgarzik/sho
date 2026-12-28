@@ -727,8 +727,29 @@ mod native_jit_tests {
                 .values()
                 .any(|m| m.ssa_func.name == "innerSum")
                 || !rt.pending_tier2_scripts.is_empty(),
-            "single-script loop must trigger Tier-2 promotion and install via loop check"
+            "single-script loop must trigger Tier-2 promotion via loop check"
         );
+        // Drain any still-in-flight background compilation and verify `innerSum`
+        // actually installs into `ssa_tier2_metas` and executes accurately.
+        for _ in 0..2000 {
+            rt.poll_pending_tier2();
+            if rt.pending_tier2_scripts.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            rt.pending_tier2_scripts.is_empty(),
+            "pending Tier-2 background compilation must complete cleanly"
+        );
+        assert!(
+            rt.ssa_tier2_metas
+                .values()
+                .any(|m| m.ssa_func.name == "innerSum"),
+            "innerSum must install into ssa_tier2_metas"
+        );
+        let t2_val = eval_script_source(&mut rt, "innerSum(5000)", false).expect("tier2 innerSum");
+        assert_eq!(rt.format_display(t2_val), "12497500");
     }
 
     #[test]

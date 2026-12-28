@@ -1322,6 +1322,7 @@ fn build_ssa_fast_body(
                     fb.ins().bor_imm_s(ext, tag)
                 }
                 SsaOp::I32ToF64(v) => fb.ins().fcvt_from_sint(F64, vals[v]),
+                SsaOp::U32ToF64(v) => fb.ins().fcvt_from_uint(F64, vals[v]),
                 SsaOp::F64ToI32Trunc(v) => emit_js_f64_to_i32(&mut fb, vals[v]),
                 SsaOp::I32ToU32(v) | SsaOp::U32ToI32(v) => vals[v],
 

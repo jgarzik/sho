@@ -573,7 +573,7 @@ fn eval_ssa_op_general(
         | SsaOp::GuardFastTaValid { .. }
         | SsaOp::GuardFastArrayValid { .. }
         | SsaOp::BoundsCheck { .. } => Ok(JsValue::TRUE),
-        SsaOp::I32ToF64(v) => {
+        SsaOp::I32ToF64(v) | SsaOp::U32ToF64(v) => {
             let n = rt.to_number(get_v(rt, *v))?;
             Ok(JsValue::from_number(n))
         }

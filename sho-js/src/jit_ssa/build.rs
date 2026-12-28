@@ -476,6 +476,10 @@ impl<'a> Builder<'a> {
                     if *kind != VarKind::Var && self.vars.contains_key(name) {
                         return None;
                     }
+                    // Uninitialized `var x;` redeclaration is a no-op once hoisted.
+                    if *kind == VarKind::Var && d.init.is_none() && self.vars.contains_key(name) {
+                        continue;
+                    }
                     let binding = if let Some(init) = &d.init {
                         self.lower_expr_binding(init)?
                     } else {
@@ -1252,15 +1256,15 @@ impl<'a> Builder<'a> {
                     BinOp::Shl => self.emit(SsaType::Int32, SsaOp::I32Shl(li, ri)),
                     BinOp::Shr => self.emit(SsaType::Int32, SsaOp::I32Shr(li, ri)),
                     BinOp::UShr => {
-                        let u = self.emit(SsaType::Int32, SsaOp::I32Ushr(li, ri));
-                        // `>>> 0` can produce values in 2^31..2^32-1 (f64 if high bit set);
-                        // only keep as Int32 if shift >= 1.
+                        // `>>> c` with constant `1 <= c <= 31` always clears the sign bit
+                        // and fits in signed `Int32`; `>>> 0` or dynamic shifts can yield
+                        // `2^31..2^32-1`, so convert unsigned `U32 -> Float64` without deopt.
                         if matches!(right_expr, Some(Expr::Number(n)) if *n >= 1.0 && *n <= 31.0) {
-                            u
+                            self.emit(SsaType::Int32, SsaOp::I32Ushr(li, ri))
                         } else {
-                            let d = self.make_deopt(deopt_reason::INT32_OVERFLOW);
-                            self.emit(SsaType::Bool, SsaOp::GuardGeZeroI32 { val: u, deopt: d });
-                            u
+                            let u = self.emit(SsaType::U32, SsaOp::I32Ushr(li, ri));
+                            let f = self.emit(SsaType::Float64, SsaOp::U32ToF64(u));
+                            return Some(VarBinding::plain(f, SsaType::Float64));
                         }
                     }
                     _ => unreachable!(),

@@ -529,7 +529,7 @@ pub struct Runtime {
     pub(crate) vm_stack: Vec<JsValue>,
     /// Active Tier-0 bytecode modules on the call stack (roots `const_strings`).
     pub(crate) vm_active_modules: Vec<std::rc::Rc<crate::vm::BytecodeModule>>,
-    /// Lazily allocated 256-slot direct-mapped cache of pure single-entry Tier-0
+    /// Lazily allocated 1024-slot direct-mapped cache of pure single-entry Tier-0
     /// `eval` bytecode modules (zero-allocation hit path; cleared on major GC).
     pub(crate) eval_cache: Vec<Option<EvalCacheEntry>>,
 }
