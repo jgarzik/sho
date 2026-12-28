@@ -47,25 +47,37 @@ pub fn opt_sra(func: &mut SsaFunc) {
         return;
     }
 
-    // 2. Build the escape graph (`container_alloc -> stored_alloc`) and initial
-    //    `runtime_escaped` set (ignoring `DeoptSnapshot`s for Step 1 load
-    //    forwarding, because a deopt exits the SSA function and never returns).
+    // 2. Build the escape graph (`container_alloc -> stored_alloc`), per-slot
+    //    referenced allocations (`(container, slot) -> [stored_alloc]`), and
+    //    initial `runtime_escaped` set (ignoring `DeoptSnapshot`s for Step 1
+    //    load forwarding, because a deopt exits the SSA function and never
+    //    returns).
     let mut runtime_escaped: HashSet<ValId> = HashSet::default();
     let mut ref_edges: HashMap<ValId, Vec<ValId>> = HashMap::default();
+    let mut slot_refs: HashMap<(ValId, u16), Vec<ValId>> = HashMap::default();
+    let mut loaded_slots: Vec<(ValId, u16)> = Vec::new();
     let mut mutated_slots: HashMap<ValId, HashSet<u16>> = HashMap::default();
 
     for b in &func.blocks {
         for inst in &b.insts {
             match &inst.op {
                 SsaOp::AllocObj { slots, .. } => {
-                    for &sv in slots {
+                    for (idx, &sv) in slots.iter().enumerate() {
                         if let Some(&src_alloc) = alias_to_alloc.get(&sv) {
                             ref_edges.entry(inst.id).or_default().push(src_alloc);
+                            slot_refs
+                                .entry((inst.id, idx as u16))
+                                .or_default()
+                                .push(src_alloc);
                         }
                     }
                 }
                 SsaOp::BoxObj(_) => {}
-                SsaOp::LoadObjProp { .. } => {}
+                SsaOp::LoadObjProp { obj_ref, slot, .. } => {
+                    if let Some(&a) = alias_to_alloc.get(obj_ref) {
+                        loaded_slots.push((a, *slot));
+                    }
+                }
                 SsaOp::StoreObjProp {
                     obj_ref, slot, val, ..
                 }
@@ -76,6 +88,10 @@ pub fn opt_sra(func: &mut SsaFunc) {
                         mutated_slots.entry(dst_alloc).or_default().insert(*slot);
                         if let Some(&src_alloc) = alias_to_alloc.get(val) {
                             ref_edges.entry(dst_alloc).or_default().push(src_alloc);
+                            slot_refs
+                                .entry((dst_alloc, *slot))
+                                .or_default()
+                                .push(src_alloc);
                         }
                     } else if let Some(&src_alloc) = alias_to_alloc.get(val) {
                         runtime_escaped.insert(src_alloc);
@@ -95,6 +111,19 @@ pub fn opt_sra(func: &mut SsaFunc) {
                 runtime_escaped.insert(a);
             }
         });
+    }
+    // Any nested `AllocObj` loaded out of a container slot (`a.p`) becomes
+    // reachable through an alias (e.g. `GuardShape(a.p)` -> `a.p.x = k`, or
+    // `foo(a.p)`), so mark it `runtime_escaped` for this iteration; once Step A
+    // forwards `a.p` and guard-folding cancels `GuardShape(BoxObj(b))`, a
+    // subsequent fixpoint pass can still scalar-replace `b` if it truly never
+    // escapes.
+    for (a, slot) in loaded_slots {
+        if let Some(nested) = slot_refs.get(&(a, slot)) {
+            for &b in nested {
+                runtime_escaped.insert(b);
+            }
+        }
     }
     propagate_escape(&mut runtime_escaped, &ref_edges);
 
@@ -147,56 +176,98 @@ pub fn opt_sra(func: &mut SsaFunc) {
         }
     }
 
-    // 4. Step B: Compute full `deopt_escaped` set (including all currently live
-    //    `DeoptSnapshot` locals, excluding `StoreObjPropTransition` deopts on
-    //    allocations that are themselves dead and will be removed together with
-    //    the transition) and remaining `LoadObjProp` targets.
-    let mut has_remaining_load: HashSet<ValId> = HashSet::default();
+    // 4. Step B: Compute the exact post-rewrite `kept_allocs` set (including
+    //    every remaining SSA operand use created by Step A forwarding, all
+    //    remaining `LoadObjProp` targets, and all live `DeoptSnapshot` locals
+    //    excluding `StoreObjPropTransition` deopts on dead allocations).
+    let mut kept_allocs = runtime_escaped;
     let mut non_trans_deopts: HashSet<u32> = HashSet::default();
     let mut trans_deopts: Vec<(ValId, u32)> = Vec::new();
     for b in &func.blocks {
         for inst in &b.insts {
-            if let SsaOp::LoadObjProp { obj_ref, .. } = inst.op
-                && let Some(&a) = alias_to_alloc.get(&obj_ref)
-            {
-                has_remaining_load.insert(a);
-            }
-            if let SsaOp::StoreObjPropTransition { obj_ref, deopt, .. } = inst.op {
-                if let Some(&a) = alias_to_alloc.get(&obj_ref) {
-                    trans_deopts.push((a, deopt.0));
-                } else {
-                    non_trans_deopts.insert(deopt.0);
+            match &inst.op {
+                SsaOp::AllocObj { slots, .. } => {
+                    for &sv in slots {
+                        if let Some(&src_alloc) = alias_to_alloc.get(&sv) {
+                            ref_edges.entry(inst.id).or_default().push(src_alloc);
+                        }
+                    }
                 }
-            } else if let Some(d) = inst_deopt_id(&inst.op) {
-                non_trans_deopts.insert(d.0);
+                SsaOp::BoxObj(_) => {}
+                SsaOp::LoadObjProp { obj_ref, .. } => {
+                    if let Some(&a) = alias_to_alloc.get(obj_ref) {
+                        kept_allocs.insert(a);
+                    }
+                }
+                SsaOp::StoreObjProp { obj_ref, val, .. } => {
+                    if let Some(&dst_a) = alias_to_alloc.get(obj_ref) {
+                        if let Some(&src_a) = alias_to_alloc.get(val) {
+                            ref_edges.entry(dst_a).or_default().push(src_a);
+                        }
+                    } else if let Some(&src_a) = alias_to_alloc.get(val) {
+                        kept_allocs.insert(src_a);
+                    }
+                }
+                SsaOp::StoreObjPropTransition {
+                    obj_ref,
+                    val,
+                    deopt,
+                    ..
+                } => {
+                    if let Some(&dst_a) = alias_to_alloc.get(obj_ref) {
+                        if let Some(&src_a) = alias_to_alloc.get(val) {
+                            ref_edges.entry(dst_a).or_default().push(src_a);
+                        }
+                        trans_deopts.push((dst_a, deopt.0));
+                    } else {
+                        if let Some(&src_a) = alias_to_alloc.get(val) {
+                            kept_allocs.insert(src_a);
+                        }
+                        non_trans_deopts.insert(deopt.0);
+                    }
+                }
+                other => {
+                    other.visit_operands(|opnd| {
+                        if let Some(&a) = alias_to_alloc.get(&opnd) {
+                            kept_allocs.insert(a);
+                        }
+                    });
+                    if let Some(d) = inst_deopt_id(other) {
+                        non_trans_deopts.insert(d.0);
+                    }
+                }
             }
         }
+        b.term.visit_operands(|opnd| {
+            if let Some(&a) = alias_to_alloc.get(&opnd) {
+                kept_allocs.insert(a);
+            }
+        });
     }
 
-    let mut deopt_escaped = runtime_escaped;
     for d in &func.deopts {
         if non_trans_deopts.contains(&d.id.0) {
             for &(_, v) in &d.locals {
                 if let Some(&a) = alias_to_alloc.get(&v) {
-                    deopt_escaped.insert(a);
+                    kept_allocs.insert(a);
                 }
             }
         }
     }
-    propagate_escape(&mut deopt_escaped, &ref_edges);
+    propagate_escape(&mut kept_allocs, &ref_edges);
 
-    // Fixpoint: if a `StoreObjPropTransition`'s target `a` escapes or still has
-    // a remaining load, that transition stays alive, so its deopt locals escape.
+    // Fixpoint: if a `StoreObjPropTransition`'s target `a` stays alive, that
+    // transition stays alive, so its deopt locals stay alive too.
     loop {
         let mut added = false;
         for &(target_a, did) in &trans_deopts {
-            if (deopt_escaped.contains(&target_a) || has_remaining_load.contains(&target_a))
+            if kept_allocs.contains(&target_a)
                 && non_trans_deopts.insert(did)
                 && let Some(d) = func.deopts.get(did as usize)
             {
                 for &(_, v) in &d.locals {
                     if let Some(&a) = alias_to_alloc.get(&v)
-                        && deopt_escaped.insert(a)
+                        && kept_allocs.insert(a)
                     {
                         added = true;
                     }
@@ -206,13 +277,13 @@ pub fn opt_sra(func: &mut SsaFunc) {
         if !added {
             break;
         }
-        propagate_escape(&mut deopt_escaped, &ref_edges);
+        propagate_escape(&mut kept_allocs, &ref_edges);
     }
 
     let dead_allocs: HashSet<ValId> = alloc_slots
         .keys()
         .copied()
-        .filter(|a| !deopt_escaped.contains(a) && !has_remaining_load.contains(a))
+        .filter(|a| !kept_allocs.contains(a))
         .collect();
     if dead_allocs.is_empty() {
         return;
@@ -706,6 +777,39 @@ pub fn opt_promote_loop_env(func: &mut SsaFunc) -> bool {
             || ld_idx >= st_idx
             || !lp.tails.iter().all(|&t| dom.dominates(ld_bb, t))
         {
+            continue;
+        }
+
+        // Soundness: if `ld_bb` lies inside any inner backedge loop contained
+        // in `lp` (even one without a unique preheader), the env update runs
+        // multiple times per outer iteration and cannot be hoisted to `lp`.
+        let mut in_inner_loop = false;
+        for &bb in &lp.blocks {
+            for succ in func.blocks[bb.0 as usize].term.successors() {
+                if succ != lp.header && lp.blocks.contains(&succ) && dom.dominates(succ, bb) {
+                    let mut inner: HashSet<BlockId> = HashSet::default();
+                    inner.insert(succ);
+                    let mut wl = vec![bb];
+                    while let Some(cur) = wl.pop() {
+                        if inner.insert(cur) {
+                            for &pred in &dom.preds[cur.0 as usize] {
+                                if !inner.contains(&pred) {
+                                    wl.push(pred);
+                                }
+                            }
+                        }
+                    }
+                    if inner.contains(&ld_bb) {
+                        in_inner_loop = true;
+                        break;
+                    }
+                }
+            }
+            if in_inner_loop {
+                break;
+            }
+        }
+        if in_inner_loop {
             continue;
         }
 

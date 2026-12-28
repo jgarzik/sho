@@ -1875,4 +1875,105 @@ mod tests {
             "numeric-looking literal keys must enumerate in index order"
         );
     }
+
+    #[test]
+    fn ssa_sra_nested_alias_panic_resilience_and_nested_loop_env_soundness() {
+        // #5: SRA must not forward stale init value of a nested object mutated via alias.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fNestedMut(k) {
+                const b = { x: 1 };
+                const a = { p: b };
+                a.p.x = k;
+                return b.x;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fNestedMut(i);",
+            "fNestedMut(5)",
+        );
+        assert_eq!(
+            t2, t1,
+            "nested alias write a.p.x = k must be visible via b.x"
+        );
+        assert_eq!(t2, "ok:5");
+
+        // #5b: Escaping nested object through call on `a.p` must also invalidate `b.x`.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function mutateObj(o, k) { o.x = k; }
+            function fNestedCallEscape(k) {
+                const b = { x: 1 };
+                const a = { p: b };
+                mutateObj(a.p, k);
+                return b.x;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fNestedCallEscape(i);",
+            "fNestedCallEscape(7)",
+        );
+        assert_eq!(
+            t2, t1,
+            "nested object passed via a.p to callee must reflect callee mutation"
+        );
+        assert_eq!(t2, "ok:7");
+
+        // #6: Loop env promotion must NOT hoist an env update inside an inner loop to the outer loop.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function mkCounter() {
+                let c = 0;
+                return () => { c = c + 1; return c; };
+            }
+            function fNestedEnvLoop(n) {
+                const g = mkCounter();
+                let last = 0;
+                for (let i = 0; i < n; i++) {
+                    let j = 0;
+                    do {
+                        last = g();
+                        j = (j + 1) | 0;
+                    } while (j < 3);
+                }
+                return last;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) fNestedEnvLoop(4);",
+            "fNestedEnvLoop(10)",
+        );
+        assert_eq!(
+            t2, t1,
+            "nested inner loop env update must execute all inner iterations"
+        );
+        assert_eq!(t2, "ok:30");
+
+        // #11: Nested object literal `({p: {x: k}}).p.x` must compile cleanly without panicking
+        // in SRA/lowering or leaving `pending_tier2_scripts` stuck.
+        let mut rt = crate::runtime::Runtime::new();
+        rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+        crate::compiler::eval_script_source(
+            &mut rt,
+            r#"
+            function fNestedLit(k) {
+                return ({ p: { x: k } }).p.x;
+            }
+            for (let i = 0; i < 16; i++) fNestedLit(i);
+            "#,
+            false,
+        )
+        .expect("warmup fNestedLit");
+        force_tier2_all(&mut rt);
+        assert!(
+            rt.pending_tier2_scripts.is_empty(),
+            "pending_tier2_scripts must drain cleanly"
+        );
+        assert!(
+            rt.ssa_tier2_metas
+                .values()
+                .any(|m| m.ssa_func.name == "fNestedLit"),
+            "fNestedLit must compile cleanly to Tier-2 SSA"
+        );
+        let res = crate::compiler::eval_script_source(&mut rt, "fNestedLit(42)", false)
+            .expect("eval fNestedLit");
+        assert_eq!(res.as_int(), Some(42));
+    }
 }

@@ -602,65 +602,75 @@ impl Runtime {
                 let job_slot = slot.clone();
                 let cache = self.code_cache.clone();
                 let submitted = shoken::jit::submit_bg_compile_prioritized(cost, move || {
-                    let ssa_funcs = ssa_job.compile_all();
-                    let mut slot_overrides = crate::fxhash::FxHashMap::default();
-                    let mut needs_baseline = ssa_funcs.is_empty();
-                    if !ssa_funcs.is_empty() {
-                        let mut ssa_slots = crate::fxhash::FxHashSet::default();
-                        for e in &ssa_funcs {
-                            ssa_slots.insert(e.table_slot);
-                            if let Some(fs) = e.fast_table_slot {
-                                ssa_slots.insert(fs);
-                            }
-                        }
-                        let mut uncovered_defs = Vec::new();
-                        let mut exp_i = 0usize;
-                        for (def_idx, func) in clif.funcs.iter().enumerate() {
-                            if !func.export_name.is_empty() {
-                                if let Some(&slot) = export_slots.get(exp_i) {
-                                    if ssa_slots.contains(&slot) {
-                                        slot_overrides.insert(def_idx as u32, slot);
-                                    } else if is_delazified || func.export_name != "f0" {
-                                        if hot_slots.contains(&slot) {
-                                            needs_baseline = true;
-                                        } else {
-                                            uncovered_defs.push(def_idx);
-                                        }
+                    let bundle =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let ssa_funcs = ssa_job.compile_all();
+                            let mut slot_overrides = crate::fxhash::FxHashMap::default();
+                            let mut needs_baseline = ssa_funcs.is_empty();
+                            if !ssa_funcs.is_empty() {
+                                let mut ssa_slots = crate::fxhash::FxHashSet::default();
+                                for e in &ssa_funcs {
+                                    ssa_slots.insert(e.table_slot);
+                                    if let Some(fs) = e.fast_table_slot {
+                                        ssa_slots.insert(fs);
                                     }
                                 }
-                                exp_i += 1;
+                                let mut uncovered_defs = Vec::new();
+                                let mut exp_i = 0usize;
+                                for (def_idx, func) in clif.funcs.iter().enumerate() {
+                                    if !func.export_name.is_empty() {
+                                        if let Some(&slot) = export_slots.get(exp_i) {
+                                            if ssa_slots.contains(&slot) {
+                                                slot_overrides.insert(def_idx as u32, slot);
+                                            } else if is_delazified || func.export_name != "f0" {
+                                                if hot_slots.contains(&slot) {
+                                                    needs_baseline = true;
+                                                } else {
+                                                    uncovered_defs.push(def_idx);
+                                                }
+                                            }
+                                        }
+                                        exp_i += 1;
+                                    }
+                                }
+                                if !needs_baseline && !slot_overrides.is_empty() {
+                                    needs_baseline = uncovered_defs.into_iter().any(|d| {
+                                        clif.funcs[d].ops.iter().any(|op| {
+                                            matches!(
+                                                op,
+                                                crate::clif_ir::ClifOp::CallDefined(callee)
+                                                    if slot_overrides.contains_key(callee)
+                                            )
+                                        })
+                                    });
+                                }
                             }
-                        }
-                        if !needs_baseline && !slot_overrides.is_empty() {
-                            needs_baseline = uncovered_defs.into_iter().any(|d| {
-                                clif.funcs[d].ops.iter().any(|op| {
-                                    matches!(
-                                        op,
-                                        crate::clif_ir::ClifOp::CallDefined(callee)
-                                            if slot_overrides.contains_key(callee)
-                                    )
-                                })
-                            });
-                        }
-                    }
-                    // Skip baseline Tier-2 Cranelift compilation when every hot
-                    // or SSA-calling callable export is covered by `ssa_funcs`
-                    // (Tier-1 remains installed as the cold deopt fallback).
-                    let baseline = if !needs_baseline {
-                        None
-                    } else {
-                        crate::clif_emit::compile_clif_module_with_slot_overrides(
-                            &clif,
-                            true,
-                            cache.as_deref(),
-                            &slot_overrides,
-                        )
-                        .ok()
-                    };
-                    let _ = job_slot.set(crate::runtime::Tier2Bundle {
-                        baseline,
-                        ssa_funcs,
-                    });
+                            // Skip baseline Tier-2 Cranelift compilation when every hot
+                            // or SSA-calling callable export is covered by `ssa_funcs`
+                            // (Tier-1 remains installed as the cold deopt fallback).
+                            let baseline = if !needs_baseline {
+                                None
+                            } else {
+                                crate::clif_emit::compile_clif_module_with_slot_overrides(
+                                    &clif,
+                                    true,
+                                    cache.as_deref(),
+                                    &slot_overrides,
+                                )
+                                .ok()
+                            };
+                            crate::runtime::Tier2Bundle {
+                                baseline,
+                                ssa_funcs,
+                            }
+                        }))
+                        .unwrap_or_else(|_| {
+                            crate::runtime::Tier2Bundle {
+                                baseline: None,
+                                ssa_funcs: Vec::new(),
+                            }
+                        });
+                    let _ = job_slot.set(bundle);
                 });
                 let Some(Some(script)) = self.scripts.get_mut(script_id as usize) else {
                     return;
