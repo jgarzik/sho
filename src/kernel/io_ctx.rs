@@ -524,6 +524,12 @@ pub(super) enum IoOpResources {
         pidfd: Arc<TrackedFd>,
         reaped: Arc<AtomicBool>,
     },
+    /// Internal `IORING_OP_POLL_ADD` on an [`crate::os_ipc::OsProcessChannel`]
+    /// `eventfd` doorbell; wakes the parked domain without producing a guest CQE.
+    OsChannelWake {
+        channel: Arc<crate::os_ipc::OsProcessChannel>,
+        is_send: bool,
+    },
 }
 
 impl IoOpResources {
@@ -834,6 +840,17 @@ impl WorkerIoCtx {
             return;
         };
         let needs_wake = active_domain != Some(entry.domain_id);
+        if let IoOpResources::OsChannelWake { channel, is_send } = entry.resources {
+            if is_send {
+                channel.drain_space_efd();
+            } else {
+                channel.drain_data_efd();
+            }
+            if needs_wake && let Some(slot) = entry.domain_slot.upgrade() {
+                shared.wake_domain_on_worker(&slot, self.worker_id);
+            }
+            return;
+        }
         let uses_guest_dma = entry.resources.uses_guest_dma();
         if entry.cancelled.load(Ordering::SeqCst) {
             Self::reap_cancelled_io(entry.resources, cqe.res);
@@ -1285,7 +1302,8 @@ impl WorkerIoCtx {
             | IoOpResources::UnlinkAt { .. }
             | IoOpResources::Fsync { .. }
             | IoOpResources::Connect { .. }
-            | IoOpResources::Shutdown { .. } => {
+            | IoOpResources::Shutdown { .. }
+            | IoOpResources::OsChannelWake { .. } => {
                 if res < 0 {
                     CompletedIo::Cqe(os_errno_to_cqe(user_data, -res))
                 } else {
@@ -1423,6 +1441,65 @@ impl BlockingPool {
             }
         }
     }
+}
+
+/// Arms a one-shot `IORING_OP_POLL_ADD` on `channel`'s `eventfd` doorbell on
+/// the current worker thread's `io_uring`, waking the active WASM domain when
+/// Arms a Linux `io_uring` `IORING_OP_POLL_ADD` on the channel's `eventfd`
+/// doorbell so the worker wakes this domain when the remote OS process writes
+/// data, frees space, or closes its endpoint. Callers must invoke
+/// `arm_send_wait()` / `arm_recv_wait()` and re-check the ring BEFORE calling
+/// this function (Dekker protocol).
+pub(super) fn arm_current_worker_os_channel_wake(
+    channel: Arc<crate::os_ipc::OsProcessChannel>,
+    is_send: bool,
+    ring_state: &Arc<Mutex<DomainRingState>>,
+    caps: &Arc<Mutex<CapTable>>,
+) -> bool {
+    let efd = if is_send {
+        channel.space_eventfd()
+    } else {
+        channel.data_eventfd()
+    };
+    ACTIVE_FIBER.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(ctx) = borrow.as_ref() else {
+            return false;
+        };
+        let entry = InFlightIo {
+            domain_id: ctx.slot.id,
+            domain_slot: Arc::downgrade(&ctx.slot),
+            ring_state: Arc::clone(ring_state),
+            caps: Arc::clone(caps),
+            user_data: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            buf_guard: None,
+            resources: IoOpResources::OsChannelWake { channel, is_send },
+        };
+        // SAFETY: `worker_io` is exclusively owned by the current worker OS thread
+        // while this fiber executes inside `ring_enter`.
+        let io_ctx = unsafe { &mut *ctx.worker_io };
+        let Some((io_id, _)) = io_ctx.in_flight.insert(entry) else {
+            return false;
+        };
+        if io_ctx
+            .ring
+            .push_poll_add(efd, libc::POLLIN as u32, io_id)
+            .is_err()
+        {
+            let _ = io_ctx.ring.submit();
+            if io_ctx
+                .ring
+                .push_poll_add(efd, libc::POLLIN as u32, io_id)
+                .is_err()
+            {
+                let _ = io_ctx.in_flight.remove(io_id);
+                return false;
+            }
+        }
+        let _ = io_ctx.ring.submit();
+        true
+    })
 }
 
 /// Submits a Linux `io_uring` operation on the active worker thread's single-issuer

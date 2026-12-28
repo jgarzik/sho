@@ -798,7 +798,9 @@ impl ChannelEndpoint {
                     return None;
                 }
             }
-            ChannelTransport::OsProcess(_) => {}
+            ChannelTransport::OsProcess(ch) => {
+                ch.add_endpoint_counts(self.rights);
+            }
         }
         Some(Self {
             transport: self.transport.clone(),
@@ -840,10 +842,10 @@ impl ChannelEndpoint {
             }
             ChannelTransport::OsProcess(ch) => {
                 if self.rights.contains(Rights::SEND) {
-                    ch.close_sender();
+                    ch.close_sender_endpoint();
                 }
                 if self.rights.contains(Rights::RECV) {
-                    ch.close_receiver();
+                    ch.close_receiver_endpoint();
                 }
             }
         }

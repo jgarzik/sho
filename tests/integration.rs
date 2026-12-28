@@ -531,3 +531,208 @@ fn wasm_unicode_and_regexp_abi_parity_handles_and_bounds() {
     };
     assert!(err_len > 0);
 }
+
+#[test]
+fn os_process_channel_host_ring_and_native_ring_io_uring_wakeup() {
+    use shoken::abi::RING_OK;
+    use shoken::os_ipc::OsProcessChannel;
+    use shoken::{CapTable, ChannelEndpoint, CompletionRing, CqeResult, NativeRing, Rights, Sqe};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    // 1. Transfer sealed OsProcessChannel across an AF_UNIX socketpair via SCM_RIGHTS,
+    //    then exercise `CompletionRing::submit_and_wait` (recv wakeup + backpressure send wakeup).
+    let (sock_a, sock_b) = UnixStream::pair().expect("socketpair");
+    let ch_a = Arc::new(OsProcessChannel::create(4096, 1024).expect("os channel"));
+    ch_a.send_to_peer(sock_a.as_raw_fd()).expect("send_to_peer");
+    let ch_b =
+        Arc::new(OsProcessChannel::recv_from_peer(sock_b.as_raw_fd()).expect("recv_from_peer"));
+
+    let rx_ep = ChannelEndpoint::from_os_channel(Arc::clone(&ch_b), Rights::RECV);
+    let mut tx_ep = ChannelEndpoint::from_os_channel(Arc::clone(&ch_a), Rights::SEND);
+
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        tx_ep
+            .send_blocking(b"hello-via-uring".to_vec())
+            .expect("send 1");
+        // Now fill the 4 KiB ring from the sender thread; CompletionRing will drain it.
+        for i in 0u8..8 {
+            let mut payload = vec![i; 900];
+            payload[0] = i;
+            tx_ep.send_blocking(payload).expect("send backpressure");
+        }
+        tx_ep.close();
+    });
+
+    let mut host_ring = CompletionRing::new().expect("CompletionRing");
+    host_ring
+        .submit(Sqe::RecvChannel {
+            user_data: 1,
+            endpoint: rx_ep.try_clone().expect("clone rx"),
+        })
+        .expect("submit recv 1");
+    let cqes = host_ring.submit_and_wait(1).expect("wait recv 1");
+    assert_eq!(cqes.len(), 1);
+    let CqeResult::Received(Ok(first)) = &cqes[0].result else {
+        panic!("expected Received(Ok), got {:?}", cqes[0].result);
+    };
+    assert_eq!(first, b"hello-via-uring");
+
+    for i in 0u8..8 {
+        host_ring
+            .submit(Sqe::RecvChannel {
+                user_data: 10 + u64::from(i),
+                endpoint: rx_ep.try_clone().expect("clone rx"),
+            })
+            .expect("submit recv");
+        let cqes = host_ring.submit_and_wait(1).expect("wait recv");
+        let CqeResult::Received(Ok(msg)) = &cqes[0].result else {
+            panic!("expected Received(Ok) for {i}");
+        };
+        assert_eq!(msg.len(), 900);
+        assert_eq!(msg[0], i);
+    }
+    // Peer close wakes parked recv with ChannelError::Closed.
+    host_ring
+        .submit(Sqe::RecvChannel {
+            user_data: 99,
+            endpoint: rx_ep,
+        })
+        .expect("submit closed recv");
+    let cqes = host_ring.submit_and_wait(1).expect("wait closed");
+    assert!(matches!(
+        cqes[0].result,
+        CqeResult::Received(Err(shoken::ChannelError::Closed))
+    ));
+    sender.join().expect("sender join");
+
+    // 2. NativeRing blocking send + backpressure wakeup + recv wakeup over OsProcessChannel.
+    let (native_tx, native_rx) = ChannelEndpoint::os_process_pair(4096, 1024).expect("pair");
+    let (reply_tx, reply_rx) = ChannelEndpoint::os_process_pair(4096, 1024).expect("reply pair");
+    let mut caps = CapTable::default();
+    let tx_h = caps.insert(native_tx).expect("insert tx").raw();
+    let reply_rx_h = caps.insert(reply_rx).expect("insert reply_rx").raw();
+    let mut native = NativeRing::new(caps, None).expect("NativeRing");
+
+    let peer = thread::spawn(move || {
+        // Delay before draining so NativeRing::ipc_send hits full-ring backpressure
+        // and wakes via `space_efd` `POLL_ADD`.
+        thread::sleep(Duration::from_millis(15));
+        let mut sum = 0u32;
+        for i in 0u8..8 {
+            let msg = native_rx.recv_blocking().expect("peer recv");
+            assert_eq!(msg.len(), 900);
+            assert_eq!(msg[0], i);
+            sum += u32::from(i);
+        }
+        thread::sleep(Duration::from_millis(10));
+        reply_tx
+            .send_blocking(sum.to_le_bytes().to_vec())
+            .expect("peer reply");
+    });
+
+    for i in 0u8..8 {
+        let payload = vec![i; 900];
+        assert_eq!(native.ipc_send(tx_h, &payload), RING_OK);
+    }
+    let mut reply_buf = Vec::new();
+    let n = native.ipc_recv(reply_rx_h, &mut reply_buf);
+    assert_eq!(n, 4);
+    assert_eq!(u32::from_le_bytes(reply_buf[..4].try_into().unwrap()), 28);
+    peer.join().expect("peer join");
+}
+
+#[test]
+fn os_process_channel_kernel_wasm_domain_ring_enter_wakeup() {
+    use shoken::abi::{OP_IPC_RECV, OP_IPC_SEND};
+    use shoken::{CapTable, ChannelEndpoint, DomainSpec, Kernel};
+    use std::thread;
+    use std::time::Duration;
+
+    let (to_guest_tx, to_guest_rx) =
+        ChannelEndpoint::os_process_pair(4096, 1024).expect("to_guest pair");
+    let (from_guest_tx, from_guest_rx) =
+        ChannelEndpoint::os_process_pair(4096, 1024).expect("from_guest pair");
+
+    let mut caps = CapTable::default();
+    let h0 = caps.insert(to_guest_rx).expect("h0").raw();
+    let h1 = caps.insert(from_guest_tx).expect("h1").raw();
+
+    // Guest WASM module:
+    //   1. Blocks on `sho.ring_enter(OP_IPC_RECV, handle=h0)` until peer sends a 4-byte token.
+    //   2. Sends 8 back-to-back 900-byte replies on `handle=h1` (4 KiB ring -> triggers
+    //      backpressure + `space_efd` `POLL_ADD` wakeup inside the kernel worker `io_uring`).
+    //   3. Returns the received token as `i32`.
+    let wat = format!(
+        r#"(module
+          (import "sho" "ring_enter" (func $ring_enter (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (func (export "run") (result i32)
+            (local $i i32)
+            ;; SQE at offset 0 (32 bytes): OP_IPC_RECV on handle h0, ptr=256, len=64, ud=1
+            (i32.store16 (i32.const 0) (i32.const {OP_IPC_RECV}))
+            (i32.store16 (i32.const 2) (i32.const 0))
+            (i32.store   (i32.const 4) (i32.const {h0}))
+            (i32.store   (i32.const 8) (i32.const 256))
+            (i32.store   (i32.const 12) (i32.const 64))
+            (i64.store   (i32.const 16) (i64.const 0))
+            (i64.store   (i32.const 24) (i64.const 1))
+            (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 1)))
+
+            ;; Send 8 messages of 900 bytes each from ptr=512 on handle h1.
+            (local.set $i (i32.const 0))
+            (loop $L
+              (i32.store8 (i32.const 512) (local.get $i))
+              (i32.store16 (i32.const 0) (i32.const {OP_IPC_SEND}))
+              (i32.store16 (i32.const 2) (i32.const 0))
+              (i32.store   (i32.const 4) (i32.const {h1}))
+              (i32.store   (i32.const 8) (i32.const 512))
+              (i32.store   (i32.const 12) (i32.const 900))
+              (i64.store   (i32.const 16) (i64.const 0))
+              (i64.store   (i32.const 24) (i64.extend_i32_u (local.get $i)))
+              (drop (call $ring_enter (i32.const 0) (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 1)))
+              (local.set $i (i32.add (local.get $i) (i32.const 1)))
+              (br_if $L (i32.lt_u (local.get $i) (i32.const 8)))
+            )
+            (i32.load (i32.const 256))
+          )
+        )"#
+    );
+    let wasm = wast::parser::parse::<wast::Wat>(
+        &wast::parser::ParseBuffer::new(&wat).expect("parse buffer"),
+    )
+    .expect("parse wat")
+    .encode()
+    .expect("encode wat");
+    let engine = Engine::new();
+    let module = engine.compile(&wasm).expect("compile");
+
+    let kernel = Kernel::new(1);
+    let mut spec = DomainSpec::new(module, "run");
+    spec.caps = caps;
+    let handle = kernel.spawn(spec).expect("spawn");
+
+    let peer = thread::spawn(move || {
+        // Delay so the WASM domain parks inside worker `io_uring` `POLL_ADD` first.
+        thread::sleep(Duration::from_millis(20));
+        to_guest_tx
+            .send_blocking(0x1234_5678u32.to_le_bytes().to_vec())
+            .expect("send token");
+        // Delay slightly before draining so the guest fills the 4 KiB ring and hits backpressure.
+        thread::sleep(Duration::from_millis(20));
+        for i in 0u8..8 {
+            let msg = from_guest_rx.recv_blocking().expect("recv reply");
+            assert_eq!(msg.len(), 900);
+            assert_eq!(msg[0], i);
+        }
+    });
+
+    let outcome = handle.join();
+    peer.join().expect("peer join");
+    let vals = outcome.result.expect("domain ok");
+    assert_eq!(vals, vec![Val::I32(0x1234_5678)]);
+}

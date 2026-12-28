@@ -83,15 +83,20 @@ pub enum CqeResult {
     CancelResult(bool),
 }
 
+/// Distinct `io_uring` `user_data` tag prefix for host `OsProcessChannel` eventfd polls.
+const HOST_OS_IPC_TAG_BASE: u64 = 1u64 << 61;
+
 pub(super) enum HostPendingOp {
     SendChannel {
         user_data: u64,
         endpoint: ChannelEndpoint,
         data: Vec<u8>,
+        os_poll_tag: Option<u64>,
     },
     RecvChannel {
         user_data: u64,
         endpoint: ChannelEndpoint,
+        os_poll_tag: Option<u64>,
     },
     JoinDomain {
         user_data: u64,
@@ -151,6 +156,29 @@ impl CompletionRing {
         self.ring.as_fd()
     }
 
+    fn arm_os_poll(&mut self, endpoint: &ChannelEndpoint, is_send: bool) -> Option<u64> {
+        let os_ch = endpoint.transport().os_channel()?;
+        let efd = if is_send {
+            os_ch.space_eventfd()
+        } else {
+            os_ch.data_eventfd()
+        };
+        let tag = HOST_OS_IPC_TAG_BASE | self.next_timer_seq;
+        self.next_timer_seq = self.next_timer_seq.wrapping_add(1);
+        if self
+            .ring
+            .push_poll_add(efd, libc::POLLIN as u32, tag)
+            .is_err()
+        {
+            let _ = self.ring.submit();
+            self.ring
+                .push_poll_add(efd, libc::POLLIN as u32, tag)
+                .ok()?;
+        }
+        let _ = self.ring.submit();
+        Some(tag)
+    }
+
     pub(super) fn make_wake_fn(&self) -> WakeFn {
         let fd = self.ring.fd_handle();
         Arc::new(move |_| {
@@ -183,11 +211,36 @@ impl CompletionRing {
                         user_data,
                         result: CqeResult::Sent(Ok(())),
                     }),
-                    Err((ChannelError::Full, data)) => {
+                    Err((ChannelError::Full, mut data)) => {
+                        let mut os_poll_tag = None;
+                        if let Some(os_ch) = endpoint.transport().os_channel() {
+                            os_ch.arm_send_wait();
+                            match endpoint.transport().try_send(data, None) {
+                                Ok(()) => {
+                                    self.ready.push_back(Cqe {
+                                        user_data,
+                                        result: CqeResult::Sent(Ok(())),
+                                    });
+                                    return Ok(());
+                                }
+                                Err((ChannelError::Full, ret)) => {
+                                    data = ret;
+                                    os_poll_tag = self.arm_os_poll(&endpoint, true);
+                                }
+                                Err((err, _)) => {
+                                    self.ready.push_back(Cqe {
+                                        user_data,
+                                        result: CqeResult::Sent(Err(err)),
+                                    });
+                                    return Ok(());
+                                }
+                            }
+                        }
                         self.pending.push(HostPendingOp::SendChannel {
                             user_data,
                             endpoint,
                             data,
+                            os_poll_tag,
                         });
                     }
                     Err((err, _)) => self.ready.push_back(Cqe {
@@ -215,9 +268,33 @@ impl CompletionRing {
                         result: CqeResult::Received(Ok(msg)),
                     }),
                     Err(ChannelError::Empty) => {
+                        let mut os_poll_tag = None;
+                        if let Some(os_ch) = endpoint.transport().os_channel() {
+                            os_ch.arm_recv_wait();
+                            match endpoint.transport().try_recv(None) {
+                                Ok(msg) => {
+                                    self.ready.push_back(Cqe {
+                                        user_data,
+                                        result: CqeResult::Received(Ok(msg)),
+                                    });
+                                    return Ok(());
+                                }
+                                Err(ChannelError::Empty) => {
+                                    os_poll_tag = self.arm_os_poll(&endpoint, false);
+                                }
+                                Err(err) => {
+                                    self.ready.push_back(Cqe {
+                                        user_data,
+                                        result: CqeResult::Received(Err(err)),
+                                    });
+                                    return Ok(());
+                                }
+                            }
+                        }
                         self.pending.push(HostPendingOp::RecvChannel {
                             user_data,
                             endpoint,
+                            os_poll_tag,
                         });
                     }
                     Err(err) => self.ready.push_back(Cqe {
@@ -295,8 +372,21 @@ impl CompletionRing {
                 {
                     let op = self.pending.remove(pos);
                     match op {
-                        HostPendingOp::SendChannel { endpoint, .. }
-                        | HostPendingOp::RecvChannel { endpoint, .. } => {
+                        HostPendingOp::SendChannel {
+                            endpoint,
+                            os_poll_tag,
+                            ..
+                        }
+                        | HostPendingOp::RecvChannel {
+                            endpoint,
+                            os_poll_tag,
+                            ..
+                        } => {
+                            if let Some(tag) = os_poll_tag
+                                && self.ring.push_async_cancel(tag, HOST_CANCEL_TAG).is_ok()
+                            {
+                                let _ = self.ring.submit();
+                            }
                             let ch = endpoint.transport();
                             let still_shared = self.pending.iter().any(|other| match other {
                                 HostPendingOp::SendChannel { endpoint: ep, .. }
@@ -348,9 +438,12 @@ impl CompletionRing {
         //    then drain Linux `io_uring` CQEs.
         let _ = self.ring.flush_deferred();
         let mut fired_timers = Vec::new();
+        let mut fired_os_polls = Vec::new();
         self.ring.drain_cqes(|cqe| {
             if cqe.user_data >= HOST_TIMER_TAG_BASE && cqe.res != -libc::ECANCELED {
                 fired_timers.push(cqe.user_data);
+            } else if cqe.user_data >= HOST_OS_IPC_TAG_BASE && cqe.user_data < HOST_TIMER_TAG_BASE {
+                fired_os_polls.push(cqe.user_data);
             }
         });
 
@@ -364,7 +457,16 @@ impl CompletionRing {
                     user_data,
                     endpoint,
                     data,
+                    mut os_poll_tag,
                 } => {
+                    if let Some(tag) = os_poll_tag
+                        && fired_os_polls.contains(&tag)
+                    {
+                        if let Some(os_ch) = endpoint.transport().os_channel() {
+                            os_ch.drain_space_efd();
+                        }
+                        os_poll_tag = None;
+                    }
                     match endpoint
                         .transport()
                         .try_send(data, Some((self.waiter_id, Arc::clone(&wake))))
@@ -373,11 +475,37 @@ impl CompletionRing {
                             user_data,
                             result: CqeResult::Sent(Ok(())),
                         }),
-                        Err((ChannelError::Full, data)) => {
+                        Err((ChannelError::Full, mut data)) => {
+                            if os_poll_tag.is_none()
+                                && let Some(os_ch) = endpoint.transport().os_channel()
+                            {
+                                os_ch.arm_send_wait();
+                                match endpoint.transport().try_send(data, None) {
+                                    Ok(()) => {
+                                        self.ready.push_back(Cqe {
+                                            user_data,
+                                            result: CqeResult::Sent(Ok(())),
+                                        });
+                                        continue;
+                                    }
+                                    Err((ChannelError::Full, ret)) => {
+                                        data = ret;
+                                        os_poll_tag = self.arm_os_poll(&endpoint, true);
+                                    }
+                                    Err((err, _)) => {
+                                        self.ready.push_back(Cqe {
+                                            user_data,
+                                            result: CqeResult::Sent(Err(err)),
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
                             still_pending.push(HostPendingOp::SendChannel {
                                 user_data,
                                 endpoint,
                                 data,
+                                os_poll_tag,
                             });
                         }
                         Err((err, _)) => self.ready.push_back(Cqe {
@@ -389,7 +517,16 @@ impl CompletionRing {
                 HostPendingOp::RecvChannel {
                     user_data,
                     endpoint,
+                    mut os_poll_tag,
                 } => {
+                    if let Some(tag) = os_poll_tag
+                        && fired_os_polls.contains(&tag)
+                    {
+                        if let Some(os_ch) = endpoint.transport().os_channel() {
+                            os_ch.drain_data_efd();
+                        }
+                        os_poll_tag = None;
+                    }
                     match endpoint
                         .transport()
                         .try_recv(Some((self.waiter_id, Arc::clone(&wake))))
@@ -399,9 +536,34 @@ impl CompletionRing {
                             result: CqeResult::Received(Ok(msg)),
                         }),
                         Err(ChannelError::Empty) => {
+                            if os_poll_tag.is_none()
+                                && let Some(os_ch) = endpoint.transport().os_channel()
+                            {
+                                os_ch.arm_recv_wait();
+                                match endpoint.transport().try_recv(None) {
+                                    Ok(msg) => {
+                                        self.ready.push_back(Cqe {
+                                            user_data,
+                                            result: CqeResult::Received(Ok(msg)),
+                                        });
+                                        continue;
+                                    }
+                                    Err(ChannelError::Empty) => {
+                                        os_poll_tag = self.arm_os_poll(&endpoint, false);
+                                    }
+                                    Err(err) => {
+                                        self.ready.push_back(Cqe {
+                                            user_data,
+                                            result: CqeResult::Received(Err(err)),
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
                             still_pending.push(HostPendingOp::RecvChannel {
                                 user_data,
                                 endpoint,
+                                os_poll_tag,
                             });
                         }
                         Err(err) => self.ready.push_back(Cqe {

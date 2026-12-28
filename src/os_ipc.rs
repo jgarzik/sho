@@ -19,7 +19,7 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::ipc::{
@@ -83,6 +83,8 @@ pub struct OsProcessChannel {
     capacity: usize,
     mask: usize,
     max_msg_bytes: usize,
+    open_senders: AtomicUsize,
+    open_receivers: AtomicUsize,
 }
 
 // SAFETY: `OsProcessChannel` accesses shared ring memory solely through atomic
@@ -149,6 +151,8 @@ impl OsProcessChannel {
             capacity: cap,
             mask: cap - 1,
             max_msg_bytes: max_msg,
+            open_senders: AtomicUsize::new(0),
+            open_receivers: AtomicUsize::new(0),
         })
     }
 
@@ -215,6 +219,8 @@ impl OsProcessChannel {
             capacity: expected_cap,
             mask: expected_cap - 1,
             max_msg_bytes: hdr_max_msg,
+            open_senders: AtomicUsize::new(0),
+            open_receivers: AtomicUsize::new(0),
         })
     }
 
@@ -321,6 +327,33 @@ impl OsProcessChannel {
     #[inline]
     pub fn drain_space_efd(&self) {
         drain_eventfd(self.space_efd.as_raw_fd());
+    }
+
+    /// Increments local handle reference counts for `rights` when wrapping or
+    /// cloning a [`ChannelEndpoint`].
+    pub(crate) fn add_endpoint_counts(&self, rights: Rights) {
+        if rights.contains(Rights::SEND) {
+            self.open_senders.fetch_add(1, Ordering::AcqRel);
+        }
+        if rights.contains(Rights::RECV) {
+            self.open_receivers.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Decrements local sender endpoint refcount and closes the shared channel's
+    /// sender side once the last local sender handle closes.
+    pub(crate) fn close_sender_endpoint(&self) {
+        if self.open_senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.close_sender();
+        }
+    }
+
+    /// Decrements local receiver endpoint refcount and closes the shared channel's
+    /// receiver side once the last local receiver handle closes.
+    pub(crate) fn close_receiver_endpoint(&self) {
+        if self.open_receivers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.close_receiver();
+        }
     }
 
     /// Marks the sender side closed and wakes any waiting consumer.
@@ -870,21 +903,14 @@ impl ChannelEndpoint {
         max_msg_bytes: usize,
     ) -> io::Result<(Self, Self)> {
         let ch = Arc::new(OsProcessChannel::create(capacity_bytes, max_msg_bytes)?);
-        let tx = Self {
-            transport: ChannelTransport::OsProcess(Arc::clone(&ch)),
-            rights: Rights::SEND,
-            closed: false,
-        };
-        let rx = Self {
-            transport: ChannelTransport::OsProcess(ch),
-            rights: Rights::RECV,
-            closed: false,
-        };
+        let tx = Self::from_os_channel(Arc::clone(&ch), Rights::SEND);
+        let rx = Self::from_os_channel(ch, Rights::RECV);
         Ok((tx, rx))
     }
 
     /// Wraps a transferred [`OsProcessChannel`] with directional `rights`.
     pub fn from_os_channel(ch: Arc<OsProcessChannel>, rights: Rights) -> Self {
+        ch.add_endpoint_counts(rights);
         Self {
             transport: ChannelTransport::OsProcess(ch),
             rights,

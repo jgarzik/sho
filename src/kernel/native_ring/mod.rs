@@ -147,6 +147,10 @@ pub(super) enum NativePendingIoKind {
     Close {
         _fd_guard: FdQuotaGuard,
     },
+    OsChannelWake {
+        channel: Arc<crate::os_ipc::OsProcessChannel>,
+        is_send: bool,
+    },
 }
 
 pub(super) struct NativePendingIo {
@@ -617,7 +621,30 @@ impl NativeRing {
         let payload = slice.to_vec();
         match ch.try_send(payload, Some((self.waiter_id, Arc::clone(&self.wake_fn)))) {
             Ok(()) => self.ready.push_back(GuestCqe::ok(sqe.user_data, 0)),
-            Err((ChannelError::Full, returned)) => {
+            Err((ChannelError::Full, mut returned)) => {
+                if let Some(os_ch) = ch.os_channel() {
+                    os_ch.arm_send_wait();
+                    match ch.try_send(returned, None) {
+                        Ok(()) => {
+                            self.ready.push_back(GuestCqe::ok(sqe.user_data, 0));
+                            return;
+                        }
+                        Err((ChannelError::Full, ret)) => {
+                            returned = ret;
+                            self.arm_os_ipc_poll(Arc::clone(os_ch), true);
+                        }
+                        Err((ChannelError::MessageTooLarge, _)) => {
+                            self.ready
+                                .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+                            return;
+                        }
+                        Err(_) => {
+                            self.ready
+                                .push_back(GuestCqe::err(sqe.user_data, RING_ECLOSED));
+                            return;
+                        }
+                    }
+                }
                 self.pending_ipc.push(NativePendingIpc::Send {
                     user_data: sqe.user_data,
                     channel: ch,
@@ -676,6 +703,46 @@ impl NativeRing {
                 ));
             }
             Err(ChannelError::Empty | ChannelError::Full) => {
+                if let Some(os_ch) = ch.os_channel() {
+                    os_ch.arm_recv_wait();
+                    match ch.try_recv_bounded(cap, None) {
+                        Ok(msg) => {
+                            if let Some(dst) = read_native_slice_mut(sqe.ptr, msg.len()) {
+                                dst.copy_from_slice(&msg);
+                                self.ready.push_back(GuestCqe::new(
+                                    sqe.user_data,
+                                    msg.len() as i32,
+                                    0,
+                                ));
+                            } else {
+                                self.ready
+                                    .push_back(GuestCqe::err(sqe.user_data, RING_EFAULT));
+                            }
+                            return;
+                        }
+                        Err(ChannelError::BufferTooSmall(needed)) => {
+                            self.ready.push_back(GuestCqe::new(
+                                sqe.user_data,
+                                RING_EBUFFER_TOO_SMALL,
+                                needed as u32,
+                            ));
+                            return;
+                        }
+                        Err(ChannelError::Empty | ChannelError::Full) => {
+                            self.arm_os_ipc_poll(Arc::clone(os_ch), false);
+                        }
+                        Err(ChannelError::Closed) => {
+                            self.ready
+                                .push_back(GuestCqe::err(sqe.user_data, RING_ECLOSED));
+                            return;
+                        }
+                        Err(ChannelError::MessageTooLarge) => {
+                            self.ready
+                                .push_back(GuestCqe::err(sqe.user_data, RING_ELIMIT));
+                            return;
+                        }
+                    }
+                }
                 self.pending_ipc.push(NativePendingIpc::Recv {
                     user_data: sqe.user_data,
                     channel: ch,
@@ -732,7 +799,53 @@ impl NativeRing {
         }
     }
 
+    fn arm_os_ipc_poll(&mut self, channel: Arc<crate::os_ipc::OsProcessChannel>, is_send: bool) {
+        let already_armed = self.pending_io.values().any(|op| {
+            matches!(
+                &op.kind,
+                NativePendingIoKind::OsChannelWake { channel: c, is_send: s }
+                    if *s == is_send && Arc::ptr_eq(c, &channel)
+            )
+        });
+        if already_armed {
+            return;
+        }
+        let efd = if is_send {
+            channel.space_eventfd()
+        } else {
+            channel.data_eventfd()
+        };
+        let io_id = self.alloc_io_id();
+        if self
+            .ring
+            .push_poll_add(efd, libc::POLLIN as u32, io_id)
+            .is_err()
+        {
+            let _ = self.ring.submit();
+            if self
+                .ring
+                .push_poll_add(efd, libc::POLLIN as u32, io_id)
+                .is_err()
+            {
+                return;
+            }
+        }
+        self.pending_io.insert(
+            io_id,
+            NativePendingIo {
+                user_data: 0,
+                target_handle: None,
+                uses_caller_dma: false,
+                is_net_send: false,
+                is_net_recv: false,
+                cancelled: false,
+                kind: NativePendingIoKind::OsChannelWake { channel, is_send },
+            },
+        );
+    }
+
     fn poll_pending_ipc(&mut self) {
+        let mut to_arm: Vec<(Arc<crate::os_ipc::OsProcessChannel>, bool)> = Vec::new();
         let mut i = 0;
         while i < self.pending_ipc.len() {
             let done = match &mut self.pending_ipc[i] {
@@ -748,9 +861,35 @@ impl NativeRing {
                             self.ready.push_back(GuestCqe::ok(*user_data, 0));
                             true
                         }
-                        Err((ChannelError::Full, ret)) => {
-                            *payload = ret;
-                            false
+                        Err((ChannelError::Full, mut ret)) => {
+                            if let Some(os_ch) = channel.os_channel() {
+                                os_ch.arm_send_wait();
+                                match channel.try_send(ret, None) {
+                                    Ok(()) => {
+                                        self.ready.push_back(GuestCqe::ok(*user_data, 0));
+                                        true
+                                    }
+                                    Err((ChannelError::Full, r2)) => {
+                                        ret = r2;
+                                        *payload = ret;
+                                        to_arm.push((Arc::clone(os_ch), true));
+                                        false
+                                    }
+                                    Err((ChannelError::MessageTooLarge, _)) => {
+                                        self.ready
+                                            .push_back(GuestCqe::err(*user_data, RING_ELIMIT));
+                                        true
+                                    }
+                                    Err(_) => {
+                                        self.ready
+                                            .push_back(GuestCqe::err(*user_data, RING_ECLOSED));
+                                        true
+                                    }
+                                }
+                            } else {
+                                *payload = ret;
+                                false
+                            }
                         }
                         Err((ChannelError::MessageTooLarge, _)) => {
                             self.ready.push_back(GuestCqe::err(*user_data, RING_ELIMIT));
@@ -794,7 +933,50 @@ impl NativeRing {
                         ));
                         true
                     }
-                    Err(ChannelError::Empty | ChannelError::Full) => false,
+                    Err(ChannelError::Empty | ChannelError::Full) => {
+                        if let Some(os_ch) = channel.os_channel() {
+                            os_ch.arm_recv_wait();
+                            match channel.try_recv_bounded(*cap, None) {
+                                Ok(msg) => {
+                                    if let Some(dst) = read_native_slice_mut(*dst_ptr, msg.len()) {
+                                        dst.copy_from_slice(&msg);
+                                        self.ready.push_back(GuestCqe::new(
+                                            *user_data,
+                                            msg.len() as i32,
+                                            0,
+                                        ));
+                                    } else {
+                                        self.ready
+                                            .push_back(GuestCqe::err(*user_data, RING_EFAULT));
+                                    }
+                                    true
+                                }
+                                Err(ChannelError::BufferTooSmall(needed)) => {
+                                    self.ready.push_back(GuestCqe::new(
+                                        *user_data,
+                                        RING_EBUFFER_TOO_SMALL,
+                                        needed as u32,
+                                    ));
+                                    true
+                                }
+                                Err(ChannelError::Empty | ChannelError::Full) => {
+                                    to_arm.push((Arc::clone(os_ch), false));
+                                    false
+                                }
+                                Err(ChannelError::Closed) => {
+                                    self.ready
+                                        .push_back(GuestCqe::err(*user_data, RING_ECLOSED));
+                                    true
+                                }
+                                Err(ChannelError::MessageTooLarge) => {
+                                    self.ready.push_back(GuestCqe::err(*user_data, RING_ELIMIT));
+                                    true
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    }
                     Err(ChannelError::Closed) => {
                         self.ready
                             .push_back(GuestCqe::err(*user_data, RING_ECLOSED));
@@ -811,6 +993,9 @@ impl NativeRing {
             } else {
                 i += 1;
             }
+        }
+        for (ch, is_send) in to_arm {
+            self.arm_os_ipc_poll(ch, is_send);
         }
     }
 
@@ -1031,6 +1216,14 @@ impl NativeRing {
                 } else {
                     GuestCqe::ok(ud, 0)
                 }
+            }
+            NativePendingIoKind::OsChannelWake { channel, is_send } => {
+                if *is_send {
+                    channel.drain_space_efd();
+                } else {
+                    channel.drain_data_efd();
+                }
+                return;
             }
             NativePendingIoKind::Poll { .. } => {
                 if cqe.res < 0 {
