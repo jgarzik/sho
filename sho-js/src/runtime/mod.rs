@@ -529,6 +529,20 @@ pub struct Runtime {
     pub(crate) vm_stack: Vec<JsValue>,
     /// Active Tier-0 bytecode modules on the call stack (roots `const_strings`).
     pub(crate) vm_active_modules: Vec<std::rc::Rc<crate::vm::BytecodeModule>>,
+    /// Lazily allocated 256-slot direct-mapped cache of pure single-entry Tier-0
+    /// `eval` bytecode modules (zero-allocation hit path; cleared on major GC).
+    pub(crate) eval_cache: Vec<Option<EvalCacheEntry>>,
+}
+
+/// Cached direct-`eval` Tier-0 bytecode entry keyed by exact source, strictness,
+/// `new.target` allowance, and enclosing lexical `JsEnv` binding layout.
+pub(crate) struct EvalCacheEntry {
+    pub(crate) src: String,
+    pub(crate) strict: bool,
+    pub(crate) allow_new_target: bool,
+    /// Inner-to-outer lexical frame binding names `(sym, is_const)` matching `cur_env`.
+    pub(crate) env_frames: Vec<Vec<(SymId, bool)>>,
+    pub(crate) module: std::rc::Rc<crate::vm::BytecodeModule>,
 }
 
 impl Drop for Runtime {
@@ -1035,6 +1049,7 @@ impl Runtime {
             code_cache: None,
             vm_stack: Vec::new(),
             vm_active_modules: Vec::new(),
+            eval_cache: Vec::new(),
         };
         rt.define_own_data_property(
             rt.intrinsics.string_proto,

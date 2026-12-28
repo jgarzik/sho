@@ -658,11 +658,64 @@ pub fn eval_direct_source(
         })
         .unwrap_or_default();
 
-    let script_id = reserve_script_id(rt);
-    let lazy_cfg = rt.lazy_parse_config;
     let can_tier0 = mod_ctx.import_names.is_empty()
         && mod_ctx.import_ns_names.is_empty()
         && mod_ctx.module_meta.is_none();
+
+    // Direct-mapped 1024-slot Tier-0 eval bytecode cache (zero-allocation hit path).
+    const EVAL_CACHE_SLOTS: usize = 1024;
+    const EVAL_CACHE_MAX_SRC: usize = 256;
+    let cache_slot = if can_tier0 && src.len() <= EVAL_CACHE_MAX_SRC {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in src.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= u64::from(caller_strict) | (u64::from(allow_new_target) << 1);
+        let mut ec = cur_env;
+        while let Some(er) = ec {
+            let env = rt.heap.get_env(er);
+            h ^= (env.names.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for &(sym, is_c) in &env.names {
+                h ^= u64::from(sym.0) ^ (u64::from(is_c) << 31);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            ec = env.parent;
+        }
+        let slot = (h as usize) & (EVAL_CACHE_SLOTS - 1);
+        if let Some(Some(entry)) = rt.eval_cache.get(slot)
+            && entry.strict == caller_strict
+            && entry.allow_new_target == allow_new_target
+            && entry.src == src
+        {
+            let mut env_ok = true;
+            let mut ec = cur_env;
+            let mut depth = 0usize;
+            while let Some(er) = ec {
+                let env = rt.heap.get_env(er);
+                if entry
+                    .env_frames
+                    .get(depth)
+                    .is_none_or(|f| f.as_slice() != env.names.as_slice())
+                {
+                    env_ok = false;
+                    break;
+                }
+                depth += 1;
+                ec = env.parent;
+            }
+            if env_ok && depth == entry.env_frames.len() {
+                let module = entry.module.clone();
+                return crate::vm::exec_cached_direct_tier0(rt, &module, cur_env, this_val);
+            }
+        }
+        Some(slot)
+    } else {
+        None
+    };
+
+    let script_id = reserve_script_id(rt);
+    let lazy_cfg = rt.lazy_parse_config;
     enum DirectPlan {
         Tier0(crate::vm::CompiledBytecode),
         Wasm(Box<CompiledProgram>),
@@ -702,6 +755,29 @@ pub fn eval_direct_source(
     })();
     let compiled = match plan {
         Ok(DirectPlan::Tier0(bc)) => {
+            if let Some(slot) = cache_slot
+                && bc.lazy_entries.is_empty()
+                && bc.module.funcs.len() == 1
+                && bc.module.lazy_descs.is_empty()
+            {
+                if rt.eval_cache.len() < EVAL_CACHE_SLOTS {
+                    rt.eval_cache.resize_with(EVAL_CACHE_SLOTS, || None);
+                }
+                let mut env_frames = Vec::new();
+                let mut ec = cur_env;
+                while let Some(er) = ec {
+                    let env = rt.heap.get_env(er);
+                    env_frames.push(env.names.clone());
+                    ec = env.parent;
+                }
+                rt.eval_cache[slot] = Some(crate::runtime::EvalCacheEntry {
+                    src: src.to_owned(),
+                    strict: caller_strict,
+                    allow_new_target,
+                    env_frames,
+                    module: bc.module.clone(),
+                });
+            }
             return crate::vm::run_direct_tier0(rt, script_id, src, bc, cur_env, this_val);
         }
         Ok(DirectPlan::Wasm(c)) => *c,
