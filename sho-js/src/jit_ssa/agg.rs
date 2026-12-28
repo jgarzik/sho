@@ -58,6 +58,9 @@ pub struct LiteralShapeInfo {
 /// Tier-2 JS-SSA compilation.
 #[derive(Clone, Debug, Default)]
 pub struct LiteralShapeCatalog {
+    /// `Runtime::proto_epoch` when this catalog was snapshotted (guards
+    /// `StoreObjPropTransition` against later `Object.prototype` setters).
+    pub proto_epoch: u32,
     /// Exact ordered literal keys -> pre-built `ShapeId`.
     pub literal_shapes: HashMap<Vec<String>, LiteralShapeInfo>,
     /// `ShapeId` -> map of `prop_name -> (slot, is_inline, writable)`.
@@ -130,7 +133,7 @@ pub(crate) fn collect_literal_shapes_in_func(
     out_trans: &mut Vec<(Vec<String>, String)>,
 ) {
     let mut var_lits: HashMap<String, Vec<String>> = HashMap::default();
-    let mut stmt_stack: Vec<&Stmt> = func.body.iter().collect();
+    let mut stmt_stack: Vec<&Stmt> = func.body.iter().rev().collect();
     let mut expr_stack: Vec<&Expr> = Vec::new();
 
     while let Some(s) = stmt_stack.pop() {
@@ -275,7 +278,10 @@ impl Runtime {
         for ast in asts {
             collect_literal_shapes_in_func(ast, &mut lits, &mut trans);
         }
-        let mut cat = LiteralShapeCatalog::default();
+        let mut cat = LiteralShapeCatalog {
+            proto_epoch: self.proto_epoch,
+            ..LiteralShapeCatalog::default()
+        };
         if lits.is_empty() && trans.is_empty() {
             return cat;
         }
@@ -315,6 +321,23 @@ impl Runtime {
         }
 
         for (base_keys, added) in trans {
+            // Skip transition if `added` already exists on `Object.prototype`
+            // (could be a setter or non-writable property per ECMA-262 Put).
+            let added_sym = self.interner.intern(&added);
+            let mut on_proto = false;
+            let mut cur = Some(self.intrinsics.object_proto);
+            for _ in 0..16 {
+                let Some(pr) = cur else { break };
+                let pobj = self.heap.get_object(pr);
+                if pobj.lookup_prop(&self.shapes, added_sym).is_some() {
+                    on_proto = true;
+                    break;
+                }
+                cur = pobj.proto();
+            }
+            if on_proto {
+                continue;
+            }
             let from_sid = register_shape(self, &base_keys);
             let mut next_keys = base_keys.clone();
             next_keys.push(added.clone());
@@ -872,14 +895,16 @@ pub(crate) fn emit_array_push(
     fb.block_params(merge_bb)[0]
 }
 
-/// Emits `SsaOp::StoreObjPropTransition`: inline fast path when
-/// `to_is_inline` (`slot < INLINE_PROP_SLOTS`), else calls `tramp_obj_trans`.
+/// Emits `SsaOp::StoreObjPropTransition`: verifies `obj.shape == from_shape`
+/// (deopting on mismatch), then runs inline fast path when `to_is_inline`
+/// (`slot < INLINE_PROP_SLOTS`), else calls `tramp_obj_trans`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_store_obj_prop_transition(
     fb: &mut FunctionBuilder<'_>,
     rt_ptr: Value,
     obj_ref: Value,
     obj_ptr: Value,
+    from_shape: ShapeId,
     to_shape: ShapeId,
     slot: u16,
     to_is_inline: bool,
@@ -889,7 +914,18 @@ pub(crate) fn emit_store_obj_prop_transition(
     prop_flags: MemFlagsData,
     tramp_obj_trans: FuncRef,
     tramp_barrier: FuncRef,
+    deopt_bb: Block,
 ) {
+    let got_shape = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_SHAPE as i32);
+    let shape_ok = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, got_shape, i64::from(from_shape.0));
+    let ok_bb = fb.create_block();
+    fb.ins().brif(shape_ok, ok_bb, &[], deopt_bb, &[]);
+    fb.switch_to_block(ok_bb);
+
     if to_is_inline && usize::from(slot) < INLINE_PROP_SLOTS {
         let inline_off = OBJ_OFF_SLOTS_INLINE as i32 + i32::from(slot) * 8;
         fb.ins().store(prop_flags, val, obj_ptr, inline_off);

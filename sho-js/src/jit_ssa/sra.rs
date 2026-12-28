@@ -148,25 +148,34 @@ pub fn opt_sra(func: &mut SsaFunc) {
     }
 
     // 4. Step B: Compute full `deopt_escaped` set (including all currently live
-    //    `DeoptSnapshot` locals) and remaining `LoadObjProp` targets.
-    let mut live_deopts: HashSet<u32> = HashSet::default();
+    //    `DeoptSnapshot` locals, excluding `StoreObjPropTransition` deopts on
+    //    allocations that are themselves dead and will be removed together with
+    //    the transition) and remaining `LoadObjProp` targets.
     let mut has_remaining_load: HashSet<ValId> = HashSet::default();
+    let mut non_trans_deopts: HashSet<u32> = HashSet::default();
+    let mut trans_deopts: Vec<(ValId, u32)> = Vec::new();
     for b in &func.blocks {
         for inst in &b.insts {
-            if let Some(d) = inst_deopt_id(&inst.op) {
-                live_deopts.insert(d.0);
-            }
             if let SsaOp::LoadObjProp { obj_ref, .. } = inst.op
                 && let Some(&a) = alias_to_alloc.get(&obj_ref)
             {
                 has_remaining_load.insert(a);
+            }
+            if let SsaOp::StoreObjPropTransition { obj_ref, deopt, .. } = inst.op {
+                if let Some(&a) = alias_to_alloc.get(&obj_ref) {
+                    trans_deopts.push((a, deopt.0));
+                } else {
+                    non_trans_deopts.insert(deopt.0);
+                }
+            } else if let Some(d) = inst_deopt_id(&inst.op) {
+                non_trans_deopts.insert(d.0);
             }
         }
     }
 
     let mut deopt_escaped = runtime_escaped;
     for d in &func.deopts {
-        if live_deopts.contains(&d.id.0) {
+        if non_trans_deopts.contains(&d.id.0) {
             for &(_, v) in &d.locals {
                 if let Some(&a) = alias_to_alloc.get(&v) {
                     deopt_escaped.insert(a);
@@ -175,6 +184,30 @@ pub fn opt_sra(func: &mut SsaFunc) {
         }
     }
     propagate_escape(&mut deopt_escaped, &ref_edges);
+
+    // Fixpoint: if a `StoreObjPropTransition`'s target `a` escapes or still has
+    // a remaining load, that transition stays alive, so its deopt locals escape.
+    loop {
+        let mut added = false;
+        for &(target_a, did) in &trans_deopts {
+            if (deopt_escaped.contains(&target_a) || has_remaining_load.contains(&target_a))
+                && non_trans_deopts.insert(did)
+                && let Some(d) = func.deopts.get(did as usize)
+            {
+                for &(_, v) in &d.locals {
+                    if let Some(&a) = alias_to_alloc.get(&v)
+                        && deopt_escaped.insert(a)
+                    {
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        propagate_escape(&mut deopt_escaped, &ref_edges);
+    }
 
     let dead_allocs: HashSet<ValId> = alloc_slots
         .keys()
@@ -304,7 +337,8 @@ fn remap_op_deopt(op: &mut SsaOp, map: &HashMap<DeoptId, DeoptId>) {
         | SsaOp::LoadGlobalSlot { deopt, .. }
         | SsaOp::LoadGlobalLex { deopt, .. }
         | SsaOp::LoadEnvSlot { deopt, .. }
-        | SsaOp::StoreEnvSlot { deopt, .. } => remap(deopt),
+        | SsaOp::StoreEnvSlot { deopt, .. }
+        | SsaOp::StoreObjPropTransition { deopt, .. } => remap(deopt),
         _ => {}
     }
 }

@@ -1282,13 +1282,14 @@ fn build_ssa_fast_body(
                     fb.ins().iconst(I8, 1)
                 }
                 SsaOp::GuardFastArrayValid { deopt } => {
-                    let flag = fb.ins().uload8(
-                        I32,
-                        flags.rt_vmctx,
-                        rt_ptr,
-                        RT_OFF_FAST_ARRAY_PROTO as i32,
+                    let flag =
+                        fb.ins()
+                            .load(I32, flags.rt_vmctx, rt_ptr, RT_OFF_FAST_ARRAY_PROTO as i32);
+                    let ok = fb.ins().icmp_imm_s(
+                        IntCC::NotEqual,
+                        flag,
+                        i64::from(crate::gc::FAST_BUILTIN_INVALID as i32),
                     );
-                    let ok = fb.ins().icmp_imm_s(IntCC::NotEqual, flag, 0);
                     let ok_bb = fb.create_block();
                     let dbb = make_deopt_block(&mut fb, *deopt, &vals);
                     fb.ins().brif(ok, ok_bb, &[], dbb, &[]);
@@ -1479,19 +1480,23 @@ fn build_ssa_fast_body(
                 }
                 SsaOp::StoreObjPropTransition {
                     obj_ref,
+                    from_shape,
                     to_shape,
                     slot,
                     is_inline,
                     val,
+                    deopt,
                     ..
                 } => {
                     let obj_ptr = emit_obj_ptr(&mut fb, rt_ptr, vals[obj_ref], flags.rt_vmctx);
                     let pmf = flags.obj_prop(&mut fb, *slot);
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
                     agg::emit_store_obj_prop_transition(
                         &mut fb,
                         rt_ptr,
                         vals[obj_ref],
                         obj_ptr,
+                        *from_shape,
                         *to_shape,
                         *slot,
                         *is_inline,
@@ -1501,6 +1506,7 @@ fn build_ssa_fast_body(
                         pmf,
                         tramp_obj_trans,
                         tramp_barrier,
+                        dbb,
                     );
                     fb.ins().iconst(I8, 1)
                 }

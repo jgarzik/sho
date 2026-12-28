@@ -8,9 +8,11 @@ use crate::gc::{ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32};
 use crate::jit_ssa::agg::{PolyPropKind, extract_plain_obj_keys};
 use crate::jit_ssa::ast_scan::{
     arr_elem_ssa_type, ast_contains_this, collect_var_decls, count_ast_nodes, is_ssa_eligible,
-    unify_ssa_types,
+    ta_elem_ssa_type, unify_ssa_types,
 };
-use crate::jit_ssa::build::{Builder, CalleeTarget, InlineFrame, VarBinding};
+use crate::jit_ssa::build::{
+    Builder, CalleeTarget, EvalMemberProp, InlineFrame, MonoPropHint, VarBinding,
+};
 use crate::jit_ssa::ir::{SsaOp, SsaTerm, SsaType};
 use crate::value::{JsValue, ShapeId};
 
@@ -20,6 +22,129 @@ const MAX_INLINE_NODES: usize = 200;
 const MAX_INLINE_DEPTH: usize = 4;
 
 impl<'a> Builder<'a> {
+    /// Clears cached heap layout facts (`ta_kind`, `arr_elem_kind`, `obj_shape`,
+    /// `guarded_ref`, `elem_obj_shape`, `hint_shape`) on every live binding
+    /// after an arbitrary JS call (`HeapAny`).
+    pub(super) fn invalidate_heap_facts(&mut self) {
+        let clear = |b: &mut VarBinding| {
+            b.ta_kind = None;
+            b.arr_elem_kind = None;
+            b.obj_shape = None;
+            b.guarded_ref = None;
+            b.elem_obj_shape = None;
+            b.hint_shape = None;
+        };
+        for b in self.vars.values_mut() {
+            clear(b);
+        }
+        if let Some(tb) = &mut self.this_binding {
+            clear(tb);
+        }
+        for frame in &mut self.inline_stack {
+            for b in frame.saved_vars.values_mut() {
+                clear(b);
+            }
+            if let Some(tb) = &mut frame.saved_this {
+                clear(tb);
+            }
+        }
+    }
+
+    pub(super) fn merge_branch_heap_facts(
+        vars: &mut crate::fxhash::FxHashMap<String, VarBinding>,
+        then_live: bool,
+        then_vars: &crate::fxhash::FxHashMap<String, VarBinding>,
+        else_live: bool,
+        else_vars: &crate::fxhash::FxHashMap<String, VarBinding>,
+    ) {
+        for (name, b) in vars.iter_mut() {
+            match (
+                then_live.then(|| then_vars.get(name)).flatten(),
+                else_live.then(|| else_vars.get(name)).flatten(),
+            ) {
+                (Some(tb), Some(eb)) => {
+                    b.ta_kind = (tb.ta_kind == eb.ta_kind).then_some(tb.ta_kind).flatten();
+                    b.arr_elem_kind = (tb.arr_elem_kind == eb.arr_elem_kind)
+                        .then_some(tb.arr_elem_kind)
+                        .flatten();
+                    b.obj_shape = (tb.obj_shape == eb.obj_shape)
+                        .then_some(tb.obj_shape)
+                        .flatten();
+                    b.guarded_ref = (tb.guarded_ref == eb.guarded_ref
+                        && (b.ta_kind.is_some()
+                            || b.arr_elem_kind.is_some()
+                            || b.obj_shape.is_some()))
+                    .then_some(tb.guarded_ref)
+                    .flatten();
+                    b.elem_obj_shape = (tb.elem_obj_shape == eb.elem_obj_shape)
+                        .then_some(tb.elem_obj_shape)
+                        .flatten();
+                    b.hint_shape = (tb.hint_shape == eb.hint_shape)
+                        .then_some(tb.hint_shape)
+                        .flatten();
+                }
+                (Some(ob), None) | (None, Some(ob)) => {
+                    b.ta_kind = ob.ta_kind;
+                    b.arr_elem_kind = ob.arr_elem_kind;
+                    b.obj_shape = ob.obj_shape;
+                    b.guarded_ref = ob.guarded_ref;
+                    b.elem_obj_shape = ob.elem_obj_shape;
+                    b.hint_shape = ob.hint_shape;
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    pub(super) fn intersect_loop_heap_facts(
+        snap_vars: &mut crate::fxhash::FxHashMap<String, VarBinding>,
+        loop_vars: &[String],
+        snapshots: &[crate::fxhash::FxHashMap<String, VarBinding>],
+    ) -> bool {
+        let mut changed = false;
+        for (name, sb) in snap_vars.iter_mut() {
+            if loop_vars.iter().any(|lv| lv == name) {
+                continue;
+            }
+            for snap in snapshots {
+                let Some(ob) = snap.get(name) else { continue };
+                if sb.ta_kind != ob.ta_kind && sb.ta_kind.is_some() {
+                    sb.ta_kind = None;
+                    changed = true;
+                }
+                if sb.arr_elem_kind != ob.arr_elem_kind && sb.arr_elem_kind.is_some() {
+                    sb.arr_elem_kind = None;
+                    changed = true;
+                }
+                if sb.obj_shape != ob.obj_shape && sb.obj_shape.is_some() {
+                    sb.obj_shape = None;
+                    changed = true;
+                }
+                if sb.guarded_ref != ob.guarded_ref && sb.guarded_ref.is_some() {
+                    sb.guarded_ref = None;
+                    changed = true;
+                }
+                if sb.elem_obj_shape != ob.elem_obj_shape && sb.elem_obj_shape.is_some() {
+                    sb.elem_obj_shape = None;
+                    changed = true;
+                }
+                if sb.hint_shape != ob.hint_shape && sb.hint_shape.is_some() {
+                    sb.hint_shape = None;
+                    changed = true;
+                }
+                if sb.ta_kind.is_none()
+                    && sb.arr_elem_kind.is_none()
+                    && sb.obj_shape.is_none()
+                    && sb.guarded_ref.is_some()
+                {
+                    sb.guarded_ref = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub(super) fn lower_object_lit(&mut self, props: &[ObjProp]) -> Option<VarBinding> {
         let keys = extract_plain_obj_keys(props)?;
         let info = self.ctx.shapes.literal_shapes.get(&keys)?;
@@ -241,6 +366,7 @@ impl<'a> Builder<'a> {
                     lowered.push(self.coerce_to(b.val, b.ty, SsaType::Any)?);
                 }
                 let ret = self.emit(SsaType::Any, SsaOp::CallSelfFast { args: lowered });
+                self.invalidate_heap_facts();
                 return Some(VarBinding::plain(ret, SsaType::Any));
             }
 
@@ -280,6 +406,7 @@ impl<'a> Builder<'a> {
                         args: lowered,
                     },
                 );
+                self.invalidate_heap_facts();
                 return Some(VarBinding::plain(ret, SsaType::Any));
             }
 
@@ -301,6 +428,7 @@ impl<'a> Builder<'a> {
                         args: lowered,
                     },
                 );
+                self.invalidate_heap_facts();
                 return Some(VarBinding::plain(ret, SsaType::Any));
             }
         }
@@ -453,6 +581,9 @@ impl<'a> Builder<'a> {
         self.env_vars = frame.saved_env_vars;
         self.this_binding = frame.saved_this;
         self.ssa.inlined_calls += 1;
+        // `slow_bb` executed an arbitrary `CallJsVal` before merging into
+        // `return_bb`, so any outer object/array layout facts may be stale.
+        self.invalidate_heap_facts();
 
         for (from_bb, val, ty) in frame.return_incomings {
             if ty != SsaType::Any {
@@ -802,6 +933,189 @@ impl<'a> Builder<'a> {
                 Some(VarBinding::plain(r, SsaType::Float64))
             }
             _ => None,
+        }
+    }
+
+    pub(super) fn lower_member_set_eval(
+        &mut self,
+        ob: &VarBinding,
+        prop: &EvalMemberProp<'_>,
+        rhs: &VarBinding,
+    ) -> Option<Option<ShapeId>> {
+        match prop {
+            EvalMemberProp::Named(pname) => {
+                // Shape-transition store (`obj.newProp = val`) on a known literal shape.
+                if let Some(sid) = ob.obj_shape
+                    && let Some(obj_ref) = ob.guarded_ref
+                    && !self
+                        .ctx
+                        .shapes
+                        .shape_props
+                        .get(&sid)
+                        .is_some_and(|m| m.contains_key(*pname))
+                    && let Some(&(to_shape, slot, to_inline)) = self
+                        .ctx
+                        .shapes
+                        .shape_transitions
+                        .get(&(sid, (*pname).to_owned()))
+                {
+                    let boxed = self.coerce_to(rhs.val, rhs.ty, SsaType::Any)?;
+                    self.ensure_obj_proto_epoch_guard();
+                    let d = self.make_deopt(deopt_reason::SHAPE);
+                    self.emit(
+                        SsaType::Bool,
+                        SsaOp::StoreObjPropTransition {
+                            obj_ref,
+                            from_shape: sid,
+                            to_shape,
+                            slot,
+                            is_inline: to_inline,
+                            prop_name: (*pname).to_owned(),
+                            val: boxed,
+                            deopt: d,
+                        },
+                    );
+                    return Some(Some(to_shape));
+                }
+                let hint = ob
+                    .obj_shape
+                    .or(ob.hint_shape)
+                    .and_then(|sid| {
+                        self.ctx
+                            .shapes
+                            .shape_props
+                            .get(&sid)
+                            .and_then(|m| m.get(*pname))
+                            .map(|&(slot, is_inline, writable)| MonoPropHint {
+                                shape: sid,
+                                slot,
+                                is_inline,
+                                writable,
+                            })
+                    })
+                    .or_else(|| self.ctx.mono_props.get(*pname).copied())?;
+                if !hint.writable
+                    || ((self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0
+                        && ob.obj_shape != Some(hint.shape))
+                {
+                    return None;
+                }
+                let obj_ref = if ob.obj_shape == Some(hint.shape)
+                    && let Some(r) = ob.guarded_ref
+                {
+                    r
+                } else {
+                    let d = self.make_deopt(deopt_reason::SHAPE);
+                    self.emit(
+                        SsaType::ObjRef,
+                        SsaOp::GuardShape {
+                            obj: ob.val,
+                            shape: hint.shape,
+                            deopt: d,
+                        },
+                    )
+                };
+                let boxed = self.coerce_to(rhs.val, rhs.ty, SsaType::Any)?;
+                self.emit(
+                    SsaType::Bool,
+                    SsaOp::StoreObjProp {
+                        obj_ref,
+                        shape: hint.shape,
+                        slot: hint.slot,
+                        is_inline: hint.is_inline,
+                        prop_name: (*pname).to_owned(),
+                        val: boxed,
+                    },
+                );
+                Some(None)
+            }
+            EvalMemberProp::Computed(ib) => {
+                if let Some(kind) = ob.ta_kind
+                    && let Some(ta_ref) = ob.guarded_ref
+                {
+                    let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
+                    let ptr = self.emit(SsaType::Ptr, SsaOp::LoadTaPtr { ta_ref });
+                    let len = self.emit(SsaType::U32, SsaOp::LoadTaLen { ta_ref });
+                    let d = self.make_deopt(deopt_reason::BOUNDS);
+                    self.emit(
+                        SsaType::Bool,
+                        SsaOp::BoundsCheck {
+                            idx: idx_u32,
+                            len,
+                            deopt: d,
+                        },
+                    );
+                    let elem_ty = ta_elem_ssa_type(kind)?;
+                    let store_val = if elem_ty == SsaType::Int32 {
+                        self.coerce_i32_bitwise(rhs.val, rhs.ty)?
+                    } else {
+                        self.coerce_to(rhs.val, rhs.ty, elem_ty)?
+                    };
+                    self.emit(
+                        SsaType::Bool,
+                        SsaOp::StoreTaElem {
+                            ta_ref,
+                            ptr,
+                            idx: idx_u32,
+                            kind,
+                            val: store_val,
+                        },
+                    );
+                    return Some(None);
+                }
+                if let Some(elem_kind) = ob.arr_elem_kind
+                    && let Some(arr_ref) = ob.guarded_ref
+                {
+                    let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
+                    let ptr = self.emit(SsaType::Ptr, SsaOp::LoadArrPtr { arr_ref });
+                    let len = self.emit(SsaType::U32, SsaOp::LoadArrLen { arr_ref });
+                    let d = self.make_deopt(deopt_reason::BOUNDS);
+                    self.emit(
+                        SsaType::Bool,
+                        SsaOp::BoundsCheck {
+                            idx: idx_u32,
+                            len,
+                            deopt: d,
+                        },
+                    );
+                    let elem_ty = arr_elem_ssa_type(elem_kind)?;
+                    if elem_kind == ARRAY_ELEM_BOXED {
+                        // Guard existing slot is not a hole so `Array.prototype` setters cannot be skipped.
+                        let cur = self.emit(
+                            SsaType::Any,
+                            SsaOp::LoadArrElem {
+                                arr_ref,
+                                ptr,
+                                idx: idx_u32,
+                                elem_kind,
+                            },
+                        );
+                        let hd = self.make_deopt(deopt_reason::DENSE_ARRAY);
+                        self.emit(
+                            SsaType::Any,
+                            SsaOp::GuardNotHole {
+                                arr_ref,
+                                idx: idx_u32,
+                                val: cur,
+                                deopt: hd,
+                            },
+                        );
+                    }
+                    let store_val = self.coerce_to(rhs.val, rhs.ty, elem_ty)?;
+                    self.emit(
+                        SsaType::Bool,
+                        SsaOp::StoreArrElem {
+                            arr_ref,
+                            ptr,
+                            idx: idx_u32,
+                            elem_kind,
+                            val: store_val,
+                        },
+                    );
+                    return Some(None);
+                }
+                None
+            }
         }
     }
 }

@@ -127,6 +127,8 @@ struct LoopTargets {
     widened_types: Vec<Option<SsaType>>,
     break_incomings: Vec<(BlockId, Vec<ValId>)>,
     continue_incomings: Vec<(BlockId, Vec<ValId>)>,
+    /// Snapshots of `vars` observed at `break`/`continue` edges for heap-fact intersection.
+    fact_snapshots: Vec<HashMap<String, VarBinding>>,
 }
 
 pub(super) struct InlineFrame {
@@ -138,7 +140,7 @@ pub(super) struct InlineFrame {
     pub(super) saved_this: Option<VarBinding>,
 }
 
-enum EvalMemberProp<'a> {
+pub(super) enum EvalMemberProp<'a> {
     Named(&'a str),
     Computed(VarBinding),
 }
@@ -173,6 +175,7 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
         has_fast_math_guard: false,
         has_fast_ta_guard: false,
         has_fast_array_guard: false,
+        has_obj_proto_epoch_guard: false,
     };
 
     // Bind formal parameters and speculatively unbox based on feedback.
@@ -311,6 +314,7 @@ pub(super) struct Builder<'a> {
     has_fast_math_guard: bool,
     has_fast_ta_guard: bool,
     has_fast_array_guard: bool,
+    has_obj_proto_epoch_guard: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -361,6 +365,17 @@ impl<'a> Builder<'a> {
             let d = self.ssa.add_deopt(deopt_reason::DENSE_ARRAY, 0, Vec::new());
             self.ssa
                 .emit_entry_guard(SsaOp::GuardFastArrayValid { deopt: d });
+        }
+    }
+
+    pub(super) fn ensure_obj_proto_epoch_guard(&mut self) {
+        if !self.has_obj_proto_epoch_guard {
+            self.has_obj_proto_epoch_guard = true;
+            let d = self.ssa.add_deopt(deopt_reason::SHAPE, 0, Vec::new());
+            self.ssa.emit_entry_guard(SsaOp::GuardProtoEpoch {
+                proto_epoch: self.ctx.shapes.proto_epoch,
+                deopt: d,
+            });
         }
     }
 
@@ -526,10 +541,10 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let from_bb = self.cur_bb;
-                self.loops
-                    .last_mut()?
-                    .break_incomings
-                    .push((from_bb, args.clone()));
+                let vars_snap = self.vars.clone();
+                let lp_mut = self.loops.last_mut()?;
+                lp_mut.break_incomings.push((from_bb, args.clone()));
+                lp_mut.fact_snapshots.push(vars_snap);
                 self.terminate(SsaTerm::Jump {
                     target: break_bb,
                     args,
@@ -553,10 +568,10 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let from_bb = self.cur_bb;
-                self.loops
-                    .last_mut()?
-                    .continue_incomings
-                    .push((from_bb, args.clone()));
+                let vars_snap = self.vars.clone();
+                let lp_mut = self.loops.last_mut()?;
+                lp_mut.continue_incomings.push((from_bb, args.clone()));
+                lp_mut.fact_snapshots.push(vars_snap);
                 self.terminate(SsaTerm::Jump {
                     target: cont_bb,
                     args,
@@ -669,9 +684,12 @@ impl<'a> Builder<'a> {
             });
         }
 
-        // Populate `merge_bb` params and restore merged var map.
+        // Populate `merge_bb` params and restore merged var map, intersecting
+        // heap facts (`obj_shape`, `arr_elem_kind`, `guarded_ref`, etc.) across
+        // live incoming branches for variables not reassigned by value.
         self.switch_block(merge_bb);
         self.vars = pre_vars;
+        Self::merge_branch_heap_facts(&mut self.vars, then_live, &then_vars, else_live, &else_vars);
         for (name, pty) in merged_names.into_iter().zip(phi_types) {
             let pid = self.ssa.add_block_param(merge_bb, pty);
             self.vars.insert(name, VarBinding::plain(pid, pty));
@@ -736,11 +754,15 @@ impl<'a> Builder<'a> {
         let snap_ssa = self.ssa.clone();
         let snap_cur_bb = self.cur_bb;
         let snap_terminated = self.terminated;
-        let snap_vars = self.vars.clone();
+        let mut snap_vars = self.vars.clone();
         let snap_consts = self.const_vars.clone();
         let snap_stmt_counter = self.stmt_counter;
+        let snap_fast_math = self.has_fast_math_guard;
+        let snap_fast_ta = self.has_fast_ta_guard;
+        let snap_fast_array = self.has_fast_array_guard;
+        let snap_obj_proto = self.has_obj_proto_epoch_guard;
 
-        for attempt in 0..3 {
+        for attempt in 0..4 {
             if attempt > 0 {
                 self.ssa = snap_ssa.clone();
                 self.cur_bb = snap_cur_bb;
@@ -748,6 +770,10 @@ impl<'a> Builder<'a> {
                 self.vars = snap_vars.clone();
                 self.const_vars = snap_consts.clone();
                 self.stmt_counter = snap_stmt_counter;
+                self.has_fast_math_guard = snap_fast_math;
+                self.has_fast_ta_guard = snap_fast_ta;
+                self.has_fast_array_guard = snap_fast_array;
+                self.has_obj_proto_epoch_guard = snap_obj_proto;
             }
 
             let mut pre_args = Vec::with_capacity(loop_vars.len());
@@ -823,6 +849,7 @@ impl<'a> Builder<'a> {
                 widened_types: vec![None; loop_vars.len()],
                 break_incomings: Vec::new(),
                 continue_incomings: Vec::new(),
+                fact_snapshots: Vec::new(),
             });
 
             // Lower loop body.
@@ -859,7 +886,13 @@ impl<'a> Builder<'a> {
                 }
             }
 
-            let lp = self.loops.pop()?;
+            let mut lp = self.loops.pop()?;
+            if !self.terminated {
+                lp.fact_snapshots.push(self.vars.clone());
+            }
+            if Self::intersect_loop_heap_facts(&mut snap_vars, &loop_vars, &lp.fact_snapshots) {
+                need_widen = true;
+            }
             for (idx, w) in lp.widened_types.iter().enumerate() {
                 if let Some(wt) = *w
                     && wt != phi_types[idx]
@@ -881,6 +914,13 @@ impl<'a> Builder<'a> {
                 }
                 if let Some(u) = update {
                     let _ = self.lower_expr_binding(u)?;
+                }
+                if Self::intersect_loop_heap_facts(
+                    &mut snap_vars,
+                    &loop_vars,
+                    std::slice::from_ref(&self.vars),
+                ) {
+                    continue;
                 }
                 self.emit(SsaType::Bool, SsaOp::LoopTickCheck);
                 if is_do_while && let Some(t) = test {
@@ -933,8 +973,9 @@ impl<'a> Builder<'a> {
                 self.terminate(SsaTerm::Deopt(d));
             }
 
-            // Switch to `exit_bb` and bind loop-exit block parameters.
+            // Switch to `exit_bb`, restore invariant heap facts, and bind exit phis.
             self.switch_block(exit_bb);
+            self.vars = snap_vars.clone();
             for (vn, &pty) in loop_vars.iter().zip(&phi_types) {
                 let pid = self.ssa.add_block_param(exit_bb, pty);
                 self.vars.insert(vn.clone(), VarBinding::plain(pid, pty));
@@ -1781,186 +1822,6 @@ impl<'a> Builder<'a> {
                     let mut res = VarBinding::plain(out_v, elem_ty);
                     res.hint_shape = ob.elem_obj_shape;
                     return Some(res);
-                }
-                None
-            }
-        }
-    }
-
-    fn lower_member_set_eval(
-        &mut self,
-        ob: &VarBinding,
-        prop: &EvalMemberProp<'_>,
-        rhs: &VarBinding,
-    ) -> Option<Option<ShapeId>> {
-        match prop {
-            EvalMemberProp::Named(pname) => {
-                // Shape-transition store (`obj.newProp = val`) on a known literal shape.
-                if let Some(sid) = ob.obj_shape
-                    && let Some(obj_ref) = ob.guarded_ref
-                    && !self
-                        .ctx
-                        .shapes
-                        .shape_props
-                        .get(&sid)
-                        .is_some_and(|m| m.contains_key(*pname))
-                    && let Some(&(to_shape, slot, to_inline)) = self
-                        .ctx
-                        .shapes
-                        .shape_transitions
-                        .get(&(sid, (*pname).to_owned()))
-                {
-                    let boxed = self.coerce_to(rhs.val, rhs.ty, SsaType::Any)?;
-                    self.emit(
-                        SsaType::Bool,
-                        SsaOp::StoreObjPropTransition {
-                            obj_ref,
-                            from_shape: sid,
-                            to_shape,
-                            slot,
-                            is_inline: to_inline,
-                            prop_name: (*pname).to_owned(),
-                            val: boxed,
-                        },
-                    );
-                    return Some(Some(to_shape));
-                }
-                let hint = ob
-                    .obj_shape
-                    .or(ob.hint_shape)
-                    .and_then(|sid| {
-                        self.ctx
-                            .shapes
-                            .shape_props
-                            .get(&sid)
-                            .and_then(|m| m.get(*pname))
-                            .map(|&(slot, is_inline, writable)| MonoPropHint {
-                                shape: sid,
-                                slot,
-                                is_inline,
-                                writable,
-                            })
-                    })
-                    .or_else(|| self.ctx.mono_props.get(*pname).copied())?;
-                if !hint.writable
-                    || ((self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0
-                        && ob.obj_shape != Some(hint.shape))
-                {
-                    return None;
-                }
-                let obj_ref = if ob.obj_shape == Some(hint.shape)
-                    && let Some(r) = ob.guarded_ref
-                {
-                    r
-                } else {
-                    let d = self.make_deopt(deopt_reason::SHAPE);
-                    self.emit(
-                        SsaType::ObjRef,
-                        SsaOp::GuardShape {
-                            obj: ob.val,
-                            shape: hint.shape,
-                            deopt: d,
-                        },
-                    )
-                };
-                let boxed = self.coerce_to(rhs.val, rhs.ty, SsaType::Any)?;
-                self.emit(
-                    SsaType::Bool,
-                    SsaOp::StoreObjProp {
-                        obj_ref,
-                        shape: hint.shape,
-                        slot: hint.slot,
-                        is_inline: hint.is_inline,
-                        prop_name: (*pname).to_owned(),
-                        val: boxed,
-                    },
-                );
-                Some(None)
-            }
-            EvalMemberProp::Computed(ib) => {
-                if let Some(kind) = ob.ta_kind
-                    && let Some(ta_ref) = ob.guarded_ref
-                {
-                    let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
-                    let ptr = self.emit(SsaType::Ptr, SsaOp::LoadTaPtr { ta_ref });
-                    let len = self.emit(SsaType::U32, SsaOp::LoadTaLen { ta_ref });
-                    let d = self.make_deopt(deopt_reason::BOUNDS);
-                    self.emit(
-                        SsaType::Bool,
-                        SsaOp::BoundsCheck {
-                            idx: idx_u32,
-                            len,
-                            deopt: d,
-                        },
-                    );
-                    let elem_ty = ta_elem_ssa_type(kind)?;
-                    let store_val = if elem_ty == SsaType::Int32 {
-                        self.coerce_i32_bitwise(rhs.val, rhs.ty)?
-                    } else {
-                        self.coerce_to(rhs.val, rhs.ty, elem_ty)?
-                    };
-                    self.emit(
-                        SsaType::Bool,
-                        SsaOp::StoreTaElem {
-                            ta_ref,
-                            ptr,
-                            idx: idx_u32,
-                            kind,
-                            val: store_val,
-                        },
-                    );
-                    return Some(None);
-                }
-                if let Some(elem_kind) = ob.arr_elem_kind
-                    && let Some(arr_ref) = ob.guarded_ref
-                {
-                    let idx_u32 = self.coerce_to(ib.val, ib.ty, SsaType::U32)?;
-                    let ptr = self.emit(SsaType::Ptr, SsaOp::LoadArrPtr { arr_ref });
-                    let len = self.emit(SsaType::U32, SsaOp::LoadArrLen { arr_ref });
-                    let d = self.make_deopt(deopt_reason::BOUNDS);
-                    self.emit(
-                        SsaType::Bool,
-                        SsaOp::BoundsCheck {
-                            idx: idx_u32,
-                            len,
-                            deopt: d,
-                        },
-                    );
-                    let elem_ty = arr_elem_ssa_type(elem_kind)?;
-                    if elem_kind == ARRAY_ELEM_BOXED {
-                        // Guard existing slot is not a hole so `Array.prototype` setters cannot be skipped.
-                        let cur = self.emit(
-                            SsaType::Any,
-                            SsaOp::LoadArrElem {
-                                arr_ref,
-                                ptr,
-                                idx: idx_u32,
-                                elem_kind,
-                            },
-                        );
-                        let hd = self.make_deopt(deopt_reason::DENSE_ARRAY);
-                        self.emit(
-                            SsaType::Any,
-                            SsaOp::GuardNotHole {
-                                arr_ref,
-                                idx: idx_u32,
-                                val: cur,
-                                deopt: hd,
-                            },
-                        );
-                    }
-                    let store_val = self.coerce_to(rhs.val, rhs.ty, elem_ty)?;
-                    self.emit(
-                        SsaType::Bool,
-                        SsaOp::StoreArrElem {
-                            arr_ref,
-                            ptr,
-                            idx: idx_u32,
-                            elem_kind,
-                            val: store_val,
-                        },
-                    );
-                    return Some(None);
                 }
                 None
             }

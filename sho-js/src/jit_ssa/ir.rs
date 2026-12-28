@@ -351,6 +351,7 @@ pub enum SsaOp {
         is_inline: bool,
         prop_name: String,
         val: ValId,
+        deopt: DeoptId,
     },
     /// Allocates an ordinary JS object with pre-built `shape` and initial boxed `slots`.
     AllocObj {

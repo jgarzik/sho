@@ -1615,4 +1615,153 @@ mod tests {
             assert!(fb.deopt_count >= 1, "{label} must trigger Tier-2 SSA deopt");
         }
     }
+
+    fn eval_tier1_vs_tier2(setup: &str, warmup: &str, probe: &str) -> (String, String) {
+        let run_one = |tier2: bool| -> String {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.lazy_parse_config = crate::parser::LazyParseConfig::DISABLED;
+            crate::compiler::eval_script_source(&mut rt, setup, false).expect("setup");
+            crate::compiler::eval_script_source(&mut rt, warmup, false).expect("warmup");
+            if tier2 {
+                force_tier2_all(&mut rt);
+            }
+            match crate::compiler::eval_script_source(&mut rt, probe, false) {
+                Ok(v) => format!("ok:{}", rt.format_display(v)),
+                Err(_) => format!("err:{}", rt.format_display(rt.pending_exception)),
+            }
+        };
+        (run_one(false), run_one(true))
+    }
+
+    #[test]
+    fn ssa_heap_invalidation_bce_shape_merge_and_proto_setter_soundness() {
+        // 1. Array/object layout facts must be invalidated across arbitrary calls.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fRead(cb) { const a = [1, 2, 3]; cb(a); return a[1]; }
+            function fWrite(cb, lo, hi) { const a = [1, 2, 3, 4]; cb(a); a[2] = lo | 0; a[3] = hi | 0; return a[1]; }
+            function fObjDel(cb) { const o = { x: 1, y: 2 }; cb(o); return o.x; }
+            function fObjAdd(cb) { const o = { x: 1 }; cb(o); o.y = 2; return Object.keys(o).join(','); }
+            "#,
+            r#"
+            const noop = () => {};
+            for (let i = 0; i < 16; i++) {
+                fRead(noop);
+                fWrite(noop, 1, 2);
+                fObjDel(noop);
+                fObjAdd(noop);
+            }
+            "#,
+            r#"
+            [
+                fRead(a => { a[1] = 2.5; }),
+                fRead(a => { a[1] = 'str'; }),
+                fWrite(a => { a[0] = 's'; }, 0, 1073217536),
+                String(fObjDel(o => { delete o.x; })),
+                fObjAdd(o => { o.q = 10; o.r = 20; }),
+            ].join('|')
+            "#,
+        );
+        assert_eq!(t2, t1, "CallJsVal must invalidate array/object facts");
+
+        // 2. Branch/loop shape transitions must not leak across control-flow merges.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fBranch(c) {
+                const o = { a: 1 };
+                if (c > 0) o.b = 2;
+                o.c = 3;
+                return JSON.stringify(o);
+            }
+            function fLoopZero(n) {
+                const o = { a: 1 };
+                for (let i = 0; i < n; i++) { o.b = i; }
+                return String(o.b);
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) { fBranch(1); fBranch(0); fLoopZero(2); }",
+            "fBranch(1) + '|' + fBranch(0) + '|' + fLoopZero(0)",
+        );
+        assert_eq!(t2, t1, "branch/loop shape transitions must stay sound");
+
+        // 3. Loop retry widening must restore fast-builtin guard flags.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fMathRetry(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) { let t = Math.floor(i / 2); s = s + t; }
+                return s;
+            }
+            function fPushRetry(n) {
+                const a = [];
+                let s = 0;
+                for (let i = 0; i < n; i++) { a.push(i); s = s + (i / 2); }
+                return a.length;
+            }
+            "#,
+            "for (let i = 0; i < 16; i++) { fMathRetry(8); fPushRetry(8); }",
+            r#"
+            Math.floor = () => 1000;
+            Array.prototype.push = function() { return 0; };
+            fMathRetry(10) + '|' + fPushRetry(10);
+            "#,
+        );
+        assert_eq!(t2, t1, "loop retry must preserve fast-builtin entry guards");
+
+        // 4. Adding a property must respect setters / non-writable props on Object.prototype.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fAddProp(k) { const o = { a: 1 }; o.b = k; return o; }
+            "#,
+            "for (let i = 0; i < 16; i++) fAddProp(i);",
+            r#"
+            let hits = 0;
+            Object.defineProperty(Object.prototype, 'b', {
+                set(v) { hits += v; },
+                configurable: true,
+            });
+            const r = fAddProp(7);
+            const own = Object.prototype.hasOwnProperty.call(r, 'b');
+            delete Object.prototype.b;
+            hits + '|' + own;
+            "#,
+        );
+        assert_eq!(
+            t2, t1,
+            "StoreObjPropTransition must respect Object.prototype setters"
+        );
+
+        // 5. Wrapping `(i + k) | 0` and `Math.imul(p, p)` loop starts must NEVER
+        //    skip sign/bounds checks on TypedArrays.
+        let (t1, t2) = eval_tier1_vs_tier2(
+            r#"
+            function fWrapAdd(a) {
+                let s = 0;
+                for (let i = 0; i < 3; i++) {
+                    for (let j = (i + 2147483647) | 0; j < 16; j++) {
+                        s = (s + a[j]) | 0;
+                        if (j < 0) break;
+                    }
+                }
+                return s;
+            }
+            function fWrapMul(a) {
+                let s = 0;
+                for (let p = 46340; p <= 46341; p++) {
+                    for (let m = Math.imul(p, p); m < 16; m++) {
+                        s = (s + a[m]) | 0;
+                        if (m < 0) break;
+                    }
+                }
+                return s;
+            }
+            "#,
+            "const ta = new Int32Array(64); for (let i = 0; i < 16; i++) { fWrapAdd(ta); fWrapMul(ta); }",
+            "fWrapAdd(ta) + '|' + fWrapMul(ta)",
+        );
+        assert_eq!(
+            t2, t1,
+            "wrapping loop start must never elide negative bounds check"
+        );
+    }
 }

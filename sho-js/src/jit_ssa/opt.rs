@@ -817,7 +817,8 @@ pub(crate) fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::LoadGlobalSlot { deopt, .. }
         | SsaOp::LoadGlobalLex { deopt, .. }
         | SsaOp::LoadEnvSlot { deopt, .. }
-        | SsaOp::StoreEnvSlot { deopt, .. } => Some(deopt),
+        | SsaOp::StoreEnvSlot { deopt, .. }
+        | SsaOp::StoreObjPropTransition { deopt, .. } => Some(deopt),
         _ => None,
     }
 }
@@ -1132,9 +1133,8 @@ pub fn opt_bce(func: &mut SsaFunc) {
         };
         let (init_const_opt, init_is_pos) = match defs.get(&init_val) {
             Some(&SsaOp::ConstI32(c)) if c >= 0 => (Some(c), c > 0),
-            Some(SsaOp::I32Add(a, b))
-            | Some(SsaOp::I32AddNoOvf(a, b))
-            | Some(SsaOp::I32AddChecked { lhs: a, rhs: b, .. }) => {
+            // Reject wrapping `I32Add` / `I32Mul` because overflow can produce a negative start.
+            Some(SsaOp::I32AddNoOvf(a, b)) | Some(SsaOp::I32AddChecked { lhs: a, rhs: b, .. }) => {
                 let ok_ab = proven_nonneg_ivs.contains(a)
                     && matches!(defs.get(b), Some(SsaOp::ConstI32(k)) if *k >= 0);
                 let ok_ba = proven_nonneg_ivs.contains(b)
@@ -1156,7 +1156,7 @@ pub fn opt_bce(func: &mut SsaFunc) {
                     continue;
                 }
             }
-            Some(SsaOp::I32Mul(a, b)) | Some(SsaOp::I32MulChecked { lhs: a, rhs: b, .. })
+            Some(SsaOp::I32MulChecked { lhs: a, rhs: b, .. })
                 if a == b && proven_nonneg_ivs.contains(a) =>
             {
                 (None, proven_pos_ivs.contains(a))
