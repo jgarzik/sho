@@ -63,7 +63,6 @@ const TAG_REPLY_VALUE: u8 = 10;
 const TAG_REPLY_ERROR: u8 = 11;
 const TAG_SVC_CALL: u8 = 12;
 const TAG_CODE_CACHE_GET_SHARED: u8 = 13;
-const TAG_CODE_CACHE_GET_RAW: u8 = 14;
 
 // Linux x86-64 seccomp-bpf constants.
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
@@ -144,7 +143,6 @@ type SharedPicMap = HashMap<[u8; 65], (SharedCodeMemfd, Vec<u8>)>;
 #[derive(Default)]
 pub struct BrokerCodeCache {
     shared_pics: Mutex<SharedPicMap>,
-    raw_artifacts: Mutex<HashMap<[u8; 65], Vec<u8>>>,
 }
 
 impl BrokerCodeCache {
@@ -196,27 +194,11 @@ impl BrokerCodeCache {
         Ok(())
     }
 
-    /// Inserts a trusted read-only raw artifact (e.g. `SNAT`/`SJSS` JS code).
-    pub fn insert_raw_artifact(&self, key: &CodeCacheKey, artifact: Vec<u8>) {
-        self.raw_artifacts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key.to_key_bytes(), artifact);
-    }
-
     fn get_shared_pic(&self, key_bytes: &[u8; 65]) -> Option<(SharedCodeMemfd, Vec<u8>)> {
         let guard = self.shared_pics.lock().unwrap_or_else(|p| p.into_inner());
         let (memfd, meta) = guard.get(key_bytes)?;
         let dup = memfd.duplicate().ok()?;
         Some((dup, meta.clone()))
-    }
-
-    fn get_raw_artifact(&self, key_bytes: &[u8; 65]) -> Option<Vec<u8>> {
-        self.raw_artifacts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(key_bytes)
-            .cloned()
     }
 }
 
@@ -612,14 +594,17 @@ impl RendererProcess {
             cgroup_dir,
             ..SandboxPolicy::default()
         };
-        let cgroup_guard = match attach_child_cgroup(child.id(), &policy) {
-            Ok((guard, _err)) => guard,
+        let (cgroup_guard, cgroup_err) = match attach_child_cgroup(child.id(), &policy) {
+            Ok(pair) => pair,
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e);
             }
         };
+        if let Some(ref err) = cgroup_err {
+            eprintln!("websho: warning: cgroup confinement inactive: {err}");
+        }
 
         // Transfer both sealed `memfd` rings + `eventfd` doorbells via `SCM_RIGHTS`.
         if let Err(e) = p2c_ring
@@ -639,6 +624,16 @@ impl RendererProcess {
                 let mut rep = String::from_utf8_lossy(&body).into_owned();
                 if cgroup_guard.is_some() {
                     rep = rep.replace("cgroup=0", "cgroup=1");
+                } else if let Some(ref err) = cgroup_err {
+                    let sanitized: String = err
+                        .chars()
+                        .map(|c| match c {
+                            ',' | '\n' | '\r' => ' ',
+                            _ => c,
+                        })
+                        .collect();
+                    rep.push_str(",cgroup_err=");
+                    rep.push_str(&sanitized);
                 }
                 rep
             }
@@ -853,32 +848,6 @@ impl RendererProcess {
                         )));
                     }
                 }
-                Ok((TAG_CODE_CACHE_GET_RAW, key_slice)) => {
-                    let hit = <[u8; 65]>::try_from(key_slice.as_slice())
-                        .ok()
-                        .and_then(|k| self.code_cache.get_raw_artifact(&k));
-                    let send_res = match hit {
-                        Some(bytes) => write_ring_frame(
-                            &self.p2c_ring,
-                            TAG_CODE_CACHE_HIT,
-                            &bytes,
-                            peer_fd,
-                            Some(deadline),
-                        ),
-                        None => write_ring_frame(
-                            &self.p2c_ring,
-                            TAG_CODE_CACHE_MISS,
-                            &[],
-                            peer_fd,
-                            Some(deadline),
-                        ),
-                    };
-                    if let Err(e) = send_res {
-                        return Err(self.format_termination(&format!(
-                            "broker raw code cache reply failed: {e}"
-                        )));
-                    }
-                }
                 Ok((TAG_REPLY_VALUE, body)) => {
                     return Ok(String::from_utf8_lossy(&body).into_owned());
                 }
@@ -985,22 +954,6 @@ impl ChildIpcClient {
             _ => None,
         }
     }
-
-    fn fetch_raw_code(&self, key: &CodeCacheKey) -> Option<Vec<u8>> {
-        let peer = Some(self.control_fd);
-        write_ring_frame(
-            &self.c2p_ring,
-            TAG_CODE_CACHE_GET_RAW,
-            &key.to_key_bytes(),
-            peer,
-            None,
-        )
-        .ok()?;
-        match read_ring_frame(&self.p2c_ring, peer, None).ok()? {
-            (TAG_CODE_CACHE_HIT, bytes) => Some(bytes),
-            _ => None,
-        }
-    }
 }
 
 struct RendererHostIo {
@@ -1074,16 +1027,10 @@ impl CodeCache for RendererBrokerCodeCache {
         out
     }
 
-    fn load(&self, key: &CodeCacheKey) -> Option<Vec<u8>> {
-        // Only issue synchronous broker RPCs from the main renderer thread
-        // (while the parent is guaranteed to be inside `exchange()`), preventing
-        // background Tier-2 compiler threads from racing with parent commands
-        // on the SPSC `p2c_ring`.
-        if std::thread::current().id() != self.main_thread {
-            return None;
-        }
-        let guard = self.ipc.lock().unwrap_or_else(|p| p.into_inner());
-        guard.fetch_raw_code(key)
+    fn load(&self, _key: &CodeCacheKey) -> Option<Vec<u8>> {
+        // Broker only serves zero-copy sealed `SharedCodeMemfd` pages via
+        // `load_shared_memfd`; avoid wasted IPC round-trips for raw loads.
+        None
     }
 
     fn store(&self, _key: &CodeCacheKey, _artifact: &[u8]) {

@@ -97,12 +97,22 @@ pub struct SandboxReport {
     pub cgroup_error: Option<String>,
 }
 
+/// Sanitizes diagnostic strings for comma-separated `key=val` reports.
+fn sanitize_kv_val(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ',' | '\n' | '\r' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
 impl SandboxReport {
-    /// Formats active layers as a compact comma-separated `key=val` summary
-    /// suitable for IPC probes and diagnostics.
+    /// Formats active layers (and any BestEffort error diagnostics) as a
+    /// compact comma-separated `key=val` summary suitable for IPC probes.
     pub fn format_kv(&self) -> String {
         let b = |v: bool| u8::from(v);
-        format!(
+        let mut out = format!(
             "dumpable_disabled={},nnp={},rlimits={},user_ns={},net_ns={},mount_ns={},ipc_ns={},cgroup={},seccomp={}",
             b(self.dumpable_disabled),
             b(self.no_new_privs),
@@ -113,7 +123,16 @@ impl SandboxReport {
             b(self.ipc_ns),
             b(self.cgroup_attached),
             b(self.seccomp_active),
-        )
+        );
+        if let Some(ref err) = self.namespace_error {
+            out.push_str(",ns_err=");
+            out.push_str(&sanitize_kv_val(err));
+        }
+        if let Some(ref err) = self.cgroup_error {
+            out.push_str(",cgroup_err=");
+            out.push_str(&sanitize_kv_val(err));
+        }
+        out
     }
 }
 
@@ -160,9 +179,61 @@ fn lower_rlimit(resource: libc::__rlimit_resource_t, desired: u64) -> io::Result
     Ok(())
 }
 
+/// Drops all Linux capabilities (bounding, ambient, effective, permitted,
+/// inheritable) for the calling thread after entering a user namespace so the
+/// child holds zero privileges inside its namespace even without seccomp.
+fn drop_all_capabilities() -> Result<(), String> {
+    #[repr(C)]
+    struct CapUserHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapUserData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const PR_CAPBSET_DROP: libc::c_int = 24;
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+
+    for cap in 0..64usize {
+        // SAFETY: `PR_CAPBSET_DROP` takes only scalar arguments.
+        let rc = unsafe { libc::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
+                break;
+            }
+        }
+    }
+    // SAFETY: `PR_CAP_AMBIENT_CLEAR_ALL` takes only scalar arguments.
+    let _ = unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+
+    let mut hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: `hdr` and `data` match Linux's `_LINUX_CAPABILITY_VERSION_3` ABI
+    // (`__user_cap_header_struct` and 2x `__user_cap_data_struct`).
+    if unsafe { libc::syscall(libc::SYS_capset, &raw mut hdr, data.as_mut_ptr()) } != 0 {
+        return Err(format!("capset(0) failed: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 /// Attempts unprivileged namespace isolation (`user + net + mount + ipc`) for
-/// the calling single-threaded process, followed by best-effort 1:1 UID/GID
-/// mapping in `/proc/self/{setgroups,uid_map,gid_map}`.
+/// the calling single-threaded process, followed by best-effort 1:1 unprivileged
+/// `<uid> <uid> 1` UID/GID mapping and dropping all capabilities inside the new
+/// user namespace.
 ///
 /// Must run BEFORE `prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_FSIZE = 0`, because
 /// Linux marks `/proc/self/*` root-owned once `PR_SET_DUMPABLE` is cleared.
@@ -172,9 +243,8 @@ fn lower_rlimit(resource: libc::__rlimit_resource_t, desired: u64) -> io::Result
 /// succeeds and genuinely isolates all four namespaces, while AppArmor attaches
 /// its `unprivileged_userns` profile which denies writing `/proc/self/setgroups`
 /// and `/proc/self/uid_map` (`EACCES`/`EPERM`), leaving the renderer running
-/// unprivileged as unmapped `overflowuid` (`65534`). That is strictly safer for
-/// a `seccomp-bpf` renderer that never calls `openat`/`mount`/`setuid`, so map
-/// write errors are non-fatal once `unshare` itself has succeeded.
+/// unprivileged as unmapped `overflowuid` (`65534`). Capabilities are still
+/// explicitly cleared in both cases.
 fn try_enter_namespaces() -> Result<(), String> {
     // SAFETY: `geteuid` and `getegid` are thread-safe scalar queries.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -189,12 +259,13 @@ fn try_enter_namespaces() -> Result<(), String> {
         ));
     }
 
-    // Best-effort 1:1 UID/GID map (succeeds when AppArmor does not restrict
-    // `CAP_SETUID`/`CAP_SETGID` inside unprivileged userns; otherwise the child
-    // remains isolated in all four namespaces as unmapped `overflowuid`).
+    // Best-effort 1:1 unprivileged UID/GID map (`<uid> <uid> 1`, never fake root).
     let _ = fs::write("/proc/self/setgroups", b"deny\n");
-    let _ = fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"));
-    let _ = fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"));
+    let _ = fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"));
+    let _ = fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"));
+
+    // Clear all capabilities gained on `CLONE_NEWUSER` before returning.
+    drop_all_capabilities()?;
 
     Ok(())
 }
@@ -299,6 +370,30 @@ pub fn attach_child_cgroup(
                 base_dir.display()
             ));
         }
+
+        // Attempt to enable configured controllers in parent `cgroup.subtree_control`
+        // before creating the child directory (succeeds when the parent cgroup has
+        // no direct processes and delegates the required controllers).
+        let mut need_ctrls = Vec::new();
+        if policy.cgroup_memory_max_bytes.is_some() {
+            need_ctrls.push("memory");
+        }
+        if policy.cgroup_pids_max.is_some() {
+            need_ctrls.push("pids");
+        }
+        if !need_ctrls.is_empty() {
+            let subtree_ctrl = base_dir.join("cgroup.subtree_control");
+            let current = fs::read_to_string(&subtree_ctrl).unwrap_or_default();
+            let missing: Vec<String> = need_ctrls
+                .iter()
+                .filter(|c| !current.split_ascii_whitespace().any(|tok| tok == **c))
+                .map(|c| format!("+{c}"))
+                .collect();
+            if !missing.is_empty() {
+                let _ = fs::write(&subtree_ctrl, format!("{}\n", missing.join(" ")));
+            }
+        }
+
         let child_dir = base_dir.join(format!("sho-{pid}"));
         fs::create_dir(&child_dir)
             .map_err(|e| format!("create child cgroup `{}` failed: {e}", child_dir.display()))?;
@@ -308,17 +403,25 @@ pub fn attach_child_cgroup(
 
         if let Some(mem_max) = policy.cgroup_memory_max_bytes {
             let mem_file = child_dir.join("memory.max");
-            if mem_file.exists() {
-                fs::write(&mem_file, format!("{mem_max}\n"))
-                    .map_err(|e| format!("write memory.max failed: {e}"))?;
+            if !mem_file.exists() {
+                return Err(format!(
+                    "child cgroup `{}` missing memory.max (enable +memory in parent cgroup.subtree_control)",
+                    child_dir.display()
+                ));
             }
+            fs::write(&mem_file, format!("{mem_max}\n"))
+                .map_err(|e| format!("write memory.max failed: {e}"))?;
         }
         if let Some(pids_max) = policy.cgroup_pids_max {
             let pids_file = child_dir.join("pids.max");
-            if pids_file.exists() {
-                fs::write(&pids_file, format!("{pids_max}\n"))
-                    .map_err(|e| format!("write pids.max failed: {e}"))?;
+            if !pids_file.exists() {
+                return Err(format!(
+                    "child cgroup `{}` missing pids.max (enable +pids in parent cgroup.subtree_control)",
+                    child_dir.display()
+                ));
             }
+            fs::write(&pids_file, format!("{pids_max}\n"))
+                .map_err(|e| format!("write pids.max failed: {e}"))?;
         }
         fs::write(child_dir.join("cgroup.procs"), format!("{pid}\n"))
             .map_err(|e| format!("write cgroup.procs failed: {e}"))?;
@@ -386,15 +489,28 @@ mod tests {
             rep.format_kv(),
             "dumpable_disabled=1,nnp=1,rlimits=1,user_ns=0,net_ns=0,mount_ns=0,ipc_ns=0,cgroup=0,seccomp=1"
         );
+
+        let rep_err = SandboxReport {
+            namespace_error: Some("eperm, blocked\nline2".to_owned()),
+            cgroup_error: Some("missing memory.max".to_owned()),
+            ..rep
+        };
+        assert!(rep_err.format_kv().contains(",ns_err=eperm  blocked line2"));
+        assert!(
+            rep_err
+                .format_kv()
+                .contains(",cgroup_err=missing memory.max")
+        );
     }
 
     #[test]
-    fn cgroup_attach_rejects_non_cgroup_dir_in_strict_and_fails_open_in_best_effort() {
+    fn cgroup_attach_rejects_missing_controllers_in_strict_and_reports_in_best_effort() {
         let tmp =
             std::env::temp_dir().join(format!("shoken-sandbox-cgroup-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).expect("mkdir tmp");
 
+        // 1. Non-cgroup directory (missing cgroup.procs).
         let best_effort = SandboxPolicy {
             mode: SandboxMode::BestEffort,
             cgroup_dir: Some(tmp.clone()),
@@ -410,11 +526,34 @@ mod tests {
             cgroup_dir: Some(tmp.clone()),
             ..SandboxPolicy::default()
         };
-        let res = attach_child_cgroup(std::process::id(), &strict);
         assert!(
-            res.is_err(),
+            attach_child_cgroup(std::process::id(), &strict).is_err(),
             "Strict mode must fail closed on invalid cgroup dir"
         );
+
+        // 2. Directory with `cgroup.procs` present, but controllers NOT enabled
+        //    so child `sho-<pid>` lacks `memory.max` / `pids.max`: MUST fail
+        //    closed in Strict and report `cgroup_error` (cleaning up `sho-<pid>`)
+        //    in BestEffort instead of silently skipping caps.
+        fs::write(tmp.join("cgroup.procs"), b"").expect("create mock cgroup.procs");
+        let child_path = tmp.join(format!("sho-{}", std::process::id()));
+
+        let (guard2, err2) = attach_child_cgroup(std::process::id(), &best_effort)
+            .expect("BestEffort returns error diagnostic");
+        assert!(guard2.is_none());
+        let msg = err2.expect("expected missing memory.max diagnostic");
+        assert!(msg.contains("memory.max"), "unexpected error: {msg}");
+        assert!(
+            !child_path.exists(),
+            "partial child cgroup directory must be cleaned up on failure"
+        );
+
+        let strict_res = attach_child_cgroup(std::process::id(), &strict);
+        assert!(
+            strict_res.is_err(),
+            "Strict mode must fail closed when memory.max/pids.max are absent"
+        );
+        assert!(!child_path.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

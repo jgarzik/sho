@@ -42,10 +42,15 @@ Every `websho` renderer enforces:
     `fcntl(F_GET_SEALS)` to verify kernel seals on broker-transferred fds).
 - **Opportunistic (or `--strict-sandbox` mandatory) kernel isolation:**
   - `unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC)`
-    with 1:1 `/proc/self/{setgroups,uid_map,gid_map}` mapping.
-  - Parent-delegated cgroup v2 (`WEBSHO_CGROUP_DIR`) writing `memory.max`
+    with unprivileged 1:1 `<uid> <uid> 1` / `<gid> <gid> 1` mapping in
+    `/proc/self/{setgroups,uid_map,gid_map}` and full capability drop
+    (`PR_CAPBSET_DROP`, `PR_CAP_AMBIENT_CLEAR_ALL`, `capset` v3 to zero).
+  - Parent-delegated cgroup v2 (`WEBSHO_CGROUP_DIR`) enabling `+memory +pids`
+    in `cgroup.subtree_control` (when permitted) and writing `memory.max`
     (default 1 GiB) and `pids.max` (default 64) into per-child `sho-<pid>`
-    sub-cgroups cleaned up automatically on exit.
+    sub-cgroups cleaned up automatically on exit. Missing controller files
+    fail closed in `--strict-sandbox` and surface `cgroup_err` + stderr
+    warning in `BestEffort` mode.
 
 By default (`SandboxMode::BestEffort`), `websho` records active layers in
 `SandboxReport` and proceeds with the always-on core + `seccomp-bpf` even on
@@ -79,11 +84,22 @@ Reload AppArmor with `sudo apparmor_parser -r /etc/apparmor.d/websho`.
 ## Delegating a cgroup v2 Directory (`WEBSHO_CGROUP_DIR`)
 
 To enforce kernel `memory.max` and `pids.max` caps on each renderer child
-without running `websho` as root, run inside a delegated systemd user slice or
-delegate a cgroup v2 leaf directory owned by your user:
+without running `websho` as root, run inside a delegated systemd user scope.
+Because cgroup v2 forbids enabling controllers in `cgroup.subtree_control` on a
+non-root cgroup that still directly contains processes ("no internal process
+constraint"), move the parent broker into a `broker` leaf sub-cgroup first,
+enable `+memory +pids` on the delegated scope directory, and point
+`WEBSHO_CGROUP_DIR` at the scope directory:
 
 ```bash
 # Example via systemd-run with Delegate=yes:
 systemd-run --user --scope -p Delegate=yes -- \
-  bash -c 'export WEBSHO_CGROUP_DIR="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"; exec websho --strict-sandbox https://example.com'
+  bash -c '
+    SCOPE="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+    mkdir -p "$SCOPE/broker"
+    echo $$ > "$SCOPE/broker/cgroup.procs"
+    echo "+memory +pids" > "$SCOPE/cgroup.subtree_control"
+    export WEBSHO_CGROUP_DIR="$SCOPE"
+    exec websho --strict-sandbox https://example.com
+  '
 ```
