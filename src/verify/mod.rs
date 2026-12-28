@@ -184,6 +184,35 @@ const SFI_ROOTS: u16 =
     (1u16 << REG_RBX) | (1u16 << REG_R12) | (1u16 << REG_RBP) | (1u16 << REG_RSP);
 const VMCTX_ROOT: u16 = 1u16 << REG_RBX;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct T1State {
+    sfi_derived: u16,
+    vmctx_derived: u16,
+    zext32: u16,
+    sfi_idx: u16,
+    prev_was_cmp: bool,
+}
+
+impl T1State {
+    const INITIAL: Self = Self {
+        sfi_derived: SFI_ROOTS,
+        vmctx_derived: VMCTX_ROOT,
+        zext32: 0,
+        sfi_idx: 0,
+        prev_was_cmp: false,
+    };
+
+    const fn intersect(self, other: Self) -> Self {
+        Self {
+            sfi_derived: (self.sfi_derived & other.sfi_derived) | SFI_ROOTS,
+            vmctx_derived: (self.vmctx_derived & other.vmctx_derived) | VMCTX_ROOT,
+            zext32: self.zext32 & other.zext32,
+            sfi_idx: self.sfi_idx & other.sfi_idx,
+            prev_was_cmp: self.prev_was_cmp && other.prev_was_cmp,
+        }
+    }
+}
+
 struct PendingJumpTable {
     jt_off: usize,
     inferred_count: Option<usize>,
@@ -196,9 +225,15 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
         return Err(VerifyError::EmptyCode);
     }
 
-    // 0 = unvisited, 1 = instruction start, 2 = instruction interior.
+    // 0 = unvisited, 1 = instruction start, 2 = instruction interior,
+    // 3 = jump table data, 4 = RIP-relative read constant-pool data.
     let mut byte_map = vec![0u8; code.len()];
-    let mut worklist: Vec<usize> =
+    let mut t1_states: Vec<Option<T1State>> = if meta.mode == VerifyMode::T1Strict {
+        vec![None; code.len()]
+    } else {
+        Vec::new()
+    };
+    let mut worklist: Vec<(usize, T1State)> =
         Vec::with_capacity(meta.entry_offsets.len() + meta.handler_pcs.len() + 16);
     let mut sorted_entries: Vec<usize> = Vec::with_capacity(meta.entry_offsets.len());
 
@@ -209,7 +244,7 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
                 offset: off,
             });
         }
-        worklist.push(off);
+        worklist.push((off, T1State::INITIAL));
         sorted_entries.push(off);
     }
     sorted_entries.sort_unstable();
@@ -223,159 +258,229 @@ pub fn verify_x64_v3(code: &[u8], meta: &VerifyMetadata<'_>) -> Result<VerifySta
                 offset: off,
             });
         }
-        worklist.push(off);
+        worklist.push((off, T1State::INITIAL));
     }
 
     let mut stats = VerifyStats::default();
     let mut recent: Vec<(usize, DecodedInst)> = Vec::with_capacity(32);
     let mut pending_jts: Vec<PendingJumpTable> = Vec::new();
+    let mut seen_jt_offs: Vec<usize> = Vec::new();
+    let mut rodata_refs: Vec<(usize, usize)> = Vec::new();
 
     loop {
-        while let Some(start_pc) = worklist.pop() {
-            if start_pc >= code.len() {
-                return Err(VerifyError::BranchOutOfBounds {
-                    offset: start_pc,
-                    target: start_pc as i64,
-                });
-            }
-            if byte_map[start_pc] == 1 {
-                continue;
-            }
-            if byte_map[start_pc] == 2 {
-                return Err(VerifyError::OverlappingInstruction { offset: start_pc });
-            }
-
-            recent.clear();
-            let mut pc = start_pc;
-            let mut sfi_derived: u16 = SFI_ROOTS;
-            let mut vmctx_derived: u16 = VMCTX_ROOT;
-
-            loop {
-                if pc >= code.len() {
-                    return Err(VerifyError::InvalidInstruction {
-                        offset: pc,
-                        reason: "control flow fell off end of code buffer",
+        loop {
+            while let Some((start_pc, start_state)) = worklist.pop() {
+                if start_pc >= code.len() {
+                    return Err(VerifyError::BranchOutOfBounds {
+                        offset: start_pc,
+                        target: start_pc as i64,
                     });
                 }
-                if byte_map[pc] == 1 {
-                    break;
+                if byte_map[start_pc] >= 2 {
+                    return Err(VerifyError::OverlappingInstruction { offset: start_pc });
                 }
-                if byte_map[pc] >= 2 {
-                    return Err(VerifyError::OverlappingInstruction { offset: pc });
+                if meta.mode != VerifyMode::T1Strict && byte_map[start_pc] == 1 {
+                    continue;
                 }
 
-                let inst = decode_one(code, pc)?;
-                let next_pc = pc + inst.len;
-                if next_pc > code.len() {
-                    return Err(VerifyError::InvalidInstruction {
-                        offset: pc,
-                        reason: "instruction extends past end of code buffer",
-                    });
-                }
-                for &b in &byte_map[pc + 1..next_pc] {
-                    if b != 0 {
-                        return Err(VerifyError::OverlappingInstruction { offset: pc });
-                    }
-                }
-                byte_map[pc] = 1;
-                for b in &mut byte_map[pc + 1..next_pc] {
-                    *b = 2;
-                }
-                stats.verified_instructions += 1;
-                stats.verified_code_bytes += inst.len;
+                recent.clear();
+                let mut pc = start_pc;
+                let mut state = start_state;
 
-                // Level 1: forbid RIP-relative memory writes and non-PIC abs disp32.
-                match inst.mem {
-                    MemAccess::RipRel { is_write: true, .. } => {
-                        return Err(VerifyError::ForbiddenRipRelativeWrite { offset: pc });
-                    }
-                    MemAccess::AbsDisp32 { .. } => {
+                loop {
+                    if pc >= code.len() {
                         return Err(VerifyError::InvalidInstruction {
                             offset: pc,
-                            reason: "non-PIC absolute disp32 memory operand",
+                            reason: "control flow fell off end of code buffer",
                         });
                     }
-                    _ => {}
-                }
+                    if byte_map[pc] >= 2 {
+                        return Err(VerifyError::OverlappingInstruction { offset: pc });
+                    }
 
-                // Level 2: T1 baseline pinned-register and write-base SFI checks.
-                if meta.mode == VerifyMode::T1Strict && pc >= meta.trusted_trampoline_end {
-                    check_t1_sfi(pc, &inst, &mut sfi_derived, &mut vmctx_derived)?;
-                }
-
-                recent.push((pc, inst));
-                if recent.len() > 28 {
-                    recent.remove(0);
-                }
-
-                match inst.flow {
-                    FlowKind::Fallthrough => pc = next_pc,
-                    FlowKind::DirectJump(target) => {
-                        let t = check_branch_target(code.len(), pc, target, &byte_map)?;
-                        worklist.push(t);
+                    let already_decoded = byte_map[pc] == 1;
+                    if meta.mode == VerifyMode::T1Strict {
+                        if let Some(prev) = t1_states[pc] {
+                            let merged = prev.intersect(state);
+                            if merged == prev {
+                                break;
+                            }
+                            t1_states[pc] = Some(merged);
+                            state = merged;
+                        } else {
+                            t1_states[pc] = Some(state);
+                        }
+                    } else if already_decoded {
                         break;
                     }
-                    FlowKind::CondJump(target) => {
-                        let t = check_branch_target(code.len(), pc, target, &byte_map)?;
-                        worklist.push(t);
-                        pc = next_pc;
+
+                    let inst = decode_one(code, pc)?;
+                    let next_pc = pc + inst.len;
+                    if next_pc > code.len() {
+                        return Err(VerifyError::InvalidInstruction {
+                            offset: pc,
+                            reason: "instruction extends past end of code buffer",
+                        });
                     }
-                    FlowKind::DirectCall(target) => {
-                        let t = check_branch_target(code.len(), pc, target, &byte_map)?;
-                        worklist.push(t);
-                        sfi_derived = SFI_ROOTS;
-                        vmctx_derived = VMCTX_ROOT;
-                        pc = next_pc;
-                    }
-                    FlowKind::IndirectCall => {
-                        match inst.mem {
-                            MemAccess::RipRel { .. } | MemAccess::AbsDisp32 { .. } => {
-                                return Err(VerifyError::ForbiddenIndirectControl {
-                                    offset: pc,
-                                    reason: "indirect call via RIP-relative or absolute address",
-                                });
+                    if !already_decoded {
+                        for &b in &byte_map[pc + 1..next_pc] {
+                            if b != 0 {
+                                return Err(VerifyError::OverlappingInstruction { offset: pc });
                             }
-                            _ => {}
                         }
-                        sfi_derived = SFI_ROOTS;
-                        vmctx_derived = VMCTX_ROOT;
-                        pc = next_pc;
+                        byte_map[pc] = 1;
+                        for b in &mut byte_map[pc + 1..next_pc] {
+                            *b = 2;
+                        }
+                        stats.verified_instructions += 1;
+                        stats.verified_code_bytes += inst.len;
                     }
-                    FlowKind::IndirectJump { reg } => {
-                        match inst.mem {
-                            MemAccess::RipRel { .. } | MemAccess::AbsDisp32 { .. } => {
-                                return Err(VerifyError::ForbiddenIndirectControl {
-                                    offset: pc,
-                                    reason: "indirect jmp via RIP-relative or absolute address",
-                                });
-                            }
-                            _ => {}
+
+                    // Level 1: forbid RIP-relative memory writes and non-PIC abs disp32.
+                    match inst.mem {
+                        MemAccess::RipRel { is_write: true, .. } => {
+                            return Err(VerifyError::ForbiddenRipRelativeWrite { offset: pc });
                         }
-                        if let Some(jmp_reg) = reg
-                            && let Some(pjt) = detect_jump_table(next_pc, jmp_reg, &recent)
+                        MemAccess::RipRel {
+                            target,
+                            is_write: false,
+                        } if !already_decoded
+                            && !inst.is_lea_rip
+                            && inst.rip_load_bytes > 0
+                            && target >= 0
+                            && (target as usize) < code.len() =>
                         {
-                            pending_jts.push(pjt);
+                            rodata_refs.push((target as usize, usize::from(inst.rip_load_bytes)));
                         }
-                        break;
+                        MemAccess::AbsDisp32 { .. } => {
+                            return Err(VerifyError::InvalidInstruction {
+                                offset: pc,
+                                reason: "non-PIC absolute disp32 memory operand",
+                            });
+                        }
+                        _ => {}
                     }
-                    FlowKind::Return | FlowKind::Trap => break,
+
+                    // Level 2: T1 baseline pinned-register and write-base/index SFI checks.
+                    if meta.mode == VerifyMode::T1Strict && pc >= meta.trusted_trampoline_end {
+                        check_t1_sfi(pc, &inst, &mut state)?;
+                    }
+
+                    recent.push((pc, inst));
+                    if recent.len() > 28 {
+                        recent.remove(0);
+                    }
+
+                    match inst.flow {
+                        FlowKind::Fallthrough => pc = next_pc,
+                        FlowKind::DirectJump(target) => {
+                            let t = check_branch_target(code.len(), pc, target, &byte_map)?;
+                            worklist.push((t, state));
+                            break;
+                        }
+                        FlowKind::CondJump(target) => {
+                            let t = check_branch_target(code.len(), pc, target, &byte_map)?;
+                            worklist.push((t, state));
+                            pc = next_pc;
+                        }
+                        FlowKind::DirectCall(target) => {
+                            let t = check_branch_target(code.len(), pc, target, &byte_map)?;
+                            worklist.push((t, T1State::INITIAL));
+                            state = T1State::INITIAL;
+                            pc = next_pc;
+                        }
+                        FlowKind::IndirectCall => {
+                            match inst.mem {
+                                MemAccess::RipRel { .. } | MemAccess::AbsDisp32 { .. } => {
+                                    return Err(VerifyError::ForbiddenIndirectControl {
+                                        offset: pc,
+                                        reason: "indirect call via RIP-relative or absolute address",
+                                    });
+                                }
+                                _ => {}
+                            }
+                            state = T1State::INITIAL;
+                            pc = next_pc;
+                        }
+                        FlowKind::IndirectJump { reg } => {
+                            match inst.mem {
+                                MemAccess::RipRel { .. } | MemAccess::AbsDisp32 { .. } => {
+                                    return Err(VerifyError::ForbiddenIndirectControl {
+                                        offset: pc,
+                                        reason: "indirect jmp via RIP-relative or absolute address",
+                                    });
+                                }
+                                _ => {}
+                            }
+                            let Some(jmp_reg) = reg else {
+                                return Err(VerifyError::ForbiddenIndirectControl {
+                                    offset: pc,
+                                    reason: "indirect memory jump not permitted",
+                                });
+                            };
+                            if let Some(pjt) = detect_jump_table(next_pc, jmp_reg, &recent) {
+                                if !seen_jt_offs.contains(&pjt.jt_off) {
+                                    seen_jt_offs.push(pjt.jt_off);
+                                    pending_jts.push(pjt);
+                                }
+                            } else {
+                                if recent.iter().rev().take(8).any(|(_, d)| d.is_lea_rip) {
+                                    return Err(VerifyError::InvalidJumpTable {
+                                        offset: pc,
+                                        reason: "unrecognized jump-table dispatch sequence",
+                                    });
+                                }
+                                if meta.mode == VerifyMode::T1Strict
+                                    && pc >= meta.trusted_trampoline_end
+                                    && (state.vmctx_derived & (1u16 << jmp_reg)) == 0
+                                {
+                                    return Err(VerifyError::ForbiddenIndirectControl {
+                                        offset: pc,
+                                        reason: "indirect jump register not derived from trusted dispatch table",
+                                    });
+                                }
+                            }
+                            break;
+                        }
+                        FlowKind::Return | FlowKind::Trap => break,
+                    }
+                }
+            }
+
+            // Process deferred jump tables once direct CFG blocks have populated `byte_map`.
+            let Some(pjt) = pending_jts.pop() else {
+                break;
+            };
+            let jt_targets = resolve_jump_table(code, &pjt, &mut byte_map, &sorted_entries)?;
+            stats.verified_jump_tables += 1;
+            for t in jt_targets {
+                if byte_map[t] >= 2 {
+                    return Err(VerifyError::OverlappingInstruction { offset: t });
+                }
+                if byte_map[t] == 0 || meta.mode == VerifyMode::T1Strict {
+                    worklist.push((t, T1State::INITIAL));
                 }
             }
         }
 
-        // Process deferred jump tables once direct CFG blocks have populated `byte_map`.
-        let Some(pjt) = pending_jts.pop() else {
+        // Mark referenced read-only constant-pool ranges (without overwriting code).
+        for (start, sz) in rodata_refs.drain(..) {
+            let end = (start + sz).min(code.len());
+            for b in &mut byte_map[start..end] {
+                if *b == 0 {
+                    *b = 4;
+                }
+            }
+        }
+
+        // Whole-buffer backstop: any remaining non-padding byte (such as an
+        // unused shared trampoline or an unreachable epilogue emitted after an
+        // infinite loop) must still decode and pass full verification so zero
+        // unverified executable bytes can hide in the buffer.
+        if let Some(gap_off) = next_unverified_non_padding(code, &byte_map)? {
+            worklist.push((gap_off, T1State::INITIAL));
+        } else {
             break;
-        };
-        let jt_targets = resolve_jump_table(code, &pjt, &mut byte_map, &sorted_entries)?;
-        stats.verified_jump_tables += 1;
-        for t in jt_targets {
-            if byte_map[t] >= 2 {
-                return Err(VerifyError::OverlappingInstruction { offset: t });
-            }
-            if byte_map[t] == 0 {
-                worklist.push(t);
-            }
         }
     }
 
@@ -447,23 +552,84 @@ fn check_branch_target(
     Ok(t)
 }
 
-fn check_t1_sfi(
-    pc: usize,
-    inst: &DecodedInst,
-    sfi_derived: &mut u16,
-    vmctx_derived: &mut u16,
-) -> Result<(), VerifyError> {
+fn next_unverified_non_padding(code: &[u8], byte_map: &[u8]) -> Result<Option<usize>, VerifyError> {
+    let mut i = 0usize;
+    while i < code.len() {
+        if byte_map[i] != 0 {
+            i += 1;
+            continue;
+        }
+        match code[i] {
+            0xCC | 0x90 => {
+                i += 1;
+            }
+            0x66 if code.get(i + 1) == Some(&0x90) && byte_map[i + 1] == 0 => {
+                i += 2;
+            }
+            0x0F | 0x66 => {
+                let mut p = i;
+                while p < code.len() && code[p] == 0x66 && p - i < 4 {
+                    p += 1;
+                }
+                if code.get(p) == Some(&0x0F) && code.get(p + 1) == Some(&0x1F) {
+                    let inst = decode_one(code, i)?;
+                    if i + inst.len <= code.len()
+                        && byte_map[i..i + inst.len].iter().all(|&b| b == 0)
+                    {
+                        i += inst.len;
+                        continue;
+                    }
+                }
+                return Ok(Some(i));
+            }
+            0x00 => {
+                // Skip zero alignment padding immediately adjacent to referenced rodata.
+                let preceded_by_rodata = i > 0 && byte_map[i - 1] == 4;
+                let mut j = i;
+                while j < code.len() && j - i < 16 && byte_map[j] == 0 && code[j] == 0x00 {
+                    j += 1;
+                }
+                let followed_by_rodata = j < code.len() && byte_map[j] == 4;
+                if preceded_by_rodata || followed_by_rodata {
+                    i = j;
+                } else {
+                    return Ok(Some(i));
+                }
+            }
+            _ => return Ok(Some(i)),
+        }
+    }
+    Ok(None)
+}
+
+fn check_t1_sfi(pc: usize, inst: &DecodedInst, state: &mut T1State) -> Result<(), VerifyError> {
     if let MemAccess::Reg {
         base,
+        index,
+        scale,
         is_write: true,
         ..
     } = inst.mem
     {
-        let allowed = base == REG_RBP || base == REG_RSP || ((*sfi_derived & (1u16 << base)) != 0);
-        if !allowed {
+        let base_ok =
+            base == REG_RBP || base == REG_RSP || ((state.sfi_derived & (1u16 << base)) != 0);
+        if !base_ok {
             return Err(VerifyError::SfiUnverifiedWrite {
                 offset: pc,
                 base_reg: base,
+            });
+        }
+        // Guard-page SFI for linear memory requires any index register on a
+        // non-stack write to be unscaled (`scale == 1`) and proven bounded
+        // (`zext32`, `u32 + u32 < 8 GiB`, or Memory64 `cmova`-clamped).
+        if let Some(idx) = index
+            && base != REG_RBP
+            && base != REG_RSP
+            && (scale != 1 || (state.sfi_idx & (1u16 << idx)) == 0)
+        {
+            return Err(VerifyError::SfiUnverifiedWrite {
+                offset: pc,
+                base_reg: idx,
             });
         }
     }
@@ -489,7 +655,7 @@ fn check_t1_sfi(
                         index: None,
                         is_write: false,
                         ..
-                    } => (*vmctx_derived & (1u16 << base)) != 0,
+                    } => (state.vmctx_derived & (1u16 << base)) != 0,
                     _ => false,
                 };
             if !valid_reload {
@@ -501,43 +667,30 @@ fn check_t1_sfi(
         }
     }
 
+    // Protect frame registers `rbp` and `rsp` against arbitrary overwrites so
+    // stack writes and `[rbp - 8]` / `[rbp - 16]` pinned reloads stay sound.
+    if (written_mask & (1u16 << REG_RBP)) != 0 && !inst.is_valid_rbp_write {
+        return Err(VerifyError::SfiPinnedRegViolation {
+            offset: pc,
+            reg: REG_RBP,
+        });
+    }
+    if (written_mask & (1u16 << REG_RSP)) != 0 && !inst.is_valid_rsp_write {
+        return Err(VerifyError::SfiPinnedRegViolation {
+            offset: pc,
+            reg: REG_RSP,
+        });
+    }
+
     if inst.extra_written_gprs != 0 {
-        *sfi_derived &= !inst.extra_written_gprs;
-        *vmctx_derived &= !inst.extra_written_gprs;
+        state.sfi_derived &= !inst.extra_written_gprs;
+        state.vmctx_derived &= !inst.extra_written_gprs;
+        state.zext32 &= !inst.extra_written_gprs;
+        state.sfi_idx &= !inst.extra_written_gprs;
     }
     if let Some(dst) = inst.dst_gpr {
-        let derives_sfi = if inst.is_mov64_load {
-            matches!(
-                inst.mem,
-                MemAccess::Reg {
-                    base,
-                    is_write: false,
-                    ..
-                } if (*sfi_derived & (1u16 << base)) != 0
-            )
-        } else if let Some(src) = inst.mov64_src_gpr {
-            (*sfi_derived & (1u16 << src)) != 0
-        } else if inst.is_lea_reg {
-            matches!(
-                inst.mem,
-                MemAccess::Reg { base, .. }
-                    if base == REG_RBP || base == REG_RSP || (*sfi_derived & (1u16 << base)) != 0
-            )
-        } else if let Some((a, b)) = inst.add64_regs {
-            ((*sfi_derived & (1u16 << a)) != 0) || ((*sfi_derived & (1u16 << b)) != 0)
-        } else if inst.is_addsub64_imm {
-            (*sfi_derived & (1u16 << dst)) != 0
-        } else {
-            false
-        };
-        if derives_sfi {
-            *sfi_derived |= 1u16 << dst;
-        } else {
-            *sfi_derived &= !(1u16 << dst);
-        }
-
-        // Track pointers derived strictly from trusted `VmCtx` (`rbx`, never
-        // from untrusted linear memory `r12` or stack `rbp`/`rsp`).
+        // Loads yield trusted pointers ONLY when loaded through `vmctx_derived`
+        // (never from untrusted guest linear memory `r12` or stack slots).
         let derives_vmctx = if inst.is_mov64_load {
             matches!(
                 inst.mem,
@@ -545,30 +698,84 @@ fn check_t1_sfi(
                     base,
                     is_write: false,
                     ..
-                } if (*vmctx_derived & (1u16 << base)) != 0
+                } if (state.vmctx_derived & (1u16 << base)) != 0
             )
         } else if let Some(src) = inst.mov64_src_gpr {
-            (*vmctx_derived & (1u16 << src)) != 0
+            (state.vmctx_derived & (1u16 << src)) != 0
         } else if inst.is_lea_reg {
             matches!(
                 inst.mem,
-                MemAccess::Reg { base, .. } if (*vmctx_derived & (1u16 << base)) != 0
+                MemAccess::Reg { base, .. } if (state.vmctx_derived & (1u16 << base)) != 0
             )
         } else if let Some((a, b)) = inst.add64_regs {
-            ((*vmctx_derived & (1u16 << a)) != 0) || ((*vmctx_derived & (1u16 << b)) != 0)
+            ((state.vmctx_derived & (1u16 << a)) != 0) || ((state.vmctx_derived & (1u16 << b)) != 0)
         } else if inst.is_addsub64_imm {
-            (*vmctx_derived & (1u16 << dst)) != 0
+            (state.vmctx_derived & (1u16 << dst)) != 0
         } else {
             false
         };
-        if derives_vmctx {
-            *vmctx_derived |= 1u16 << dst;
+
+        let derives_sfi = if derives_vmctx {
+            true
+        } else if let Some(src) = inst.mov64_src_gpr {
+            (state.sfi_derived & (1u16 << src)) != 0
+        } else if inst.is_lea_reg {
+            matches!(
+                inst.mem,
+                MemAccess::Reg {
+                    base,
+                    index,
+                    scale,
+                    ..
+                } if (base == REG_RBP || base == REG_RSP) && index.is_none()
+                    || ((state.sfi_derived & (1u16 << base)) != 0
+                        && index.is_none_or(|idx| scale == 1 && (state.sfi_idx & (1u16 << idx)) != 0))
+            )
+        } else if let Some((a, b)) = inst.add64_regs {
+            (((state.sfi_derived & (1u16 << a)) != 0) && ((state.sfi_idx & (1u16 << b)) != 0))
+                || (((state.sfi_derived & (1u16 << b)) != 0)
+                    && ((state.sfi_idx & (1u16 << a)) != 0))
+        } else if inst.is_addsub64_imm {
+            (state.sfi_derived & (1u16 << dst)) != 0
         } else {
-            *vmctx_derived &= !(1u16 << dst);
+            false
+        };
+
+        let produces_zext32 = inst.writes_zext32;
+        let produces_sfi_idx = produces_zext32
+            || inst.is_imm64_lt_8g
+            || (inst.is_cmova && state.prev_was_cmp)
+            || inst
+                .mov64_src_gpr
+                .is_some_and(|src| (state.sfi_idx & (1u16 << src)) != 0)
+            || inst.add64_regs.is_some_and(|(a, b)| {
+                ((state.zext32 & (1u16 << a)) != 0) && ((state.zext32 & (1u16 << b)) != 0)
+            });
+
+        if derives_sfi {
+            state.sfi_derived |= 1u16 << dst;
+        } else {
+            state.sfi_derived &= !(1u16 << dst);
+        }
+        if derives_vmctx {
+            state.vmctx_derived |= 1u16 << dst;
+        } else {
+            state.vmctx_derived &= !(1u16 << dst);
+        }
+        if produces_zext32 {
+            state.zext32 |= 1u16 << dst;
+        } else {
+            state.zext32 &= !(1u16 << dst);
+        }
+        if produces_sfi_idx {
+            state.sfi_idx |= 1u16 << dst;
+        } else {
+            state.sfi_idx &= !(1u16 << dst);
         }
     }
-    *sfi_derived |= SFI_ROOTS;
-    *vmctx_derived |= VMCTX_ROOT;
+    state.sfi_derived |= SFI_ROOTS;
+    state.vmctx_derived |= VMCTX_ROOT;
+    state.prev_was_cmp = inst.cmp_imm.is_some() || inst.cmp_rr_regs.is_some();
     Ok(())
 }
 
@@ -1017,6 +1224,183 @@ mod tests {
             Err(VerifyError::MetadataMisaligned {
                 kind: "trap",
                 offset: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn t1_strict_rejects_high_byte_clobber_r12_ptr_load_and_frame_overwrite() {
+        // `B7 41 C3` (`mov bh, 0x41; ret`) clobbers pinned `rbx`.
+        assert!(matches!(
+            verify_x64_v3(&[0xB7, 0x41, 0xC3], &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiPinnedRegViolation { reg: 3, .. })
+        ));
+        // `0F 94 C7 C3` (`sete bh; ret`) without REX clobbers pinned `rbx`.
+        assert!(matches!(
+            verify_x64_v3(&[0x0F, 0x94, 0xC7, 0xC3], &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiPinnedRegViolation { reg: 3, .. })
+        ));
+        // `40 B7 41 C3` (`mov dil, 0x41; ret`) WITH REX targets `rdi`, not `rbx`.
+        verify_x64_v3(&[0x40, 0xB7, 0x41, 0xC3], &meta(VerifyMode::T1Strict, &[0]))
+            .expect("REX-prefixed mov dil must be allowed");
+        // `mov ah, 0` must invalidate `sfi_derived` on `rax`.
+        let mov_ah_write = [0x48, 0x8B, 0x43, 0x10, 0xB4, 0x00, 0x89, 0x08, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&mov_ah_write, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiUnverifiedWrite { base_reg: 0, .. })
+        ));
+
+        // Pointer loaded from guest linear memory `[r12]` must NOT be trusted for writes.
+        let r12_load_write = [0x49, 0x8B, 0x04, 0x24, 0x89, 0x08, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&r12_load_write, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiUnverifiedWrite { base_reg: 0, .. })
+        ));
+
+        // Arbitrary overwrites of `rbp` or `rsp` must be rejected; standard frame ops allowed.
+        let bad_rbp = [0x48, 0x89, 0xC5, 0x89, 0x4D, 0x00, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&bad_rbp, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiPinnedRegViolation { reg: 5, .. })
+        ));
+        let bad_rsp = [0x48, 0x89, 0xC4, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&bad_rsp, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiPinnedRegViolation { reg: 4, .. })
+        ));
+        let good_frame = [
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xEC, 0x5D, 0xC3,
+        ];
+        verify_x64_v3(&good_frame, &meta(VerifyMode::T1Strict, &[0]))
+            .expect("standard prologue/epilogue allowed");
+    }
+
+    #[test]
+    fn rejects_vex_vcvtps2ph_store_and_non_v3_map2_opcodes() {
+        // `vcvtps2ph [rip+0], xmm0, 4; ret` is a store and must fail RIP-write check.
+        let vcvtps2ph_rip = [
+            0xC4, 0xE3, 0x79, 0x1D, 0x05, 0x00, 0x00, 0x00, 0x00, 0x04, 0xC3,
+        ];
+        assert!(matches!(
+            verify_x64_v3(&vcvtps2ph_rip, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::ForbiddenRipRelativeWrite { .. })
+        ));
+        // `vcvtps2ph [rax], xmm0, 4; ret` must fail T1 SFI write check.
+        let vcvtps2ph_rax = [0xC4, 0xE3, 0x79, 0x1D, 0x00, 0x04, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&vcvtps2ph_rax, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiUnverifiedWrite { base_reg: 0, .. })
+        ));
+        // AMX `tilestored` (VEX map 2 `0x4B`) and `cmpccxadd` (`0xE0`) must be rejected.
+        let tilestored = [0xC4, 0xE2, 0x7A, 0x4B, 0x00, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&tilestored, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::ForbiddenOpcode {
+                mnemonic: "vex_map2_disallowed",
+                opcode: 0x4B,
+                ..
+            })
+        ));
+        let cmpccxadd = [0xC4, 0xE2, 0x79, 0xE0, 0x00, 0xC3];
+        assert!(matches!(
+            verify_x64_v3(&cmpccxadd, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::ForbiddenOpcode {
+                mnemonic: "vex_map2_disallowed",
+                opcode: 0xE0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn t1_strict_intersects_state_at_cfg_joins_and_checks_write_index() {
+        // Diamond join bypass: fallthrough sets `rax = [rbx+0x10]`, branch sets `rax = rdx`,
+        // both join at `L: mov [rax], ecx; ret`. Intersection must clear `rax` and reject.
+        let mut asm = Asm::with_capacity(64);
+        let a_lbl = asm.label();
+        let l_lbl = asm.label();
+        asm.test_rr32(Reg::Rcx, Reg::Rcx);
+        asm.jcc(Cc::E, a_lbl);
+        asm.load64(Reg::Rax, Reg::Rbx, 0x10);
+        asm.bind(l_lbl);
+        asm.store32(Reg::Rax, 0, Reg::Rcx);
+        asm.ret();
+        asm.bind(a_lbl);
+        asm.mov_rr64(Reg::Rax, Reg::Rdx);
+        asm.jmp(l_lbl);
+        let diamond = asm.try_into_bytes().expect("assemble");
+        assert!(matches!(
+            verify_x64_v3(&diamond, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiUnverifiedWrite { base_reg: 0, .. })
+        ));
+
+        // Unchecked or scaled index on `r12`-based write must fail `T1Strict`.
+        let scaled_idx = [0x49, 0x89, 0x0C, 0xC4, 0xC3]; // mov [r12 + rax*8], rcx; ret
+        assert!(matches!(
+            verify_x64_v3(&scaled_idx, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiUnverifiedWrite { base_reg: 0, .. })
+        ));
+        let raw_idx = [0x49, 0x89, 0x0C, 0x04, 0xC3]; // mov [r12 + rax], rcx; ret
+        assert!(matches!(
+            verify_x64_v3(&raw_idx, &meta(VerifyMode::T1Strict, &[0])),
+            Err(VerifyError::SfiUnverifiedWrite { base_reg: 0, .. })
+        ));
+
+        // Zero-extended 32-bit index and Memory64 `cmp; cmova` clamp must pass.
+        let zext_idx = [0x89, 0xC0, 0x49, 0x89, 0x0C, 0x04, 0xC3]; // mov eax, eax; mov [r12+rax], rcx; ret
+        verify_x64_v3(&zext_idx, &meta(VerifyMode::T1Strict, &[0]))
+            .expect("zext32 index write allowed");
+        let mem64_clamp = [
+            0x4C, 0x39, 0xD8, // cmp rax, r11
+            0x48, 0x0F, 0x47, 0xC1, // cmova rax, rcx
+            0x49, 0x89, 0x14, 0x04, // mov [r12 + rax], rdx
+            0xC3, // ret
+        ];
+        verify_x64_v3(&mem64_clamp, &meta(VerifyMode::T1Strict, &[0]))
+            .expect("Memory64 cmp+cmova write allowed");
+    }
+
+    #[test]
+    fn rejects_broken_jump_table_and_unreached_syscall_backstop() {
+        // Valid `br_table` with a `nop` inserted before `jmp r10` and `syscall` in case0.
+        let mut asm = Asm::with_capacity(128);
+        let def_lbl = asm.label();
+        let case0 = asm.label();
+        let tbl = asm.label();
+        asm.mov_ri32(Reg::Rcx, 1);
+        asm.cmp_rr32(Reg::Rax, Reg::Rcx);
+        asm.jcc(Cc::Ae, def_lbl);
+        asm.lea_rip(Reg::R10, tbl);
+        asm.load_s32_scaled4(Reg::R11, Reg::R10, Reg::Rax);
+        asm.add_rr64(Reg::R10, Reg::R11);
+        // Break the 4-instruction jump-table dispatch sequence before `jmp r10`.
+        asm.mov_rr32(Reg::Rdx, Reg::Rdx);
+        asm.jmp_r(Reg::R10);
+        asm.bind(tbl);
+        asm.emit_jump_table_entry(tbl, case0);
+        asm.bind(case0);
+        asm.ret();
+        asm.bind(def_lbl);
+        asm.ret();
+        let mut bytes = asm.try_into_bytes().expect("assemble");
+        // Overwrite case0's `ret` with `syscall` (`0F 05`).
+        let ret_pos = bytes.len() - 2;
+        bytes[ret_pos] = 0x0F;
+        bytes.insert(ret_pos + 1, 0x05);
+        assert!(matches!(
+            verify_x64_v3(&bytes, &meta(VerifyMode::Universal, &[0])),
+            Err(VerifyError::InvalidJumpTable { .. })
+        ));
+
+        // Even without any indirect jump, unreached `syscall` bytes in buffer are caught.
+        assert!(matches!(
+            verify_x64_v3(
+                &[0xC3, 0x0F, 0x05, 0xC3],
+                &meta(VerifyMode::Universal, &[0])
+            ),
+            Err(VerifyError::ForbiddenOpcode {
+                mnemonic: "syscall",
+                ..
             })
         ));
     }

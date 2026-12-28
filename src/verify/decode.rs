@@ -50,7 +50,13 @@ pub(super) struct DecodedInst {
     pub cmp_rr_regs: Option<(u8, u8)>,
     pub mov_imm_reg: Option<(u8, u32)>,
     pub is_cmov: bool,
+    pub is_cmova: bool,
     pub is_ja_or_jbe: bool,
+    pub writes_zext32: bool,
+    pub is_imm64_lt_8g: bool,
+    pub is_valid_rbp_write: bool,
+    pub is_valid_rsp_write: bool,
+    pub rip_load_bytes: u8,
     pub extra_written_gprs: u16,
 }
 
@@ -72,10 +78,49 @@ impl DecodedInst {
             cmp_rr_regs: None,
             mov_imm_reg: None,
             is_cmov: false,
+            is_cmova: false,
             is_ja_or_jbe: false,
+            writes_zext32: false,
+            is_imm64_lt_8g: false,
+            is_valid_rbp_write: false,
+            is_valid_rsp_write: false,
+            rip_load_bytes: 0,
             extra_written_gprs: 0,
         }
     }
+}
+
+/// Maps an 8-bit x86-64 register encoding to the underlying 64-bit GPR index.
+///
+/// Without a REX prefix, encodings `4..=7` address the high-byte registers
+/// `ah`, `ch`, `dh`, `bh` (bits 8..15 of `rax`, `rcx`, `rdx`, `rbx`) rather
+/// than `spl`, `bpl`, `sil`, `dil`.
+#[inline]
+const fn gpr8(raw: u8, has_rex: bool) -> u8 {
+    if !has_rex && raw >= 4 && raw <= 7 {
+        raw - 4
+    } else {
+        raw
+    }
+}
+
+fn read_u64(code: &[u8], pos: usize, start: usize) -> Result<u64, VerifyError> {
+    if pos + 8 > code.len() {
+        return Err(VerifyError::InvalidInstruction {
+            offset: start,
+            reason: "truncated imm64",
+        });
+    }
+    Ok(u64::from_le_bytes([
+        code[pos],
+        code[pos + 1],
+        code[pos + 2],
+        code[pos + 3],
+        code[pos + 4],
+        code[pos + 5],
+        code[pos + 6],
+        code[pos + 7],
+    ]))
 }
 
 struct ModRmInfo {
@@ -296,13 +341,12 @@ pub(super) fn decode_one(code: &[u8], start: usize) -> Result<DecodedInst, Verif
             decode_0f3a(code, pos, start, op3, rex_r, rex_x, rex_b)?
         } else {
             decode_0f(
-                code, pos, start, op2, pfx_66, pfx_f2, pfx_f3, rex_r, rex_x, rex_b,
+                code, pos, start, op2, pfx_66, pfx_f2, pfx_f3, has_rex, rex_w, rex_r, rex_x, rex_b,
             )?
         }
     } else {
-        let _ = has_rex;
         decode_primary(
-            code, pos, start, op, pfx_66, pfx_f3, pfx_lock, rex_w, rex_r, rex_x, rex_b,
+            code, pos, start, op, pfx_66, pfx_f3, pfx_lock, has_rex, rex_w, rex_r, rex_x, rex_b,
         )?
     };
 
@@ -321,12 +365,14 @@ fn decode_primary(
     pfx_66: bool,
     pfx_f3: bool,
     pfx_lock: bool,
+    has_rex: bool,
     rex_w: bool,
     rex_r: u8,
     rex_x: u8,
     rex_b: u8,
 ) -> Result<DecodedInst, VerifyError> {
     let imm_sz = |w: bool, p66: bool| -> usize { if !w && p66 { 2 } else { 4 } };
+    let is_32bit = !rex_w && !pfx_66;
 
     match op {
         0xCC => err_op(start, "int3", op),
@@ -353,6 +399,7 @@ fn decode_primary(
         | 0x38..=0x3B => {
             let is_cmp = (op & 0xF8) == 0x38;
             let dst_is_rm = (op & 2) == 0;
+            let is_byte = (op & 1) == 0;
             let m = decode_modrm(
                 code,
                 pos,
@@ -365,11 +412,29 @@ fn decode_primary(
             )?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if is_byte {
+                    1
+                } else if rex_w {
+                    8
+                } else if pfx_66 {
+                    2
+                } else {
+                    4
+                };
+            }
             if !is_cmp {
-                d.dst_gpr = if dst_is_rm { m.rm_reg } else { Some(m.reg) };
+                let raw_dst = if dst_is_rm { m.rm_reg } else { Some(m.reg) };
+                d.dst_gpr = raw_dst.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
+                if !is_byte && is_32bit && d.dst_gpr.is_some() {
+                    d.writes_zext32 = true;
+                }
                 // `xor r, r` zeroes `r` (`mov r, 0`).
                 if (op == 0x31 || op == 0x33) && m.rm_reg == Some(m.reg) {
                     d.mov_imm_reg = Some((m.reg, 0));
+                    if !pfx_66 {
+                        d.writes_zext32 = true;
+                    }
                 }
             } else if let Some(rm) = m.rm_reg {
                 d.cmp_rr_regs = Some((rm, m.reg));
@@ -401,6 +466,9 @@ fn decode_primary(
             let mut d = DecodedInst::simple((pos - start) + isz, FlowKind::Fallthrough);
             if op != 0x3D {
                 d.dst_gpr = Some(0);
+                if is_32bit {
+                    d.writes_zext32 = true;
+                }
             } else if isz == 4 {
                 d.cmp_imm = Some(read_i32(code, pos, start)? as u32);
             }
@@ -409,8 +477,12 @@ fn decode_primary(
 
         0x50..=0x57 => Ok(DecodedInst::simple(pos - start, FlowKind::Fallthrough)),
         0x58..=0x5F => {
+            let reg = (op & 7) | (rex_b << 3);
             let mut d = DecodedInst::simple(pos - start, FlowKind::Fallthrough);
-            d.dst_gpr = Some((op & 7) | (rex_b << 3));
+            d.dst_gpr = Some(reg);
+            if reg == REG_RBP {
+                d.is_valid_rbp_write = true;
+            }
             Ok(d)
         }
 
@@ -419,6 +491,12 @@ fn decode_primary(
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
             d.dst_gpr = Some(m.reg);
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = 4;
+            }
+            if is_32bit {
+                d.writes_zext32 = true;
+            }
             if rex_w && matches!(m.mem, MemAccess::Reg { scale: 4, .. }) {
                 d.is_movsxd_scaled4 = true;
             }
@@ -455,6 +533,18 @@ fn decode_primary(
             let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
             d.mem = m.mem;
             d.dst_gpr = Some(m.reg);
+            if is_32bit {
+                d.writes_zext32 = true;
+            }
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if rex_w {
+                    8
+                } else if pfx_66 {
+                    2
+                } else {
+                    4
+                };
+            }
             Ok(d)
         }
 
@@ -476,6 +566,7 @@ fn decode_primary(
         }
 
         0x80 | 0x81 | 0x83 => {
+            let is_byte = op == 0x80;
             let isz = if op == 0x81 { imm_sz(rex_w, pfx_66) } else { 1 };
             let subop = (read_u8(code, pos, start)? >> 3) & 7;
             let is_cmp = subop == 7;
@@ -487,10 +578,29 @@ fn decode_primary(
             }
             let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
             d.mem = m.mem;
+            if is_cmp && matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if is_byte {
+                    1
+                } else if rex_w {
+                    8
+                } else if pfx_66 {
+                    2
+                } else {
+                    4
+                };
+            }
             if !is_cmp {
-                d.dst_gpr = m.rm_reg;
-                if rex_w && m.rm_reg.is_some() && (subop == 0 || subop == 5) {
-                    d.is_addsub64_imm = true;
+                d.dst_gpr = m.rm_reg.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
+                if !is_byte && is_32bit && d.dst_gpr.is_some() {
+                    d.writes_zext32 = true;
+                }
+                if rex_w && m.rm_reg.is_some() {
+                    if subop == 0 || subop == 5 {
+                        d.is_addsub64_imm = true;
+                    }
+                    if m.rm_reg == Some(REG_RSP) && matches!(subop, 0 | 4 | 5) {
+                        d.is_valid_rsp_write = true;
+                    }
                 }
             } else if isz == 1 {
                 let v = code[imm_pos] as i8;
@@ -507,35 +617,81 @@ fn decode_primary(
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, false, 0)?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if op == 0x84 {
+                    1
+                } else if rex_w {
+                    8
+                } else if pfx_66 {
+                    2
+                } else {
+                    4
+                };
+            }
             Ok(d)
         }
 
         0x86 | 0x87 => {
+            let is_byte = op == 0x86;
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, true, 0)?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
-            d.dst_gpr = Some(m.reg);
+            d.dst_gpr = Some(if is_byte { gpr8(m.reg, has_rex) } else { m.reg });
             if let Some(rm) = m.rm_reg {
-                d.extra_written_gprs |= 1u16 << rm;
+                let r = if is_byte { gpr8(rm, has_rex) } else { rm };
+                d.extra_written_gprs |= 1u16 << r;
             }
             Ok(d)
         }
 
         0x88..=0x8B => {
             let dst_is_rm = (op & 2) == 0;
+            let is_byte = (op & 1) == 0;
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, dst_is_rm, 0)?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if is_byte {
+                    1
+                } else if rex_w {
+                    8
+                } else if pfx_66 {
+                    2
+                } else {
+                    4
+                };
+            }
             if dst_is_rm {
-                d.dst_gpr = m.rm_reg;
-                if rex_w && op == 0x89 && m.rm_reg.is_some() {
+                d.dst_gpr = m.rm_reg.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
+                if !is_byte && is_32bit && d.dst_gpr.is_some() {
+                    d.writes_zext32 = true;
+                }
+                if rex_w
+                    && op == 0x89
+                    && let Some(rm) = m.rm_reg
+                {
                     d.mov64_src_gpr = Some(m.reg);
+                    if rm == REG_RBP && m.reg == REG_RSP {
+                        d.is_valid_rbp_write = true;
+                    }
+                    if rm == REG_RSP && m.reg == REG_RBP {
+                        d.is_valid_rsp_write = true;
+                    }
                 }
             } else {
-                d.dst_gpr = Some(m.reg);
+                d.dst_gpr = Some(if is_byte { gpr8(m.reg, has_rex) } else { m.reg });
+                if !is_byte && is_32bit {
+                    d.writes_zext32 = true;
+                }
                 if rex_w && op == 0x8B {
                     if let Some(rm) = m.rm_reg {
                         d.mov64_src_gpr = Some(rm);
+                        if m.reg == REG_RBP && rm == REG_RSP {
+                            d.is_valid_rbp_write = true;
+                        }
+                        if m.reg == REG_RSP && rm == REG_RBP {
+                            d.is_valid_rsp_write = true;
+                        }
                     } else {
                         d.is_mov64_load = true;
                     }
@@ -552,6 +708,9 @@ fn decode_primary(
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
             d.dst_gpr = Some(m.reg);
+            if is_32bit {
+                d.writes_zext32 = true;
+            }
             match m.mem {
                 MemAccess::RipRel { .. } => d.is_lea_rip = true,
                 MemAccess::Reg { .. } => d.is_lea_reg = true,
@@ -628,7 +787,7 @@ fn decode_primary(
         0xB0..=0xB7 => {
             let _ = read_u8(code, pos, start)?;
             let mut d = DecodedInst::simple((pos - start) + 1, FlowKind::Fallthrough);
-            d.dst_gpr = Some((op & 7) | (rex_b << 3));
+            d.dst_gpr = Some(gpr8((op & 7) | (rex_b << 3), has_rex));
             Ok(d)
         }
         0xB8..=0xBF => {
@@ -647,11 +806,18 @@ fn decode_primary(
             d.dst_gpr = Some(reg);
             if isz == 4 {
                 d.mov_imm_reg = Some((reg, read_i32(code, pos, start)? as u32));
+                d.writes_zext32 = true;
+            } else if isz == 8 {
+                let v = read_u64(code, pos, start)?;
+                if v < 0x2_0000_0000 {
+                    d.is_imm64_lt_8g = true;
+                }
             }
             Ok(d)
         }
 
         0xC0 | 0xC1 => {
+            let is_byte = op == 0xC0;
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, true, 1)?;
             let total = (pos - start) + m.extra_bytes + 1;
             if start + total > code.len() {
@@ -659,14 +825,21 @@ fn decode_primary(
             }
             let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
             d.mem = m.mem;
-            d.dst_gpr = m.rm_reg;
+            d.dst_gpr = m.rm_reg.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
+            if !is_byte && is_32bit && d.dst_gpr.is_some() {
+                d.writes_zext32 = true;
+            }
             Ok(d)
         }
         0xD0..=0xD3 => {
+            let is_byte = (op & 1) == 0;
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, true, 0)?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
-            d.dst_gpr = m.rm_reg;
+            d.dst_gpr = m.rm_reg.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
+            if !is_byte && is_32bit && d.dst_gpr.is_some() {
+                d.writes_zext32 = true;
+            }
             Ok(d)
         }
 
@@ -693,7 +866,8 @@ fn decode_primary(
         }
 
         0xC6 | 0xC7 => {
-            let isz = if op == 0xC6 { 1 } else { imm_sz(rex_w, pfx_66) };
+            let is_byte = op == 0xC6;
+            let isz = if is_byte { 1 } else { imm_sz(rex_w, pfx_66) };
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, true, isz)?;
             if (m.reg & 7) != 0 {
                 return err_inv(start, "invalid mov r/m, imm subop");
@@ -705,12 +879,18 @@ fn decode_primary(
             }
             let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
             d.mem = m.mem;
-            d.dst_gpr = m.rm_reg;
+            d.dst_gpr = m.rm_reg.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
             if op == 0xC7
                 && isz == 4
                 && let Some(rm) = m.rm_reg
             {
-                d.mov_imm_reg = Some((rm, read_i32(code, imm_pos, start)? as u32));
+                let v = read_i32(code, imm_pos, start)?;
+                d.mov_imm_reg = Some((rm, v as u32));
+                if is_32bit {
+                    d.writes_zext32 = true;
+                } else if rex_w && v >= 0 {
+                    d.is_imm64_lt_8g = true;
+                }
             }
             Ok(d)
         }
@@ -718,6 +898,8 @@ fn decode_primary(
         0xC9 => {
             let mut d = DecodedInst::simple(pos - start, FlowKind::Fallthrough);
             d.extra_written_gprs = (1 << REG_RSP) | (1 << REG_RBP);
+            d.is_valid_rbp_write = true;
+            d.is_valid_rsp_write = true;
             Ok(d)
         }
 
@@ -765,9 +947,10 @@ fn decode_primary(
         }
 
         0xF6 | 0xF7 => {
+            let is_byte = op == 0xF6;
             let subop = (read_u8(code, pos, start)? >> 3) & 7;
             let isz = if subop <= 1 {
-                if op == 0xF6 { 1 } else { imm_sz(rex_w, pfx_66) }
+                if is_byte { 1 } else { imm_sz(rex_w, pfx_66) }
             } else {
                 0
             };
@@ -787,8 +970,24 @@ fn decode_primary(
             }
             let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
             d.mem = m.mem;
+            if !matches!(subop, 2 | 3) && matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if is_byte {
+                    1
+                } else if rex_w {
+                    8
+                } else if pfx_66 {
+                    2
+                } else {
+                    4
+                };
+            }
             match subop {
-                2 | 3 => d.dst_gpr = m.rm_reg,
+                2 | 3 => {
+                    d.dst_gpr = m.rm_reg.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
+                    if !is_byte && is_32bit && d.dst_gpr.is_some() {
+                        d.writes_zext32 = true;
+                    }
+                }
                 4..=7 => d.extra_written_gprs = (1 << 0) | (1 << 2),
                 _ => {}
             }
@@ -802,7 +1001,7 @@ fn decode_primary(
             }
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
-            d.dst_gpr = m.rm_reg;
+            d.dst_gpr = m.rm_reg.map(|r| gpr8(r, has_rex));
             Ok(d)
         }
         0xFF => {
@@ -814,6 +1013,9 @@ fn decode_primary(
                         DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
                     d.mem = m.mem;
                     d.dst_gpr = m.rm_reg;
+                    if is_32bit && d.dst_gpr.is_some() {
+                        d.writes_zext32 = true;
+                    }
                     Ok(d)
                 }
                 2 => {
@@ -850,6 +1052,9 @@ fn decode_primary(
                     let mut d =
                         DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
                     d.mem = m.mem;
+                    if matches!(m.mem, MemAccess::RipRel { .. }) {
+                        d.rip_load_bytes = 8;
+                    }
                     Ok(d)
                 }
                 _ => err_inv(start, "invalid 0xFF /7"),
@@ -869,10 +1074,13 @@ fn decode_0f(
     pfx_66: bool,
     pfx_f2: bool,
     pfx_f3: bool,
+    has_rex: bool,
+    rex_w: bool,
     rex_r: u8,
     rex_x: u8,
     rex_b: u8,
 ) -> Result<DecodedInst, VerifyError> {
+    let is_32bit = !rex_w && !pfx_66;
     match op2 {
         0x05 => err_op(start, "syscall", op2),
         0x07 => err_op(start, "sysret", op2),
@@ -899,6 +1107,19 @@ fn decode_0f(
             d.mem = m.mem;
             d.dst_gpr = Some(m.reg);
             d.is_cmov = true;
+            d.is_cmova = op2 == 0x47;
+            if is_32bit {
+                d.writes_zext32 = true;
+            }
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if rex_w {
+                    8
+                } else if pfx_66 {
+                    2
+                } else {
+                    4
+                };
+            }
             Ok(d)
         }
 
@@ -923,7 +1144,7 @@ fn decode_0f(
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, true, 0)?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
-            d.dst_gpr = m.rm_reg;
+            d.dst_gpr = m.rm_reg.map(|r| gpr8(r, has_rex));
             Ok(d)
         }
 
@@ -992,21 +1213,41 @@ fn decode_0f(
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
             d.dst_gpr = Some(m.reg);
+            if is_32bit || matches!(op2, 0xB6 | 0xB7) {
+                d.writes_zext32 = true;
+            }
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = match op2 {
+                    0xB6 | 0xBE => 1,
+                    0xB7 | 0xBF => 2,
+                    _ if rex_w => 8,
+                    _ if pfx_66 => 2,
+                    _ => 4,
+                };
+            }
             Ok(d)
         }
 
         0xB0 | 0xB1 | 0xC0 | 0xC1 => {
+            let is_byte = (op2 & 1) == 0;
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, true, 0)?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
-            d.dst_gpr = m.rm_reg;
-            d.extra_written_gprs = if op2 <= 0xB1 { 1 << 0 } else { 1u16 << m.reg };
+            d.dst_gpr = m.rm_reg.map(|r| if is_byte { gpr8(r, has_rex) } else { r });
+            d.extra_written_gprs = if op2 <= 0xB1 {
+                1 << 0
+            } else {
+                1u16 << if is_byte { gpr8(m.reg, has_rex) } else { m.reg }
+            };
             Ok(d)
         }
 
         0xC8..=0xCF => {
             let mut d = DecodedInst::simple(pos - start, FlowKind::Fallthrough);
             d.dst_gpr = Some((op2 & 7) | (rex_b << 3));
+            if is_32bit {
+                d.writes_zext32 = true;
+            }
             Ok(d)
         }
 
@@ -1026,10 +1267,31 @@ fn decode_0f(
             let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, is_write, 0)?;
             let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
             d.mem = m.mem;
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if matches!(op2, 0x2E | 0x2F) {
+                    if pfx_66 { 8 } else { 4 }
+                } else if pfx_f3 || pfx_f2 {
+                    if pfx_f2 || (op2 == 0x7E && pfx_f3) {
+                        8
+                    } else {
+                        4
+                    }
+                } else if matches!(op2, 0x12 | 0x16 | 0x6E | 0x7E) && !pfx_f3 {
+                    if rex_w { 8 } else { 4 }
+                } else {
+                    16
+                };
+            }
             if matches!(op2, 0x2C | 0x2D | 0x50 | 0xD7) {
                 d.dst_gpr = Some(m.reg);
+                if !rex_w {
+                    d.writes_zext32 = true;
+                }
             } else if op2 == 0x7E && !pfx_f3 {
                 d.dst_gpr = m.rm_reg;
+                if !rex_w && d.dst_gpr.is_some() {
+                    d.writes_zext32 = true;
+                }
             }
             Ok(d)
         }
@@ -1042,8 +1304,18 @@ fn decode_0f(
             }
             let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
             d.mem = m.mem;
+            if matches!(m.mem, MemAccess::RipRel { .. }) {
+                d.rip_load_bytes = if pfx_f2 {
+                    8
+                } else if pfx_f3 {
+                    4
+                } else {
+                    16
+                };
+            }
             if op2 == 0xC5 {
                 d.dst_gpr = Some(m.reg);
+                d.writes_zext32 = true;
             }
             Ok(d)
         }
@@ -1072,6 +1344,9 @@ fn decode_0f38(
     let m = decode_modrm(code, pos, start, rex_r, rex_x, rex_b, is_write, 0)?;
     let mut d = DecodedInst::simple((pos - start) + m.extra_bytes, FlowKind::Fallthrough);
     d.mem = m.mem;
+    if matches!(m.mem, MemAccess::RipRel { .. }) {
+        d.rip_load_bytes = 16;
+    }
     if matches!(op3, 0xF0 | 0xF6) || (op3 == 0xF1 && pfx_f2) {
         d.dst_gpr = Some(m.reg);
     } else if op3 == 0xF1 && !pfx_f2 {
@@ -1097,6 +1372,9 @@ fn decode_0f3a(
     }
     let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
     d.mem = m.mem;
+    if matches!(m.mem, MemAccess::RipRel { .. }) {
+        d.rip_load_bytes = 16;
+    }
     if is_pextr {
         d.dst_gpr = m.rm_reg;
     } else if matches!(op3, 0x61 | 0x63) {
@@ -1108,9 +1386,18 @@ fn decode_0f3a(
 
 fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, VerifyError> {
     let lead = code[pos];
-    let (map, pp, rex_r, rex_x, rex_b, opcode_pos) = if lead == 0xC5 {
+    let (map, pp, vex_w, vex_l, rex_r, rex_x, rex_b, opcode_pos) = if lead == 0xC5 {
         let b1 = read_u8(code, pos + 1, start)?;
-        (1u8, b1 & 3, (!b1 >> 7) & 1, 0u8, 0u8, pos + 2)
+        (
+            1u8,
+            b1 & 3,
+            false,
+            (b1 >> 2) & 1 != 0,
+            (!b1 >> 7) & 1,
+            0u8,
+            0u8,
+            pos + 2,
+        )
     } else {
         let b1 = read_u8(code, pos + 1, start)?;
         let b2 = read_u8(code, pos + 2, start)?;
@@ -1121,6 +1408,8 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
         (
             mmmmm,
             b2 & 3,
+            (b2 >> 7) & 1 != 0,
+            (b2 >> 2) & 1 != 0,
             (!b1 >> 7) & 1,
             (!b1 >> 6) & 1,
             (!b1 >> 5) & 1,
@@ -1138,24 +1427,74 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
         ));
     }
 
-    // Strict x86-64-v3 VEX opcode allowlist: reject AVX-512 `k*` mask ops (e.g.
-    // `kmovw m16, k1` at map 1 `0x91`), `vmaskmovdqu` (`0xF7` implicit `[rdi]`
-    // write), and non-v3 encodings.
-    if map == 1 {
-        let allowed_map1 = matches!(
-            op,
-            0x10..=0x17
-                | 0x28..=0x2F
-                | 0x50..=0x76
-                | 0x7E
-                | 0x7F
-                | 0xC2
-                | 0xC4..=0xC6
-                | 0xD0..=0xFE
-        ) && op != 0xF7;
-        if !allowed_map1 {
-            return err_op(start, "vex_map1_disallowed", op);
+    // Strict x86-64-v3 VEX opcode allowlists across all three VEX opcode maps:
+    // rejects AVX-512 `k*` mask ops (`kmovw` at map 1 `0x91`), `vmaskmovdqu`
+    // (`0xF7` implicit `[rdi]` write), AMX `tilestored` (map 2 `0x4B`),
+    // `cmpccxadd` (map 2 `0xE0..=0xEF`), and other non-v3 encodings.
+    match map {
+        1 => {
+            let allowed_map1 = matches!(
+                op,
+                0x10..=0x17
+                    | 0x28..=0x2F
+                    | 0x50..=0x76
+                    | 0x7E
+                    | 0x7F
+                    | 0xC2
+                    | 0xC4..=0xC6
+                    | 0xD0..=0xFE
+            ) && op != 0xF7;
+            if !allowed_map1 {
+                return err_op(start, "vex_map1_disallowed", op);
+            }
         }
+        2 => {
+            let allowed_map2 = matches!(
+                op,
+                0x00..=0x0F
+                    | 0x13
+                    | 0x16..=0x1A
+                    | 0x1C..=0x1E
+                    | 0x20..=0x25
+                    | 0x28..=0x2F
+                    | 0x30..=0x41
+                    | 0x45..=0x47
+                    | 0x58..=0x5A
+                    | 0x78..=0x79
+                    | 0x8C
+                    | 0x8E
+                    | 0x90..=0x93
+                    | 0x96..=0x9F
+                    | 0xA6..=0xAF
+                    | 0xB6..=0xBF
+                    | 0xF2..=0xF3
+                    | 0xF5..=0xF7
+            );
+            if !allowed_map2 {
+                return err_op(start, "vex_map2_disallowed", op);
+            }
+        }
+        3 => {
+            let allowed_map3 = matches!(
+                op,
+                0x00..=0x02
+                    | 0x04..=0x06
+                    | 0x08..=0x0F
+                    | 0x14..=0x19
+                    | 0x1D
+                    | 0x20..=0x22
+                    | 0x38..=0x39
+                    | 0x40..=0x42
+                    | 0x46
+                    | 0x4A..=0x4C
+                    | 0x60..=0x63
+                    | 0xF0
+            );
+            if !allowed_map3 {
+                return err_op(start, "vex_map3_disallowed", op);
+            }
+        }
+        _ => unreachable!(),
     }
 
     let imm_bytes = usize::from(match map {
@@ -1175,7 +1514,7 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
             }
         }
         2 => matches!(op, 0x2E | 0x2F | 0x8E),
-        3 => matches!(op, 0x14..=0x17 | 0x19 | 0x39),
+        3 => matches!(op, 0x14..=0x17 | 0x19 | 0x1D | 0x39),
         _ => false,
     };
     let m = decode_modrm(
@@ -1187,18 +1526,41 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
     }
     let mut d = DecodedInst::simple(total, FlowKind::Fallthrough);
     d.mem = m.mem;
+    if matches!(m.mem, MemAccess::RipRel { .. }) {
+        d.rip_load_bytes =
+            if map == 2 && matches!(op, 0xF2..=0xF3 | 0xF5..=0xF7) || map == 3 && op == 0xF0 {
+                if vex_w { 8 } else { 4 }
+            } else if vex_l {
+                32
+            } else if pp == 3 {
+                8
+            } else if pp == 2 {
+                4
+            } else {
+                16
+            };
+    }
 
     match map {
         1 => {
             if matches!(op, 0x2C | 0x2D | 0x50 | 0xC5 | 0xD7) {
                 d.dst_gpr = Some(m.reg);
+                if !vex_w {
+                    d.writes_zext32 = true;
+                }
             } else if op == 0x7E && pp != 2 {
                 d.dst_gpr = m.rm_reg;
+                if !vex_w && d.dst_gpr.is_some() {
+                    d.writes_zext32 = true;
+                }
             }
         }
         2 => {
             if matches!(op, 0xF2 | 0xF5 | 0xF6 | 0xF7) {
                 d.dst_gpr = Some(m.reg);
+                if !vex_w {
+                    d.writes_zext32 = true;
+                }
                 if op == 0xF6 && lead == 0xC4 {
                     let vvvv = (!code[pos + 2] >> 3) & 0x0F;
                     d.extra_written_gprs |= 1u16 << vvvv;
@@ -1206,13 +1568,22 @@ fn decode_vex(code: &[u8], pos: usize, start: usize) -> Result<DecodedInst, Veri
             } else if op == 0xF3 && lead == 0xC4 {
                 let vvvv = (!code[pos + 2] >> 3) & 0x0F;
                 d.dst_gpr = Some(vvvv);
+                if !vex_w {
+                    d.writes_zext32 = true;
+                }
             }
         }
         3 => {
             if op == 0xF0 {
                 d.dst_gpr = Some(m.reg);
+                if !vex_w {
+                    d.writes_zext32 = true;
+                }
             } else if matches!(op, 0x14..=0x17) {
                 d.dst_gpr = m.rm_reg;
+                if !vex_w && d.dst_gpr.is_some() {
+                    d.writes_zext32 = true;
+                }
             } else if matches!(op, 0x61 | 0x63) {
                 d.extra_written_gprs |= 1 << 1;
             }
