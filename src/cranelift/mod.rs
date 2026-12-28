@@ -551,6 +551,7 @@ impl CompiledModule {
             }
             compiled
         };
+        pic.verify(num_imported).map_err(CompileError::Verify)?;
         let arena = CodeArena::publish(&pic.code).map_err(CompileError::Memory)?;
 
         Ok(Self::from_parts(
@@ -744,6 +745,17 @@ pub(crate) fn compile_osr_entry(
     }
 
     pb.traps.sort_unstable_by_key(|t| t.pc_off);
+    let osr_entries = [bridge_off, osr_entry_off];
+    let osr_traps: Vec<u32> = pb.traps.iter().map(|t| t.pc_off).collect();
+    let osr_meta = crate::verify::VerifyMetadata {
+        mode: crate::verify::VerifyMode::Universal,
+        entry_offsets: &osr_entries,
+        trap_pcs: &osr_traps,
+        stack_map_pcs: &[],
+        handler_pcs: &[],
+        trusted_trampoline_end: 0,
+    };
+    crate::verify::verify_x64_v3(&pb.code, &osr_meta).map_err(CompileError::Verify)?;
     let arena = CodeArena::publish(&pb.code).map_err(CompileError::Memory)?;
     Ok(Some(Arc::new(OsrEntry {
         arena,

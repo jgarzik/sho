@@ -347,7 +347,7 @@ pub(crate) fn decode_cached_pic(
     }
     debug_assert_eq!(pos, bytes.len());
 
-    Some(PicCompilation {
+    let pic = PicCompilation {
         code,
         func_offsets,
         clif_deltas,
@@ -360,7 +360,9 @@ pub(crate) fn decode_cached_pic(
         stack_maps: Vec::new(),
         stack_map_offsets: Vec::new(),
         osr_sites: Vec::new(),
-    })
+    };
+    pic.verify(num_imported).ok()?;
+    Some(pic)
 }
 
 #[cfg(test)]
@@ -424,7 +426,7 @@ mod tests {
         let pic = PicCompilation {
             code: vec![0x90, 0x90, 0xc3, 0x0f, 0x0b, 0xc3],
             func_offsets: vec![CodeOffset(0), CodeOffset(5)],
-            clif_deltas: vec![0, -3],
+            clif_deltas: vec![0, -2],
             traps: vec![TrapSite::new(3, 1)],
             fuel_in_r13: false,
             epoch_preemption: false,
@@ -490,11 +492,23 @@ mod tests {
 
         // Duplicate trap pc_off must fail open.
         let dup_pic = PicCompilation {
+            code: pic.code.clone(),
+            func_offsets: pic.func_offsets.clone(),
+            clif_deltas: pic.clif_deltas.clone(),
             traps: vec![TrapSite::new(3, 1), TrapSite::new(3, 1)],
             ..pic
         };
         let dup_encoded = encode_cached_pic(&key, &dup_pic).expect("encode dup");
         assert!(decode_cached_pic(&dup_encoded, &key, 2, 1, 1024).is_none());
+
+        // Cached artifact containing a forbidden `syscall` (0F 05) must fail open.
+        let bad_code_pic = PicCompilation {
+            code: vec![0x0f, 0x05, 0xc3, 0x0f, 0x0b, 0xc3],
+            traps: vec![TrapSite::new(3, 1)],
+            ..dup_pic
+        };
+        let bad_code_encoded = encode_cached_pic(&key, &bad_code_pic).expect("encode bad");
+        assert!(decode_cached_pic(&bad_code_encoded, &key, 2, 1, 1024).is_none());
     }
 
     #[test]
