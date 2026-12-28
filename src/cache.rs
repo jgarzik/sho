@@ -14,8 +14,10 @@
 
 use crate::aot::AOT_ABI_VERSION;
 use crate::compile::{CompileConfig, PicCompilation};
-use crate::memory::CodeOffset;
+use crate::memory::{CodeArena, CodeOffset};
+use crate::os_ipc::SharedCodeMemfd;
 use crate::trap::{TrapCode, TrapSite};
+use crate::verify::{VerifyMetadata, VerifyMode, verify_x64_v3};
 
 const CACHE_MAGIC: [u8; 8] = *b"SHOCACHE";
 const CACHE_FORMAT_VERSION: u32 = 2;
@@ -86,6 +88,15 @@ pub trait CodeCache: Send + Sync {
 
     /// Authenticates and persists `artifact` under `key` (best-effort, fail-open).
     fn store(&self, key: &CodeCacheKey, artifact: &[u8]);
+
+    /// Optional zero-copy cross-process code-sharing fast path: loads a
+    /// kernel-sealed read-only [`SharedCodeMemfd`] (`F_SEAL_WRITE | SHRINK |
+    /// GROW | SEAL`) paired with its metadata trailer (produced by
+    /// [`split_cached_pic_for_shared_memfd`]). Returns `None` by default so
+    /// callers fall back seamlessly to [`Self::load`].
+    fn load_shared_memfd(&self, _key: &CodeCacheKey) -> Option<(SharedCodeMemfd, Vec<u8>)> {
+        None
+    }
 }
 
 /// Returns a deterministic bitmask of host x86-64-v3 CPU features relevant to
@@ -365,6 +376,205 @@ pub(crate) fn decode_cached_pic(
     Some(pic)
 }
 
+/// Splits an authenticated `SHOCACHE` Cranelift PIC artifact into a sealed
+/// read-only [`SharedCodeMemfd`] containing the raw machine code and a compact
+/// metadata trailer (`header + func_offsets + clif_deltas + traps`, omitting
+/// the code bytes) suitable for zero-copy cross-process sharing over
+/// `SCM_RIGHTS`.
+///
+/// Returns `None` if `artifact` is malformed or `memfd` creation fails.
+pub fn split_cached_pic_for_shared_memfd(artifact: &[u8]) -> Option<(SharedCodeMemfd, Vec<u8>)> {
+    if artifact.len() < HEADER_BYTES || artifact[0..8] != CACHE_MAGIC {
+        return None;
+    }
+    let read_u32 =
+        |off: usize| -> u32 { u32::from_le_bytes(artifact[off..off + 4].try_into().unwrap()) };
+    if read_u32(8) != CACHE_FORMAT_VERSION {
+        return None;
+    }
+    let code_len = read_u32(80) as usize;
+    let func_len = read_u32(84) as usize;
+    let delta_len = read_u32(88) as usize;
+    let traps_len = read_u32(92) as usize;
+    if code_len == 0 || func_len != delta_len {
+        return None;
+    }
+    let tables_len = func_len
+        .checked_mul(4)?
+        .checked_add(delta_len.checked_mul(4)?)?
+        .checked_add(traps_len.checked_mul(5)?)?;
+    let expected_total = HEADER_BYTES
+        .checked_add(code_len)?
+        .checked_add(tables_len)?;
+    if artifact.len() != expected_total {
+        return None;
+    }
+    let code = &artifact[HEADER_BYTES..HEADER_BYTES + code_len];
+    let memfd = SharedCodeMemfd::from_code("sho-pic-code", code).ok()?;
+    let mut meta = Vec::with_capacity(HEADER_BYTES + tables_len);
+    meta.extend_from_slice(&artifact[..HEADER_BYTES]);
+    meta.extend_from_slice(&artifact[HEADER_BYTES + code_len..]);
+    Some((memfd, meta))
+}
+
+/// Validated metadata decoded alongside a [`SharedCodeMemfd`] without copying
+/// the executable machine-code pages.
+pub(crate) struct DecodedSharedPic {
+    pub arena: CodeArena,
+    pub func_offsets: Vec<CodeOffset>,
+    pub clif_deltas: Vec<i32>,
+    pub traps: Vec<TrapSite>,
+    pub fuel_in_r13: bool,
+    pub epoch_preemption: bool,
+}
+
+/// Maps `memfd` as shared `PROT_READ | PROT_EXEC`, validates `meta` against
+/// `expected_key`, and runs [`verify_x64_v3`] fail-closed directly over the
+/// immutable sealed RX pages (immune to TOCTOU because `F_SEAL_WRITE` is
+/// verified before mapping).
+pub(crate) fn decode_and_verify_shared_pic_memfd(
+    memfd: &SharedCodeMemfd,
+    meta: &[u8],
+    expected_key: &CodeCacheKey,
+    expected_funcs: usize,
+    num_imported: usize,
+    max_code_bytes: usize,
+) -> Option<DecodedSharedPic> {
+    if meta.len() < HEADER_BYTES || meta[0..8] != CACHE_MAGIC {
+        return None;
+    }
+    let read_u32 =
+        |off: usize| -> u32 { u32::from_le_bytes(meta[off..off + 4].try_into().unwrap()) };
+    let read_u64 =
+        |off: usize| -> u64 { u64::from_le_bytes(meta[off..off + 8].try_into().unwrap()) };
+
+    if read_u32(8) != CACHE_FORMAT_VERSION {
+        return None;
+    }
+    if read_u64(12) != expected_key.abi_version
+        || read_u64(20) != expected_key.cpu_features
+        || read_u64(28) != expected_key.compiler_fingerprint
+        || read_u64(36) != expected_key.config_hash
+    {
+        return None;
+    }
+    if meta[44..76] != expected_key.wasm_hash {
+        return None;
+    }
+    let tier = meta[76];
+    let fuel_in_r13_byte = meta[77];
+    let epoch_preemption_byte = meta[78];
+    let pad = meta[79];
+    if tier != expected_key.tier || fuel_in_r13_byte > 1 || epoch_preemption_byte > 1 || pad != 0 {
+        return None;
+    }
+    if tier == CACHE_TIER_CRANELIFT && fuel_in_r13_byte != 0 {
+        return None;
+    }
+    let fuel_in_r13 = fuel_in_r13_byte != 0;
+    let epoch_preemption = epoch_preemption_byte != 0;
+
+    let code_len = read_u32(80) as usize;
+    let func_len = read_u32(84) as usize;
+    let delta_len = read_u32(88) as usize;
+    let traps_len = read_u32(92) as usize;
+    if code_len == 0
+        || code_len != memfd.code_len()
+        || code_len > max_code_bytes
+        || func_len != expected_funcs
+        || delta_len != expected_funcs
+        || num_imported > expected_funcs
+    {
+        return None;
+    }
+    let expected_meta_len = HEADER_BYTES
+        .checked_add(func_len.checked_mul(4)?)?
+        .checked_add(delta_len.checked_mul(4)?)?
+        .checked_add(traps_len.checked_mul(5)?)?;
+    if meta.len() != expected_meta_len {
+        return None;
+    }
+
+    let mut pos = HEADER_BYTES;
+    let mut func_offsets = Vec::with_capacity(func_len);
+    for _ in 0..func_len {
+        let off = u32::from_le_bytes(meta[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if off >= code_len {
+            return None;
+        }
+        func_offsets.push(CodeOffset(off));
+    }
+
+    let mut clif_deltas = Vec::with_capacity(delta_len);
+    for (idx, &off) in func_offsets.iter().enumerate() {
+        let delta = i32::from_le_bytes(meta[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if idx < num_imported && delta != 0 {
+            return None;
+        }
+        if delta != 0 {
+            let target = (off.0 as i64).checked_add(i64::from(delta))?;
+            if target < 0 || (target as usize) >= code_len {
+                return None;
+            }
+        }
+        clif_deltas.push(delta);
+    }
+
+    let mut traps = Vec::with_capacity(traps_len);
+    let mut prev_pc: Option<u32> = None;
+    for _ in 0..traps_len {
+        let pc_off = u32::from_le_bytes(meta[pos..pos + 4].try_into().unwrap());
+        let trap_code = meta[pos + 4];
+        pos += 5;
+        if (pc_off as usize) >= code_len {
+            return None;
+        }
+        if TrapCode::from_u64(u64::from(trap_code)) == TrapCode::None {
+            return None;
+        }
+        if prev_pc.is_some_and(|p| pc_off <= p) {
+            return None;
+        }
+        prev_pc = Some(pc_off);
+        traps.push(TrapSite::new(pc_off, trap_code));
+    }
+    debug_assert_eq!(pos, meta.len());
+
+    // Map `MAP_SHARED` `PROT_READ | PROT_EXEC` (re-verifies all 4 seals & size)
+    // and run structural x86-64-v3 verification directly on the sealed pages.
+    let arena = memfd.to_code_arena().ok()?;
+    let mut entries = Vec::with_capacity(func_offsets.len() * 2);
+    for (i, off) in func_offsets.iter().enumerate() {
+        entries.push(off.0);
+        if let Some(&delta) = clif_deltas.get(i)
+            && delta != 0
+        {
+            entries.push(((off.0 as i64) + i64::from(delta)) as usize);
+        }
+    }
+    let trap_pcs: Vec<u32> = traps.iter().map(|t| t.pc_off).collect();
+    let verify_meta = VerifyMetadata {
+        mode: VerifyMode::Universal,
+        entry_offsets: &entries,
+        trap_pcs: &trap_pcs,
+        stack_map_pcs: &[],
+        handler_pcs: &[],
+        trusted_trampoline_end: 0,
+    };
+    verify_x64_v3(arena.as_bytes(), &verify_meta).ok()?;
+
+    Some(DecodedSharedPic {
+        arena,
+        func_offsets,
+        clif_deltas,
+        traps,
+        fuel_in_r13,
+        epoch_preemption,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -541,5 +751,101 @@ mod tests {
                 Ok(vec![Val::I32(42)])
             );
         }
+    }
+
+    #[test]
+    fn shared_memfd_code_cache_roundtrip_and_tampered_code_rejection() {
+        struct SharedMemfdCodeCache {
+            inner: MemCodeCache,
+            shared_hits: AtomicUsize,
+            corrupt_syscall: bool,
+        }
+
+        impl CodeCache for SharedMemfdCodeCache {
+            fn hash_wasm(&self, wasm_bytes: &[u8]) -> [u8; 32] {
+                self.inner.hash_wasm(wasm_bytes)
+            }
+
+            fn load(&self, key: &CodeCacheKey) -> Option<Vec<u8>> {
+                self.inner.load(key)
+            }
+
+            fn store(&self, key: &CodeCacheKey, artifact: &[u8]) {
+                self.inner.store(key, artifact);
+            }
+
+            fn load_shared_memfd(&self, key: &CodeCacheKey) -> Option<(SharedCodeMemfd, Vec<u8>)> {
+                let raw = self
+                    .inner
+                    .map
+                    .lock()
+                    .unwrap()
+                    .get(&key.to_key_bytes())
+                    .cloned()?;
+                let (memfd, meta) = split_cached_pic_for_shared_memfd(&raw)?;
+                if self.corrupt_syscall {
+                    // Replace code bytes with a forbidden `syscall` (`0f 05`) of identical length.
+                    let mut bad = vec![0x90u8; memfd.code_len()];
+                    bad[0] = 0x0f;
+                    bad[1] = 0x05;
+                    let bad_memfd = SharedCodeMemfd::from_code("bad-code", &bad).ok()?;
+                    return Some((bad_memfd, meta));
+                }
+                self.shared_hits.fetch_add(1, Ordering::Relaxed);
+                Some((memfd, meta))
+            }
+        }
+
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f,
+            0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd',
+            0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ];
+        let cache = Arc::new(SharedMemfdCodeCache {
+            inner: MemCodeCache::new(),
+            shared_hits: AtomicUsize::new(0),
+            corrupt_syscall: false,
+        });
+        let engine = Engine::new().with_code_cache(cache.clone());
+
+        let m1 = engine.compile_optimized(wasm).expect("compile 1");
+        assert_eq!(cache.inner.stores.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.shared_hits.load(Ordering::Relaxed), 0);
+
+        // Second compile hits `load_shared_memfd` (never falls back to `load`).
+        let m2 = engine.compile_optimized(wasm).expect("compile 2");
+        assert_eq!(cache.shared_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.inner.hits.load(Ordering::Relaxed), 0);
+
+        for m in [m1, m2] {
+            let mut inst =
+                Instance::instantiate(m, &Imports::new(), InstanceConfig::default()).unwrap();
+            assert_eq!(
+                inst.call("add", &[Val::I32(100), Val::I32(23)]),
+                Ok(vec![Val::I32(123)])
+            );
+        }
+
+        // Tampered SharedCodeMemfd containing `syscall` MUST be rejected by
+        // `decode_and_verify_shared_pic_memfd` and fail open cleanly.
+        let key = CodeCacheKey::for_cranelift(cache.hash_wasm(wasm), CompileConfig::default());
+        let raw = cache
+            .inner
+            .map
+            .lock()
+            .unwrap()
+            .get(&key.to_key_bytes())
+            .cloned()
+            .unwrap();
+        let (good_memfd, meta) = split_cached_pic_for_shared_memfd(&raw).unwrap();
+        let mut bad_bytes = vec![0x90u8; good_memfd.code_len()];
+        bad_bytes[0] = 0x0f;
+        bad_bytes[1] = 0x05;
+        let bad_memfd = SharedCodeMemfd::from_code("bad", &bad_bytes).unwrap();
+        assert!(
+            decode_and_verify_shared_pic_memfd(&bad_memfd, &meta, &key, 1, 0, 1024 * 1024)
+                .is_none(),
+            "SharedCodeMemfd with forbidden syscall must fail verification"
+        );
     }
 }

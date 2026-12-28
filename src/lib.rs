@@ -61,7 +61,7 @@ pub(crate) mod x64;
 pub use binary::{
     DecodeConfig, DecodeError, GlobalType, HeapType, Limits, MemType, RefType, TableType, ValType,
 };
-pub use cache::{CodeCache, CodeCacheKey};
+pub use cache::{CodeCache, CodeCacheKey, split_cached_pic_for_shared_memfd};
 pub use compile::{CompileConfig, CompileError, CompiledModule as Module};
 pub use gc::{GcRef, I31};
 pub use ipc::{
@@ -72,7 +72,7 @@ pub use kernel::{
     CompletionRing, Cqe, CqeResult, DomainHandle, DomainOutcome, DomainSpec, DomainStats, Kernel,
     LogSink, NativeRing, NativeRingCancelHandle, NativeSqe, PrecompiledModule, RingError, Sqe,
 };
-pub use os_ipc::{MAX_SCM_FDS, OsChannelFds, OsProcessChannel};
+pub use os_ipc::{MAX_SCM_FDS, OsChannelFds, OsProcessChannel, SharedCodeMemfd};
 pub use runtime::{
     ExnRef, ExternVal, FuncHandle, GlobalHandle, GuestMemoryError, HostCallback, HostCaller,
     HostError, Imports, Instance, InstanceConfig, InstanceId, LinkError, MemoryHandle, Store,

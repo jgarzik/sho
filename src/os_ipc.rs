@@ -15,6 +15,7 @@
 //! - All received `SCM_RIGHTS` descriptors are requested with
 //!   `MSG_CMSG_CLOEXEC` and bounded by [`MAX_SCM_FDS`].
 
+use std::ffi::CString;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -26,7 +27,7 @@ use crate::ipc::{
     ChannelEndpoint, ChannelError, ChannelTransport, DomainId, Rights, WakeFn,
     alloc_host_waiter_id, lock_unpoisoned,
 };
-use crate::memory::{MmapRegion, Prot};
+use crate::memory::{CodeArena, MemoryError, MmapRegion, Prot};
 
 /// Magic tag written at offset 0 of every `OsProcessChannel` `memfd` header (`"SHOR"`).
 const RING_MAGIC: u32 = 0x5348_4F52;
@@ -558,6 +559,202 @@ impl OsProcessChannel {
 // Linux memfd / eventfd / SCM_RIGHTS helpers
 // ---------------------------------------------------------------------------
 
+/// Immutable, kernel-sealed executable code blob backed by a Linux `memfd`
+/// (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`).
+///
+/// Designed for zero-copy cross-process sharing of verified PIC machine code:
+/// a trusted parent/broker writes machine code (padded with `int3` to a page
+/// boundary) and applies all four seals BEFORE any process maps it `MAP_SHARED`
+/// `PROT_READ | PROT_EXEC`. Once sealed, no process can mutate, truncate, or
+/// `mprotect(PROT_WRITE)` the shared pages.
+pub struct SharedCodeMemfd {
+    fd: OwnedFd,
+    code_len: usize,
+}
+
+// SAFETY: `SharedCodeMemfd` owns an immutable sealed `memfd` with no thread affinity.
+unsafe impl Send for SharedCodeMemfd {}
+// SAFETY: Sealed `memfd` contents are immutable across threads and processes.
+unsafe impl Sync for SharedCodeMemfd {}
+
+impl SharedCodeMemfd {
+    /// Writes `code` into a fresh `memfd` padded with `0xcc` (`int3`) to a full
+    /// OS page boundary and applies `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW
+    /// | F_SEAL_SEAL` before returning.
+    pub fn from_code(name: &str, code: &[u8]) -> io::Result<Self> {
+        if code.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared code memfd cannot be empty",
+            ));
+        }
+        let page = crate::host_page_size();
+        let mapped_len = code
+            .len()
+            .checked_add(page - 1)
+            .map(|n| n & !(page - 1))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "code size overflow"))?;
+
+        let cname = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid memfd name"))?;
+        // SAFETY: `cname` is valid NUL-terminated UTF-8.
+        let raw = unsafe {
+            libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid fd owned exclusively by us.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+        let off = libc::off_t::try_from(mapped_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "memfd size overflow"))?;
+        // SAFETY: `fd` is a valid open `memfd`.
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), off) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        write_all_fd(fd.as_raw_fd(), code)?;
+        let pad_len = mapped_len - code.len();
+        if pad_len > 0 {
+            let pad = [0xccu8; 4096];
+            let mut rem = pad_len;
+            while rem > 0 {
+                let chunk = rem.min(pad.len());
+                write_all_fd(fd.as_raw_fd(), &pad[..chunk])?;
+                rem -= chunk;
+            }
+        }
+
+        // Apply all four immutability seals BEFORE any mapping exists so
+        // `F_SEAL_WRITE` always succeeds and prevents any future write or
+        // `MAP_SHARED` `PROT_WRITE` escalation.
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        // SAFETY: `fd` was created with `MFD_ALLOW_SEALING` and has no writable mappings.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(Self {
+            fd,
+            code_len: code.len(),
+        })
+    }
+
+    /// Validates an existing transferred `memfd` has all four immutability seals
+    /// (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) and sufficient
+    /// page-aligned backing length for `code_len`.
+    pub fn from_fd(fd: OwnedFd, code_len: usize) -> io::Result<Self> {
+        if code_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared code memfd code_len is zero",
+            ));
+        }
+        let required =
+            libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        let seals = get_memfd_seals(fd.as_raw_fd())?;
+        if (seals & required) != required {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared code memfd missing required write/shrink/grow/seal seals",
+            ));
+        }
+        let page = crate::host_page_size();
+        let mapped_len = code_len
+            .checked_add(page - 1)
+            .map(|n| n & !(page - 1))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "code_len overflow"))?;
+        let file_len = stat_fd_size(fd.as_raw_fd())?;
+        if file_len < mapped_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shared code memfd smaller than page-aligned code_len",
+            ));
+        }
+        Ok(Self { fd, code_len })
+    }
+
+    /// Length in bytes of the executable machine-code payload.
+    #[inline]
+    pub fn code_len(&self) -> usize {
+        self.code_len
+    }
+
+    /// Raw file descriptor of the sealed `memfd`.
+    #[inline]
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+
+    /// Duplicates the underlying sealed `memfd` with `F_DUPFD_CLOEXEC`.
+    pub fn duplicate(&self) -> io::Result<Self> {
+        Ok(Self {
+            fd: dup_cloexec(self.fd.as_raw_fd())?,
+            code_len: self.code_len,
+        })
+    }
+
+    /// Maps this sealed `memfd` as a shared `PROT_READ | PROT_EXEC` [`CodeArena`].
+    pub fn to_code_arena(&self) -> Result<CodeArena, MemoryError> {
+        CodeArena::from_shared_memfd(self.fd.as_raw_fd(), self.code_len)
+    }
+
+    /// Transfers this sealed `SharedCodeMemfd` to a peer process over an
+    /// `AF_UNIX` socket via `SCM_RIGHTS`.
+    pub fn send_to_peer(&self, sock: RawFd) -> io::Result<()> {
+        let len_bytes = (self.code_len as u64).to_le_bytes();
+        let n = send_with_fds(sock, &len_bytes, &[self.fd.as_raw_fd()])?;
+        if n != len_bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write sending SharedCodeMemfd",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Receives a [`SharedCodeMemfd`] sent by [`Self::send_to_peer`] over an
+    /// `AF_UNIX` socket via `SCM_RIGHTS` and verifies all four seals and size.
+    pub fn recv_from_peer(sock: RawFd) -> io::Result<Self> {
+        let mut hdr = [0u8; 8];
+        let (n, mut fds) = recv_with_fds(sock, &mut hdr, 1)?;
+        if n != hdr.len() || fds.len() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid SharedCodeMemfd SCM_RIGHTS handoff",
+            ));
+        }
+        let code_len = usize::try_from(u64::from_le_bytes(hdr))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "code_len overflow"))?;
+        let fd = fds.remove(0);
+        Self::from_fd(fd, code_len)
+    }
+}
+
+fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        // SAFETY: `fd` is open and `data` is a valid readable slice.
+        let rc = unsafe { libc::write(fd, data.as_ptr().cast::<libc::c_void>(), data.len()) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte write to memfd",
+            ));
+        }
+        data = &data[rc as usize..];
+    }
+    Ok(())
+}
+
 /// Creates a `memfd` of `size` bytes sealed with `F_SEAL_SHRINK | F_SEAL_GROW |
 /// F_SEAL_SEAL` (and `F_SEAL_WRITE` when `seal_write` is true).
 pub fn create_sealed_memfd(
@@ -1077,5 +1274,49 @@ mod tests {
             .write_pos
             .store(tx.capacity as u64 + 64, Ordering::SeqCst);
         assert_eq!(rx.try_recv_bounded(4096), Err(ChannelError::Closed));
+    }
+
+    #[test]
+    fn shared_code_memfd_seals_immutability_and_scm_rights_transfer() {
+        // `mov eax, 42; ret`
+        let code = [0xb8u8, 42, 0, 0, 0, 0xc3];
+        let memfd = SharedCodeMemfd::from_code("test-code", &code).expect("from_code");
+        assert_eq!(memfd.code_len(), code.len());
+
+        // Attempting write or ftruncate on a sealed SharedCodeMemfd MUST fail with EPERM.
+        // SAFETY: Testing write rejection on a sealed fd.
+        let w = unsafe { libc::write(memfd.as_raw_fd(), code.as_ptr().cast(), 1) };
+        assert_eq!(w, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+        // SAFETY: Testing ftruncate rejection on a sealed fd.
+        let t = unsafe { libc::ftruncate(memfd.as_raw_fd(), 0) };
+        assert_eq!(t, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+
+        // Transfer over AF_UNIX via SCM_RIGHTS, map RX, verify bytes, and verify
+        // `mprotect(PROT_READ | PROT_WRITE)` fails on the sealed MAP_SHARED mapping.
+        let (a, b) = unix_pair();
+        memfd.send_to_peer(a.as_raw_fd()).expect("send_to_peer");
+        let peer_memfd = SharedCodeMemfd::recv_from_peer(b.as_raw_fd()).expect("recv_from_peer");
+        let arena = peer_memfd.to_code_arena().expect("to_code_arena");
+        assert_eq!(arena.as_bytes(), &code);
+
+        // SAFETY: Attempting to escalate a `MAP_SHARED` `F_SEAL_WRITE` mapping to writable;
+        // kernel must deny with EACCES/EPERM.
+        let mp = unsafe {
+            libc::mprotect(
+                arena.base() as *mut libc::c_void,
+                crate::host_page_size(),
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        assert_eq!(mp, -1, "mprotect(RW) must fail on sealed SharedCodeMemfd");
+
+        // Adversarial: memfd missing F_SEAL_WRITE must be rejected by both
+        // `SharedCodeMemfd::from_fd` and `CodeArena::from_shared_memfd`.
+        let writable_sealed = create_sealed_memfd(c"no-write-seal", crate::host_page_size(), false)
+            .expect("size-only sealed memfd");
+        assert!(CodeArena::from_shared_memfd(writable_sealed.as_raw_fd(), 6).is_err());
+        assert!(SharedCodeMemfd::from_fd(writable_sealed, 6).is_err());
     }
 }
