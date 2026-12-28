@@ -1439,6 +1439,13 @@ mod tests {
                 for (let i = 0; i < n; i++) r = f(1);
                 return r + GLOBAL_OFFSET;
             }
+            function runCounterInit(init, n) {
+                const p = mkPair(init);
+                const f = p[0];
+                let r = 0;
+                for (let i = 0; i < n; i++) r = f(1);
+                return String(r) + ':' + String(p[1]());
+            }
             function runSwappable(fn1, fn2, n) {
                 let f = fn1;
                 let s = 0;
@@ -1450,6 +1457,7 @@ mod tests {
             }
             for (let k = 0; k < 6; k++) {
                 runCounter(10);
+                runCounterInit(0, 10);
                 const c = mkCounter(0);
                 runSwappable(c, (x) => x * 10, 10);
             }
@@ -1480,12 +1488,19 @@ mod tests {
             const pair = mkPair(10);
             const r1 = runCounter(100);
             const r2 = runSwappable(pair[0], (x) => x * 10, 10);
-            r1 + '|' + r2 + '|' + pair[1]();
+            const r3 = runCounter(0);
+            const r4 = runCounterInit(10, 5);
+            const r5 = runCounterInit('keep', 0);
+            const r6 = runCounterInit('hi', 4);
+            r1 + '|' + r2 + '|' + pair[1]() + '|' + r3 + '|' + r4 + '|' + r5 + '|' + r6;
             "#,
             false,
         )
         .expect("eval closure results");
-        assert_eq!(rt.format_display(r), "107|180|20");
+        assert_eq!(
+            rt.format_display(r),
+            "107|180|20|7|15:15|0:keep|hi1111:hi1111"
+        );
 
         let r_err = crate::compiler::eval_script_source(
             &mut rt,

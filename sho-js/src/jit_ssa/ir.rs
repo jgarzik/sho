@@ -1133,6 +1133,12 @@ impl SsaFunc {
         id
     }
 
+    pub fn alloc_val(&mut self) -> ValId {
+        let id = ValId(self.next_val);
+        self.next_val += 1;
+        id
+    }
+
     pub fn add_block_param(&mut self, bb: BlockId, ty: SsaType) -> ValId {
         let id = ValId(self.next_val);
         self.next_val += 1;

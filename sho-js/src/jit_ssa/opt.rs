@@ -123,17 +123,32 @@ impl DomTree {
 /// `GuardFastMathValid`) remains post-effect, since mid-function continuation
 /// cannot re-dispatch an already-inlined body or intrinsic after a heap effect.
 pub fn optimize_ssa_func(func: &mut SsaFunc) -> bool {
-    for _ in 0..4 {
+    let mut unswitches = 0usize;
+    for _ in 0..5 {
         let before_insts = func.inst_count();
         let before_params: usize = func.blocks.iter().map(|b| b.params.len()).sum();
+        let before_blocks = func.blocks.len();
         opt_forward_types_and_guards(func);
         opt_licm(func);
         opt_bce(func);
         crate::jit_ssa::sra::opt_sra(func);
+        let mut changed = false;
+        if unswitches < 2 && crate::jit_ssa::sra::opt_unswitch(func) {
+            unswitches += 1;
+            changed = true;
+        }
+        if crate::jit_ssa::sra::opt_promote_loop_env(func) {
+            changed = true;
+        }
         opt_dce(func);
         let after_insts = func.inst_count();
         let after_params: usize = func.blocks.iter().map(|b| b.params.len()).sum();
-        if after_insts == before_insts && after_params == before_params {
+        let after_blocks = func.blocks.len();
+        if !changed
+            && after_insts == before_insts
+            && after_params == before_params
+            && after_blocks == before_blocks
+        {
             break;
         }
     }
@@ -808,14 +823,14 @@ pub(crate) fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
 }
 
 /// Discovered natural loop `(preheader, header, backedge_tails, body_blocks)`.
-struct NaturalLoop {
-    preheader: BlockId,
-    header: BlockId,
-    tails: Vec<BlockId>,
-    blocks: HashSet<BlockId>,
+pub(crate) struct NaturalLoop {
+    pub(crate) preheader: BlockId,
+    pub(crate) header: BlockId,
+    pub(crate) tails: Vec<BlockId>,
+    pub(crate) blocks: HashSet<BlockId>,
 }
 
-fn find_natural_loops(func: &SsaFunc, dom: &DomTree) -> Vec<NaturalLoop> {
+pub(crate) fn find_natural_loops(func: &SsaFunc, dom: &DomTree) -> Vec<NaturalLoop> {
     let mut by_header: HashMap<BlockId, Vec<BlockId>> = HashMap::default();
     for b in &func.blocks {
         for succ in b.term.successors() {
