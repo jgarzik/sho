@@ -23,14 +23,15 @@ use crate::ast::{
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{
     ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32, ENV_OFF_GC_BARRIER, ENV_OFF_SLOTS_PTR,
-    ENV_SLOT_SHIFT, FUNC_TAG_COMPILED, GLOBAL_LEX_CELL_STRIDE, GLOBAL_LEX_OFF_FLAGS,
-    GLOBAL_LEX_OFF_VAL, GLOBAL_LEX_UNDECLARED, INLINE_PROP_SLOTS, JsArray, JsObject,
+    ENV_SLOT_SHIFT, FAST_IC_KIND_OWN_DATA, FAST_IC_KIND_PROTO_DATA, FAST_IC_KIND_PROTO_GETTER,
+    FAST_IC_SHAPE_PROTO_BIT, FUNC_TAG_COMPILED, GLOBAL_LEX_CELL_STRIDE, GLOBAL_LEX_OFF_FLAGS,
+    GLOBAL_LEX_OFF_VAL, GLOBAL_LEX_UNDECLARED, INLINE_PROP_SLOTS, JsArray, JsFunction, JsObject,
     OBJ_KIND_FUNCTION, OBJ_OFF_ARRAY_CAP, OBJ_OFF_ARRAY_LEN, OBJ_OFF_ARRAY_PTR, OBJ_OFF_FN_ENV_RAW,
-    OBJ_OFF_FN_TABLE_SLOT, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_KIND_TAG, OBJ_OFF_SHAPE,
-    OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE, OBJ_OFF_SLOTS_LEN, OBJ_SLOT_SHIFT, ObjectKind,
-    PropSlots, PropertyAttrs, RT_OFF_ENVS_PTR, RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR,
-    RT_OFF_GLOBAL_OBJ, RT_OFF_OBJECTS_PTR, RT_OFF_PROTO_EPOCH, RT_OFF_SSA_EXIT_FRAME, ShapeTable,
-    TypedArrayKind,
+    OBJ_OFF_FN_TABLE_SLOT, OBJ_OFF_FUNC_TAG, OBJ_OFF_GC_BARRIER, OBJ_OFF_KIND_TAG,
+    OBJ_OFF_PROTO_RAW, OBJ_OFF_SHAPE, OBJ_OFF_SLOTS_HEAP_PTR, OBJ_OFF_SLOTS_INLINE,
+    OBJ_OFF_SLOTS_LEN, OBJ_SLOT_SHIFT, ObjectKind, PropSlots, PropertyAttrs, RT_OFF_ENVS_PTR,
+    RT_OFF_GLOBAL_LEX_LEN, RT_OFF_GLOBAL_LEX_PTR, RT_OFF_GLOBAL_OBJ, RT_OFF_OBJECTS_PTR,
+    RT_OFF_PROTO_EPOCH, RT_OFF_SSA_EXIT_FRAME, ShapeTable, TypedArrayKind,
 };
 use crate::jit_ssa::ir::SsaType;
 use crate::js_string::JsString;
@@ -64,6 +65,35 @@ pub struct LiteralShapeCatalog {
     pub shape_props: HashMap<ShapeId, HashMap<String, (u16, bool, bool)>>,
     /// `(from_shape, prop_name) -> (to_shape, new_slot, to_is_inline)`.
     pub shape_transitions: HashMap<(ShapeId, String), (ShapeId, u16, bool)>,
+}
+
+/// Snapshot entry from a 1–4-way polymorphic `FastIc` site for Tier-2 JS-SSA
+/// polymorphic own-property loads and prototype method/getter inlining.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolyPropKind {
+    /// Own non-accessor data slot on an `Ordinary` receiver matching `shape`.
+    OwnData {
+        shape: ShapeId,
+        slot: u16,
+        is_inline: bool,
+    },
+    /// Inherited data property on `holder_ref` at `slot` (optionally a compiled
+    /// method `(script_id, func_idx, table_slot)`).
+    ProtoData {
+        shape: ShapeId,
+        proto_ref: u32,
+        proto_epoch: u32,
+        holder_ref: u32,
+        slot: u16,
+        callee: Option<(u32, u32, u32)>,
+    },
+    /// Inherited compiled JS getter `(script_id, func_idx, table_slot)`.
+    ProtoGetter {
+        shape: ShapeId,
+        proto_ref: u32,
+        proto_epoch: u32,
+        callee: (u32, u32, u32),
+    },
 }
 
 /// Extracts plain non-duplicate data property names from an object literal,
@@ -297,6 +327,178 @@ impl Runtime {
         }
 
         cat
+    }
+
+    /// Snapshots 1–4-way polymorphic `FastIc` entries (own data, prototype
+    /// methods, and prototype getters) keyed by property name for Tier-2 JS-SSA.
+    pub(crate) fn snapshot_poly_props(&self, script_id: u32) -> HashMap<String, Vec<PolyPropKind>> {
+        let Some(Some(script)) = self.scripts.get(script_id as usize) else {
+            return HashMap::default();
+        };
+        let mut by_name: HashMap<String, Option<Vec<PolyPropKind>>> = HashMap::default();
+        let resolve_func_idx = |sid: u32, table_slot: u32| -> Option<u32> {
+            let s = self.scripts.get(sid as usize)?.as_ref()?;
+            s.funcs
+                .iter()
+                .position(|m| m.table_slot == table_slot)
+                .map(|i| i as u32)
+        };
+
+        for ic in &script.fast_ics {
+            let mut site_name: Option<String> = None;
+            let mut entries = Vec::new();
+            let mut consistent = true;
+            for e in &ic.entries {
+                if e.shape == crate::runtime::PROP_IC_EMPTY_SHAPE {
+                    continue;
+                }
+                let kind = e.slot_kind >> 16;
+                let slot = (e.slot_kind & 0xFFFF) as u16;
+                let sid = ShapeId(e.shape & !FAST_IC_SHAPE_PROTO_BIT);
+                let resolved = match kind {
+                    FAST_IC_KIND_OWN_DATA => {
+                        let shape = self.shapes.get(sid);
+                        shape
+                            .props
+                            .iter()
+                            .find(|p| p.slot as u16 == slot && !p.attrs.is_accessor())
+                            .map(|p| {
+                                let name = self.interner.get(p.key).into_owned();
+                                let is_inline = shape.props.len() <= INLINE_PROP_SLOTS;
+                                (
+                                    name,
+                                    PolyPropKind::OwnData {
+                                        shape: sid,
+                                        slot,
+                                        is_inline,
+                                    },
+                                )
+                            })
+                    }
+                    FAST_IC_KIND_PROTO_DATA => {
+                        if ic.proto_epoch != self.proto_epoch {
+                            None
+                        } else {
+                            let holder = self.heap.get_object(GcRef(e.holder_ref));
+                            let hshape = self.shapes.get(holder.shape);
+                            hshape
+                                .props
+                                .iter()
+                                .find(|p| p.slot as u16 == slot && !p.attrs.is_accessor())
+                                .map(|p| {
+                                    let name = self.interner.get(p.key).into_owned();
+                                    let callee = holder
+                                        .slots
+                                        .get(slot as usize)
+                                        .and_then(|v| v.as_object_ref())
+                                        .and_then(|fr| match &self.heap.get_object(fr).kind {
+                                            ObjectKind::Function(JsFunction::Compiled(cf)) => {
+                                                resolve_func_idx(cf.script_id, cf.table_slot)
+                                                    .map(|fi| (cf.script_id, fi, cf.table_slot))
+                                            }
+                                            _ => None,
+                                        });
+                                    (
+                                        name,
+                                        PolyPropKind::ProtoData {
+                                            shape: sid,
+                                            proto_ref: e.proto_ref,
+                                            proto_epoch: ic.proto_epoch,
+                                            holder_ref: e.holder_ref,
+                                            slot,
+                                            callee,
+                                        },
+                                    )
+                                })
+                        }
+                    }
+                    FAST_IC_KIND_PROTO_GETTER => {
+                        if ic.proto_epoch != self.proto_epoch {
+                            None
+                        } else {
+                            let getter_ref = GcRef(e.holder_ref);
+                            let callee = match &self.heap.get_object(getter_ref).kind {
+                                ObjectKind::Function(JsFunction::Compiled(cf)) => {
+                                    resolve_func_idx(cf.script_id, cf.table_slot)
+                                        .map(|fi| (cf.script_id, fi, cf.table_slot))
+                                }
+                                _ => None,
+                            };
+                            callee.and_then(|callee_id| {
+                                let getter_val = JsValue::from_object(getter_ref);
+                                let mut cur = Some(GcRef(e.proto_ref));
+                                let mut found = None;
+                                for _ in 0..16 {
+                                    let Some(pr) = cur else { break };
+                                    let pobj = self.heap.get_object(pr);
+                                    let pshape = self.shapes.get(pobj.shape);
+                                    for p in &pshape.props {
+                                        if p.attrs.is_accessor()
+                                            && let Some(sv) = pobj.slots.get(p.slot as usize)
+                                            && let Some(acc) = sv.as_accessor_ref()
+                                            && self.heap.get_accessor(acc).0.to_bits()
+                                                == getter_val.to_bits()
+                                        {
+                                            found = Some(self.interner.get(p.key).into_owned());
+                                            break;
+                                        }
+                                    }
+                                    if found.is_some() {
+                                        break;
+                                    }
+                                    cur = pobj.proto();
+                                }
+                                found.map(|name| {
+                                    (
+                                        name,
+                                        PolyPropKind::ProtoGetter {
+                                            shape: sid,
+                                            proto_ref: e.proto_ref,
+                                            proto_epoch: ic.proto_epoch,
+                                            callee: callee_id,
+                                        },
+                                    )
+                                })
+                            })
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((name, pk)) = resolved {
+                    match &site_name {
+                        None => site_name = Some(name),
+                        Some(prev) if prev != &name => {
+                            consistent = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    entries.push(pk);
+                } else {
+                    consistent = false;
+                    break;
+                }
+            }
+            if consistent
+                && !entries.is_empty()
+                && let Some(name) = site_name
+            {
+                by_name
+                    .entry(name)
+                    .and_modify(|existing| {
+                        if let Some(prev) = existing
+                            && prev != &entries
+                        {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert(Some(entries));
+            }
+        }
+        by_name
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|es| (k, es)))
+            .collect()
     }
 }
 
@@ -1430,4 +1632,142 @@ pub(crate) fn build_rt_trampoline(
         fb.ins().return_(&results);
     }
     fb.finalize(fcfg);
+}
+
+/// Emits `SsaOp::GuardProtoEpoch`: checks `rt.proto_epoch == proto_epoch`.
+pub(crate) fn emit_guard_proto_epoch(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    proto_epoch: u32,
+    rt_flags: MemFlagsData,
+    deopt_bb: Block,
+) -> Value {
+    let cur = fb
+        .ins()
+        .load(I32, rt_flags, rt_ptr, RT_OFF_PROTO_EPOCH as i32);
+    let ok = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, cur, i64::from(proto_epoch));
+    let ok_bb = fb.create_block();
+    fb.ins().brif(ok, ok_bb, &[], deopt_bb, &[]);
+    fb.switch_to_block(ok_bb);
+    fb.ins().iconst(I8, 1)
+}
+
+/// Emits `SsaOp::GuardPolyProto`: verifies `obj` is an `Ordinary` object with
+/// `obj.proto_raw == proto_ref` and `obj.shape` in `shapes` (up to 4 ways).
+pub(crate) fn emit_guard_poly_proto(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    obj: Value,
+    proto_ref: u32,
+    shapes: &[ShapeId],
+    mem_flags: (MemFlagsData, MemFlagsData),
+    deopt_bb: Block,
+) -> Value {
+    let (rt_flags, obj_header) = mem_flags;
+    let hi = fb.ins().ushr_imm_s(obj, 32);
+    let is_obj = fb.ins().icmp_imm_s(IntCC::Equal, hi, i64::from(TAG_OBJECT));
+    let chk_bb = fb.create_block();
+    fb.ins().brif(is_obj, chk_bb, &[], deopt_bb, &[]);
+
+    fb.switch_to_block(chk_bb);
+    let obj_ref = fb.ins().ireduce(I32, obj);
+    let obj_ptr = emit_obj_ptr(fb, rt_ptr, obj_ref, rt_flags);
+    let kind_tag = fb
+        .ins()
+        .uload8(I32, obj_header, obj_ptr, OBJ_OFF_KIND_TAG as i32);
+    let is_ord = fb.ins().icmp_imm_s(IntCC::Equal, kind_tag, 0);
+    let got_proto = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_PROTO_RAW as i32);
+    let proto_ok = fb
+        .ins()
+        .icmp_imm_s(IntCC::Equal, got_proto, i64::from(proto_ref));
+    let got_shape = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_SHAPE as i32);
+    let mut shape_ok = fb.ins().iconst(I8, 0);
+    for &s in shapes {
+        let eq = fb.ins().icmp_imm_s(IntCC::Equal, got_shape, i64::from(s.0));
+        shape_ok = fb.ins().bor(shape_ok, eq);
+    }
+    let b1 = fb.ins().band(is_ord, proto_ok);
+    let all_ok = fb.ins().band(b1, shape_ok);
+    let ok_bb = fb.create_block();
+    fb.ins().brif(all_ok, ok_bb, &[], deopt_bb, &[]);
+
+    fb.switch_to_block(ok_bb);
+    obj_ref
+}
+
+/// Emits `SsaOp::LoadPolyOwnProp`: tight 1–4-way inline shape ladder loading
+/// the matching own data property slot directly from `obj_ptr`.
+pub(crate) fn emit_load_poly_own_prop(
+    fb: &mut FunctionBuilder<'_>,
+    rt_ptr: Value,
+    obj: Value,
+    entries: &[(ShapeId, u16, bool)],
+    mem_flags: (MemFlagsData, MemFlagsData),
+    deopt_bb: Block,
+) -> Value {
+    let (rt_flags, obj_header) = mem_flags;
+    let hi = fb.ins().ushr_imm_s(obj, 32);
+    let is_obj = fb.ins().icmp_imm_s(IntCC::Equal, hi, i64::from(TAG_OBJECT));
+    let chk_bb = fb.create_block();
+    fb.ins().brif(is_obj, chk_bb, &[], deopt_bb, &[]);
+
+    fb.switch_to_block(chk_bb);
+    let obj_ref = fb.ins().ireduce(I32, obj);
+    let obj_ptr = emit_obj_ptr(fb, rt_ptr, obj_ref, rt_flags);
+    let kind_tag = fb
+        .ins()
+        .uload8(I32, obj_header, obj_ptr, OBJ_OFF_KIND_TAG as i32);
+    let is_ord = fb.ins().icmp_imm_s(IntCC::Equal, kind_tag, 0);
+    let disp_bb = fb.create_block();
+    fb.ins().brif(is_ord, disp_bb, &[], deopt_bb, &[]);
+
+    fb.switch_to_block(disp_bb);
+    let got_shape = fb
+        .ins()
+        .load(I32, obj_header, obj_ptr, OBJ_OFF_SHAPE as i32);
+    let join_bb = fb.create_block();
+    fb.append_block_param(join_bb, I64);
+    let prop_mf = MemFlagsData::trusted();
+
+    for (i, &(sid, slot, is_inline)) in entries.iter().enumerate() {
+        let eq = fb
+            .ins()
+            .icmp_imm_s(IntCC::Equal, got_shape, i64::from(sid.0));
+        let hit_bb = fb.create_block();
+        let next_bb = if i + 1 < entries.len() {
+            fb.create_block()
+        } else {
+            deopt_bb
+        };
+        fb.ins().brif(eq, hit_bb, &[], next_bb, &[]);
+
+        fb.switch_to_block(hit_bb);
+        let heap_ptr = fb
+            .ins()
+            .load(I64, obj_header, obj_ptr, OBJ_OFF_SLOTS_HEAP_PTR as i32);
+        let base = if is_inline {
+            let inline_ptr = fb
+                .ins()
+                .iadd_imm_s(obj_ptr, i64::from(OBJ_OFF_SLOTS_INLINE));
+            let is_heap = fb.ins().icmp_imm_s(IntCC::NotEqual, heap_ptr, 0);
+            fb.ins().select(is_heap, heap_ptr, inline_ptr)
+        } else {
+            heap_ptr
+        };
+        let loaded = fb.ins().load(I64, prop_mf, base, i32::from(slot) * 8);
+        fb.ins().jump(join_bb, &[BlockArg::Value(loaded)]);
+
+        if i + 1 < entries.len() {
+            fb.switch_to_block(next_bb);
+        }
+    }
+
+    fb.switch_to_block(join_bb);
+    fb.block_params(join_bb)[0]
 }

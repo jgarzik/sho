@@ -461,6 +461,28 @@ pub enum SsaOp {
         args: Vec<ValId>,
     },
 
+    /// Guards that `rt.proto_epoch == proto_epoch` (for speculative prototype
+    /// method/getter/property specialization).
+    GuardProtoEpoch {
+        proto_epoch: u32,
+        deopt: DeoptId,
+    },
+    /// Guards that `obj` is an ordinary object whose `proto_raw == proto_ref`
+    /// and whose `shape` is one of `shapes` (up to 4 polymorphic shapes).
+    GuardPolyProto {
+        obj: ValId,
+        proto_ref: u32,
+        shapes: Vec<ShapeId>,
+        deopt: DeoptId,
+    },
+    /// 2–4-way polymorphic own data property load `(shape, slot, is_inline)`.
+    LoadPolyOwnProp {
+        obj: ValId,
+        entries: Vec<(ShapeId, u16, bool)>,
+        prop_name: String,
+        deopt: DeoptId,
+    },
+
     // --- Direct calls & cooperative loop safepoints ---
     CallSelfFast {
         args: Vec<ValId>,
@@ -491,7 +513,9 @@ impl SsaOp {
             | Self::LoadFnEnv { .. } => AliasClass::ObjShape,
             Self::GuardFastMathValid { .. }
             | Self::GuardFastTaValid { .. }
-            | Self::GuardFastArrayValid { .. } => AliasClass::RuntimeFlags,
+            | Self::GuardFastArrayValid { .. }
+            | Self::GuardProtoEpoch { .. } => AliasClass::RuntimeFlags,
+            Self::GuardPolyProto { .. } | Self::LoadPolyOwnProp { .. } => AliasClass::ObjShape,
             Self::GuardGlobalCallee { slot, .. } | Self::LoadGlobalSlot { slot, .. } => {
                 AliasClass::GlobalSlot { slot }
             }
@@ -542,6 +566,9 @@ impl SsaOp {
                 | Self::GuardFastMathValid { .. }
                 | Self::GuardFastTaValid { .. }
                 | Self::GuardFastArrayValid { .. }
+                | Self::GuardProtoEpoch { .. }
+                | Self::GuardPolyProto { .. }
+                | Self::LoadPolyOwnProp { .. }
                 | Self::GuardNotHole { .. }
                 | Self::I32AddChecked { .. }
                 | Self::I32SubChecked { .. }
@@ -588,6 +615,9 @@ impl SsaOp {
                 | Self::GuardFastMathValid { .. }
                 | Self::GuardFastTaValid { .. }
                 | Self::GuardFastArrayValid { .. }
+                | Self::GuardProtoEpoch { .. }
+                | Self::GuardPolyProto { .. }
+                | Self::LoadPolyOwnProp { .. }
                 | Self::BoxI32(_)
                 | Self::BoxF64(_)
                 | Self::BoxBool(_)
@@ -650,6 +680,7 @@ impl SsaOp {
             | Self::GuardFastMathValid { .. }
             | Self::GuardFastTaValid { .. }
             | Self::GuardFastArrayValid { .. }
+            | Self::GuardProtoEpoch { .. }
             | Self::GuardGlobalCallee { .. }
             | Self::LoadGlobalSlot { .. }
             | Self::LoadGlobalLex { .. }
@@ -759,7 +790,9 @@ impl SsaOp {
             }
             Self::IsCallee { callee: v, .. }
             | Self::LoadFnEnv { callee: v }
-            | Self::LoadEnvSlot { env_ref: v, .. } => f(*v),
+            | Self::LoadEnvSlot { env_ref: v, .. }
+            | Self::GuardPolyProto { obj: v, .. }
+            | Self::LoadPolyOwnProp { obj: v, .. } => f(*v),
             Self::StoreEnvSlot { env_ref, val, .. } => {
                 f(*env_ref);
                 f(*val);
@@ -805,6 +838,7 @@ impl SsaOp {
             | Self::GuardFastMathValid { .. }
             | Self::GuardFastTaValid { .. }
             | Self::GuardFastArrayValid { .. }
+            | Self::GuardProtoEpoch { .. }
             | Self::GuardGlobalCallee { .. }
             | Self::LoadGlobalSlot { .. }
             | Self::LoadGlobalLex { .. }
@@ -914,7 +948,9 @@ impl SsaOp {
             }
             Self::IsCallee { callee: v, .. }
             | Self::LoadFnEnv { callee: v }
-            | Self::LoadEnvSlot { env_ref: v, .. } => *v = f(*v),
+            | Self::LoadEnvSlot { env_ref: v, .. }
+            | Self::GuardPolyProto { obj: v, .. }
+            | Self::LoadPolyOwnProp { obj: v, .. } => *v = f(*v),
             Self::StoreEnvSlot { env_ref, val, .. } => {
                 *env_ref = f(*env_ref);
                 *val = f(*val);

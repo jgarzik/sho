@@ -105,6 +105,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
             shapes: &LiteralShapeCatalog::default(),
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
@@ -163,6 +164,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
             shapes: &LiteralShapeCatalog::default(),
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
@@ -232,6 +234,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
             shapes: &LiteralShapeCatalog::default(),
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
@@ -326,6 +329,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
             shapes: &LiteralShapeCatalog::default(),
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
@@ -388,6 +392,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
             shapes: &LiteralShapeCatalog::default(),
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
@@ -473,6 +478,7 @@ mod tests {
             callees_by_name: &callees,
             callees_by_id: &HashMap::default(),
             mono_props: &mono_props,
+            poly_props: &HashMap::default(),
             shapes: &LiteralShapeCatalog::default(),
             global_var_slots: &HashMap::default(),
             global_lex_slots: &HashMap::default(),
@@ -1500,5 +1506,98 @@ mod tests {
         )
         .expect("eval global rebind");
         assert_eq!(rt.format_display(r_rebind), "13");
+    }
+
+    #[test]
+    fn ssa_poly_proto_methods_getters_and_deopt_soundness() {
+        let setup_src = r#"
+            class Base {
+                constructor(x) { this.x = x; }
+                get val() { return this.x + 1; }
+                step(k) { return this.val + k; }
+            }
+            const o1 = new Base(1);
+            const o2 = new Base(2); o2.a = 10;
+            const o3 = new Base(3); o3.b = 20; o3.c = 30;
+            const o4 = new Base(4); o4.d = 40;
+            const arr = [o1, o2, o3, o4];
+            function runPoly(list, n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    s += list[i & 3].step(i & 7);
+                }
+                return s;
+            }
+            for (let k = 0; k < 6; k++) runPoly(arr, 16);
+        "#;
+
+        let make_tier2_rt = || {
+            let mut rt = crate::runtime::Runtime::new();
+            rt.heap.gc_stress = true;
+            crate::compiler::eval_script_source(&mut rt, setup_src, false).expect("warmup");
+            force_tier2_all(&mut rt);
+            let rp = rt
+                .ssa_tier2_metas
+                .values()
+                .find(|m| m.ssa_func.name == "runPoly")
+                .expect("runPoly must compile to Tier-2 SSA");
+            assert!(
+                rp.ssa_func.inlined_calls >= 2,
+                "runPoly must inline both prototype method `step` and prototype getter `val`, got {}",
+                rp.ssa_func.inlined_calls
+            );
+            let sid = rp.script_id;
+            let fi = rp.func_idx;
+            (rt, sid, fi)
+        };
+
+        // 1. Steady-state polymorphic 4-shape execution under gc_stress must NOT deopt.
+        {
+            let (mut rt, sid, fi) = make_tier2_rt();
+            let r1 = crate::compiler::eval_script_source(&mut rt, "runPoly(arr, 16)", false)
+                .expect("steady poly");
+            assert_eq!(rt.format_display(r1), "112");
+            let fb = &rt.scripts[sid as usize].as_ref().unwrap().feedback.funcs[fi as usize];
+            assert_eq!(fb.deopt_count, 0, "steady polymorphic path must not deopt");
+        }
+
+        // 2–6. Each adversarial mutation must trigger Tier-2 SSA deopt (`deopt_count >= 1`)
+        //      and still return the exact ECMA-262 result.
+        let cases = [
+            (
+                "unseen 5th shape",
+                "const o5 = new Base(100); o5.e = 1; runPoly([o1, o2, o3, o5], 4);",
+                "116",
+            ),
+            (
+                "own method shadow",
+                "const shad = new Base(1); shad.step = function(k) { return 900 + k; }; runPoly([shad, o2, o3, o4], 4);",
+                "918",
+            ),
+            (
+                "setPrototypeOf",
+                "const alt = new Base(5); Object.setPrototypeOf(alt, { step(k) { return 500 + k; } }); runPoly([alt, o2, o3, o4], 4);",
+                "518",
+            ),
+            (
+                "defineProperty getter",
+                "Object.defineProperty(Base.prototype, 'val', { get() { return this.x * 10; }, configurable: true }); runPoly(arr, 4);",
+                "106",
+            ),
+            (
+                "proto method reassign",
+                "Base.prototype.step = function(k) { return this.x + 1000 + k; }; runPoly(arr, 4);",
+                "4016",
+            ),
+        ];
+
+        for (label, expr, expected) in cases {
+            let (mut rt, sid, fi) = make_tier2_rt();
+            let r = crate::compiler::eval_script_source(&mut rt, expr, false)
+                .unwrap_or_else(|_| panic!("{label} threw unexpectedly"));
+            assert_eq!(rt.format_display(r), expected, "{label} result mismatch");
+            let fb = &rt.scripts[sid as usize].as_ref().unwrap().feedback.funcs[fi as usize];
+            assert!(fb.deopt_count >= 1, "{label} must trigger Tier-2 SSA deopt");
+        }
     }
 }

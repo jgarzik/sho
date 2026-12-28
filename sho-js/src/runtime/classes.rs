@@ -666,6 +666,7 @@ impl Runtime {
         let target_ast_refs: Vec<&crate::ast::FuncNode> =
             target_asts.iter().map(|a| a.as_ref()).collect();
         let shapes = self.build_literal_shape_catalog(&target_ast_refs);
+        let poly_props = self.snapshot_poly_props(script_id);
         let Some(Some(script)) = self.scripts.get(script_id as usize) else {
             return SsaTier2Job::default();
         };
@@ -939,6 +940,7 @@ impl Runtime {
         SsaTier2Job {
             script_id,
             mono_props: resolved_props,
+            poly_props,
             shapes,
             callees_by_name,
             callees_by_id,
@@ -1850,6 +1852,7 @@ struct SsaTier2Target {
 struct SsaTier2Job {
     script_id: u32,
     mono_props: crate::fxhash::FxHashMap<String, crate::jit_ssa::MonoPropHint>,
+    poly_props: crate::fxhash::FxHashMap<String, Vec<crate::jit_ssa::agg::PolyPropKind>>,
     shapes: crate::jit_ssa::LiteralShapeCatalog,
     callees_by_name: crate::fxhash::FxHashMap<String, crate::jit_ssa::CalleeTarget>,
     callees_by_id: crate::fxhash::FxHashMap<(u32, u32), crate::jit_ssa::CalleeTarget>,
@@ -1870,6 +1873,7 @@ impl SsaTier2Job {
                 callees_by_name: &self.callees_by_name,
                 callees_by_id: &self.callees_by_id,
                 mono_props: &self.mono_props,
+                poly_props: &self.poly_props,
                 shapes: &self.shapes,
                 global_var_slots: &self.global_var_slots,
                 global_lex_slots: &self.global_lex_slots,

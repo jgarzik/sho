@@ -1728,6 +1728,43 @@ fn build_ssa_fast_body(
                     let avals: Vec<Value> = args.iter().map(|a| vals[a]).collect();
                     agg::emit_call_js_val(&mut fb, rt_ptr, vals[callee], &avals, tramp_call_js)
                 }
+                SsaOp::GuardProtoEpoch { proto_epoch, deopt } => {
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    agg::emit_guard_proto_epoch(&mut fb, rt_ptr, *proto_epoch, flags.rt_vmctx, dbb)
+                }
+                SsaOp::GuardPolyProto {
+                    obj,
+                    proto_ref,
+                    shapes,
+                    deopt,
+                } => {
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    agg::emit_guard_poly_proto(
+                        &mut fb,
+                        rt_ptr,
+                        vals[obj],
+                        *proto_ref,
+                        shapes,
+                        (flags.rt_vmctx, flags.obj_header),
+                        dbb,
+                    )
+                }
+                SsaOp::LoadPolyOwnProp {
+                    obj,
+                    entries,
+                    deopt,
+                    ..
+                } => {
+                    let dbb = make_deopt_block(&mut fb, *deopt, &vals);
+                    agg::emit_load_poly_own_prop(
+                        &mut fb,
+                        rt_ptr,
+                        vals[obj],
+                        entries,
+                        (flags.rt_vmctx, flags.obj_header),
+                        dbb,
+                    )
+                }
 
                 // --- Direct calls & cooperative loop safepoints ---
                 SsaOp::CallSelfFast { args } => {

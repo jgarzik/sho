@@ -145,7 +145,9 @@ pub fn optimize_ssa_func(func: &mut SsaFunc) -> bool {
             if let SsaOp::GuardGlobalCallee { deopt, .. }
             | SsaOp::GuardCallee { deopt, .. }
             | SsaOp::GuardFastMathValid { deopt }
-            | SsaOp::GuardFastArrayValid { deopt } = inst.op
+            | SsaOp::GuardFastArrayValid { deopt }
+            | SsaOp::GuardProtoEpoch { deopt, .. }
+            | SsaOp::GuardPolyProto { deopt, .. } = inst.op
                 && let Some(snap) = func.deopts.get(deopt.0 as usize)
                 && !snap.is_pure_prefix
             {
@@ -172,6 +174,8 @@ enum GuardKey {
     FastMath,
     FastTa,
     FastArray,
+    ProtoEpoch(u32),
+    PolyProto(ValId, u32),
     GlobalCallee(u32, u32, u16, u32),
 }
 
@@ -338,6 +342,12 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                 SsaOp::GuardFastMathValid { .. } => Some(GuardKey::FastMath),
                 SsaOp::GuardFastTaValid { .. } => Some(GuardKey::FastTa),
                 SsaOp::GuardFastArrayValid { .. } => Some(GuardKey::FastArray),
+                SsaOp::GuardProtoEpoch { proto_epoch, .. } => {
+                    Some(GuardKey::ProtoEpoch(proto_epoch))
+                }
+                SsaOp::GuardPolyProto { obj, proto_ref, .. } => {
+                    Some(GuardKey::PolyProto(obj, proto_ref))
+                }
                 SsaOp::GuardGlobalCallee {
                     global_obj_ref,
                     proto_epoch,
@@ -363,7 +373,9 @@ pub fn opt_forward_types_and_guards(func: &mut SsaFunc) {
                     GuardKey::ArrPtr(_) | GuardKey::ArrLen(_) => {
                         func_has_heap_any_write || func_has_arr_mut_write
                     }
-                    GuardKey::Shape(..) => func_has_heap_any_write || func_has_obj_shape_write,
+                    GuardKey::Shape(..) | GuardKey::PolyProto(..) => {
+                        func_has_heap_any_write || func_has_obj_shape_write
+                    }
                     _ => gk.is_heap_dependent() && func_has_heap_any_write,
                 };
                 let can_dedup = seen_guards.get(&gk).is_some_and(|&(def_bb, _)| {
@@ -779,6 +791,9 @@ pub(crate) fn inst_deopt_id(op: &SsaOp) -> Option<crate::jit_ssa::ir::DeoptId> {
         | SsaOp::GuardFastMathValid { deopt }
         | SsaOp::GuardFastTaValid { deopt }
         | SsaOp::GuardFastArrayValid { deopt }
+        | SsaOp::GuardProtoEpoch { deopt, .. }
+        | SsaOp::GuardPolyProto { deopt, .. }
+        | SsaOp::LoadPolyOwnProp { deopt, .. }
         | SsaOp::GuardNotHole { deopt, .. }
         | SsaOp::I32AddChecked { deopt, .. }
         | SsaOp::I32SubChecked { deopt, .. }
@@ -1363,8 +1378,22 @@ pub fn opt_bce(func: &mut SsaFunc) {
         //    in blocks of `lp` dominated by `body_bb` (only hoisting preheader guards from
         //    unconditional loop blocks dominating all loop tails, never inside `if (c)`).
         let mut hoisted_bounds: HashSet<ValId> = HashSet::default();
+        let mut hoisted_mask_bounds: HashSet<(i32, ValId)> = HashSet::default();
         let mut hoisted_offset_bounds: HashSet<(ValId, ValId)> = HashSet::default();
         let mut proven_nonneg_sums: HashSet<ValId> = HashSet::default();
+        let nonneg_mask_of = |v: ValId, defs: &HashMap<ValId, SsaOp>| -> Option<i32> {
+            let SsaOp::I32BitAnd(a, b) = defs.get(&v)? else {
+                return None;
+            };
+            match (defs.get(a), defs.get(b)) {
+                (Some(SsaOp::ConstI32(m)), _) | (_, Some(SsaOp::ConstI32(m)))
+                    if *m >= 0 && *m < i32::MAX =>
+                {
+                    Some(*m)
+                }
+                _ => None,
+            }
+        };
         let mut sorted_blocks: Vec<BlockId> = lp.blocks.iter().copied().collect();
         sorted_blocks.sort();
 
@@ -1468,9 +1497,34 @@ pub fn opt_bce(func: &mut SsaFunc) {
                 }
                 match inst.op {
                     SsaOp::GuardGeZeroI32 { val, .. }
-                        if val == iv_val || proven_nonneg_sums.contains(&val) =>
+                        if val == iv_val
+                            || proven_nonneg_sums.contains(&val)
+                            || nonneg_mask_of(val, &defs).is_some() =>
                     {
                         // Provably `>= 0`.
+                        continue;
+                    }
+                    SsaOp::BoundsCheck { idx, len, .. }
+                        if !defined_in_loop.contains(&len)
+                            && guaranteed_non_empty
+                            && lp.tails.iter().all(|&t| dom.dominates(bb, t))
+                            && let Some(SsaOp::I32ToU32(v)) = defs.get(&idx)
+                            && let Some(mask) = nonneg_mask_of(*v, &defs) =>
+                    {
+                        if hoisted_mask_bounds.insert((mask, len)) {
+                            let lim =
+                                func.emit(lp.preheader, SsaType::Int32, SsaOp::ConstI32(mask + 1));
+                            let d = func.add_deopt(deopt_reason::BOUNDS, 0, Vec::new());
+                            func.emit(
+                                lp.preheader,
+                                SsaType::Bool,
+                                SsaOp::GuardLoopBound {
+                                    limit_i32: lim,
+                                    len_u32: len,
+                                    deopt: d,
+                                },
+                            );
+                        }
                         continue;
                     }
                     SsaOp::BoundsCheck { idx, len, .. }

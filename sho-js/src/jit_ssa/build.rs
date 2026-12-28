@@ -17,7 +17,7 @@ use crate::ast::{
 use crate::feedback::{FunctionFeedback, TypeFeedback, deopt_reason};
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use crate::gc::{ARRAY_ELEM_BOXED, TypedArrayKind};
-use crate::jit_ssa::agg::LiteralShapeCatalog;
+use crate::jit_ssa::agg::{LiteralShapeCatalog, PolyPropKind};
 use crate::jit_ssa::ast_scan::{
     arr_elem_ssa_type, assign_to_binop, collect_mutated_in_expr, collect_mutated_in_stmt,
     collect_var_decls, is_ssa_eligible, stmt_may_assign_f64, ta_elem_ssa_type, unify_ssa_types,
@@ -36,6 +36,8 @@ pub struct BuildContext<'a> {
     pub callees_by_id: &'a HashMap<(u32, u32), CalleeTarget>,
     /// Optional known monomorphic property layout keyed by property name (from `PropIc` snapshot).
     pub mono_props: &'a HashMap<String, MonoPropHint>,
+    /// Optional 1–4-way polymorphic property / prototype method / getter hints keyed by name.
+    pub poly_props: &'a HashMap<String, Vec<PolyPropKind>>,
     /// Pre-built object literal shapes and shape transitions.
     pub shapes: &'a LiteralShapeCatalog,
     /// Non-shadowed `globalThis` own data property slots `(global_obj_ref, proto_epoch, slot)`.
@@ -133,6 +135,7 @@ pub(super) struct InlineFrame {
     pub(super) saved_vars: HashMap<String, VarBinding>,
     pub(super) saved_consts: HashSet<String>,
     pub(super) saved_env_vars: HashMap<String, (ValId, u16, bool)>,
+    pub(super) saved_this: Option<VarBinding>,
 }
 
 enum EvalMemberProp<'a> {
@@ -161,6 +164,7 @@ pub fn build_ssa_func(func: &FuncNode, ctx: &BuildContext<'_>) -> Option<SsaFunc
         vars: HashMap::default(),
         const_vars: HashSet::default(),
         env_vars: HashMap::default(),
+        this_binding: None,
         self_name: func.name.clone(),
         is_strict: func.is_strict,
         loops: Vec::new(),
@@ -297,6 +301,8 @@ pub(super) struct Builder<'a> {
     /// Captured `depth == 0` outer `JsEnv` bindings `(env_val, slot, is_const)`
     /// active while lowering an inlined closure body.
     pub(super) env_vars: HashMap<String, (ValId, u16, bool)>,
+    /// Active receiver binding while lowering an inlined method or getter body.
+    pub(super) this_binding: Option<VarBinding>,
     pub(super) self_name: Option<String>,
     is_strict: bool,
     loops: Vec<LoopTargets>,
@@ -963,6 +969,9 @@ impl<'a> Builder<'a> {
                 Some(VarBinding::plain(v, SsaType::Any))
             }
             Expr::This => {
+                if let Some(tb) = &self.this_binding {
+                    return Some(tb.clone());
+                }
                 let v = self.emit(SsaType::Any, SsaOp::ThisVal);
                 let res = if !self.is_strict {
                     let d = self.make_deopt(deopt_reason::PARAM_TYPE);
@@ -1003,6 +1012,53 @@ impl<'a> Builder<'a> {
                             deopt: d,
                         },
                     );
+                    if let Some(ek) = hint.arr_elem_kind
+                        && (self.ctx.feedback.deopt_reasons & deopt_reason::DENSE_ARRAY) == 0
+                    {
+                        let ad = self.make_deopt(deopt_reason::DENSE_ARRAY);
+                        let arr_ref = self.emit(
+                            SsaType::ObjRef,
+                            SsaOp::GuardDenseArray {
+                                obj: v,
+                                elem_kind: ek,
+                                deopt: ad,
+                            },
+                        );
+                        return Some(VarBinding {
+                            val: v,
+                            ty: SsaType::Any,
+                            ta_kind: None,
+                            arr_elem_kind: Some(ek),
+                            obj_shape: None,
+                            guarded_ref: Some(arr_ref),
+                            elem_obj_shape: None,
+                            hint_shape: None,
+                        });
+                    }
+                    if let Some(tk) = hint.ta_kind
+                        && (self.ctx.feedback.deopt_reasons & deopt_reason::TYPED_ARRAY) == 0
+                    {
+                        self.ensure_fast_ta_guard();
+                        let td = self.make_deopt(deopt_reason::TYPED_ARRAY);
+                        let ta_ref = self.emit(
+                            SsaType::ObjRef,
+                            SsaOp::GuardTypedArray {
+                                obj: v,
+                                kind: tk,
+                                deopt: td,
+                            },
+                        );
+                        return Some(VarBinding {
+                            val: v,
+                            ty: SsaType::Any,
+                            ta_kind: Some(tk),
+                            arr_elem_kind: None,
+                            obj_shape: None,
+                            guarded_ref: Some(ta_ref),
+                            elem_obj_shape: None,
+                            hint_shape: None,
+                        });
+                    }
                     return Some(VarBinding::plain(v, SsaType::Any));
                 }
                 if let Some(&(global_obj_ref, proto_epoch, slot)) =
@@ -1521,8 +1577,9 @@ impl<'a> Builder<'a> {
                     }
                 }
                 // Own property load: prefer known/hinted `ShapeId` from literal
-                // shape catalog, falling back to `PropSiteFeedback` `mono_props`.
-                let prop_info = ob
+                // shape catalog, falling back to `PropSiteFeedback` `mono_props`,
+                // then 1–4-way polymorphic `poly_props` (own data or prototype getter).
+                let mono_info = ob
                     .obj_shape
                     .or(ob.hint_shape)
                     .and_then(|sid| {
@@ -1538,7 +1595,90 @@ impl<'a> Builder<'a> {
                                 writable,
                             })
                     })
-                    .or_else(|| self.ctx.mono_props.get(*pname).copied())?;
+                    .or_else(|| self.ctx.mono_props.get(*pname).copied());
+                let Some(prop_info) = mono_info else {
+                    if (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0 {
+                        return None;
+                    }
+                    let entries = self.ctx.poly_props.get(*pname)?;
+                    if entries
+                        .iter()
+                        .all(|e| matches!(e, PolyPropKind::OwnData { .. }))
+                    {
+                        let own: Vec<(ShapeId, u16, bool)> = entries
+                            .iter()
+                            .filter_map(|e| match *e {
+                                PolyPropKind::OwnData {
+                                    shape,
+                                    slot,
+                                    is_inline,
+                                } => Some((shape, slot, is_inline)),
+                                _ => None,
+                            })
+                            .collect();
+                        if own.is_empty() {
+                            return None;
+                        }
+                        let d = self.make_deopt(deopt_reason::SHAPE);
+                        let v = self.emit(
+                            SsaType::Any,
+                            SsaOp::LoadPolyOwnProp {
+                                obj: ob.val,
+                                entries: own,
+                                prop_name: (*pname).to_owned(),
+                                deopt: d,
+                            },
+                        );
+                        return Some(VarBinding::plain(v, SsaType::Any));
+                    }
+                    if let Some(&PolyPropKind::ProtoGetter {
+                        proto_ref,
+                        proto_epoch,
+                        callee: (sid, fidx, _),
+                        ..
+                    }) = entries.first()
+                        && entries.iter().all(|e| {
+                            matches!(
+                                *e,
+                                PolyPropKind::ProtoGetter {
+                                    proto_ref: pr,
+                                    proto_epoch: pe,
+                                    callee: (s, f, _),
+                                    ..
+                                } if pr == proto_ref && pe == proto_epoch && s == sid && f == fidx
+                            )
+                        })
+                    {
+                        let shapes: Vec<ShapeId> = entries
+                            .iter()
+                            .filter_map(|e| match *e {
+                                PolyPropKind::ProtoGetter { shape, .. } => Some(shape),
+                                _ => None,
+                            })
+                            .collect();
+                        let target = self.ctx.callees_by_id.get(&(sid, fidx))?.clone();
+                        let d_ep = self.make_deopt(deopt_reason::SHAPE);
+                        self.emit(
+                            SsaType::Bool,
+                            SsaOp::GuardProtoEpoch {
+                                proto_epoch,
+                                deopt: d_ep,
+                            },
+                        );
+                        let d_sh = self.make_deopt(deopt_reason::SHAPE);
+                        self.emit(
+                            SsaType::ObjRef,
+                            SsaOp::GuardPolyProto {
+                                obj: ob.val,
+                                proto_ref,
+                                shapes,
+                                deopt: d_sh,
+                            },
+                        );
+                        return self.inline_method_or_getter(&target, ob.clone(), &[]);
+                    }
+                    return None;
+                };
                 if (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) != 0
                     && ob.obj_shape != Some(prop_info.shape)
                 {

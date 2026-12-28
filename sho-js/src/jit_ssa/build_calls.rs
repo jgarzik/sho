@@ -5,14 +5,14 @@ use crate::ast::{ArrayElem, Expr, MemberProp, ObjProp, Pattern};
 use crate::feedback::{CallSiteFeedback, deopt_reason};
 use crate::fxhash::FxHashSet as HashSet;
 use crate::gc::{ARRAY_ELEM_BOXED, ARRAY_ELEM_F64, ARRAY_ELEM_I32};
-use crate::jit_ssa::agg::extract_plain_obj_keys;
+use crate::jit_ssa::agg::{PolyPropKind, extract_plain_obj_keys};
 use crate::jit_ssa::ast_scan::{
     arr_elem_ssa_type, ast_contains_this, collect_var_decls, count_ast_nodes, is_ssa_eligible,
     unify_ssa_types,
 };
 use crate::jit_ssa::build::{Builder, CalleeTarget, InlineFrame, VarBinding};
 use crate::jit_ssa::ir::{SsaOp, SsaTerm, SsaType};
-use crate::value::JsValue;
+use crate::value::{JsValue, ShapeId};
 
 /// Maximum AST statement/expression budget for a single speculatively inlined callee.
 const MAX_INLINE_NODES: usize = 120;
@@ -152,6 +152,59 @@ impl<'a> Builder<'a> {
                     );
                     return Some(VarBinding::plain(new_len, SsaType::Int32));
                 }
+            }
+            // Speculative 1–4-way polymorphic prototype method inlining (`o.step(k)`).
+            if self.inline_stack.len() < MAX_INLINE_DEPTH
+                && (self.ctx.feedback.deopt_reasons & deopt_reason::SHAPE) == 0
+                && let Some(entries) = self.ctx.poly_props.get(mname)
+                && let Some(&PolyPropKind::ProtoData {
+                    proto_ref,
+                    proto_epoch,
+                    callee: Some((sid, fidx, _)),
+                    ..
+                }) = entries.first()
+                && entries.iter().all(|e| {
+                    matches!(
+                        *e,
+                        PolyPropKind::ProtoData {
+                            proto_ref: pr,
+                            proto_epoch: pe,
+                            callee: Some((s, f, _)),
+                            ..
+                        } if pr == proto_ref && pe == proto_epoch && s == sid && f == fidx
+                    )
+                })
+                && let Some(target) = self.ctx.callees_by_id.get(&(sid, fidx)).cloned()
+                && is_ssa_eligible(&target.ast)
+                && count_ast_nodes(&target.ast.body) <= MAX_INLINE_NODES
+            {
+                let shapes: Vec<ShapeId> = entries
+                    .iter()
+                    .filter_map(|e| match *e {
+                        PolyPropKind::ProtoData { shape, .. } => Some(shape),
+                        _ => None,
+                    })
+                    .collect();
+                let ob = self.lower_expr_binding(obj)?;
+                let d_ep = self.make_deopt(deopt_reason::SHAPE);
+                self.emit(
+                    SsaType::Bool,
+                    SsaOp::GuardProtoEpoch {
+                        proto_epoch,
+                        deopt: d_ep,
+                    },
+                );
+                let d_sh = self.make_deopt(deopt_reason::SHAPE);
+                self.emit(
+                    SsaType::ObjRef,
+                    SsaOp::GuardPolyProto {
+                        obj: ob.val,
+                        proto_ref,
+                        shapes,
+                        deopt: d_sh,
+                    },
+                );
+                return self.inline_method_or_getter(&target, ob, &arg_exprs);
             }
         }
 
@@ -329,12 +382,14 @@ impl<'a> Builder<'a> {
         let saved_vars = std::mem::take(&mut self.vars);
         let saved_consts = std::mem::take(&mut self.const_vars);
         let saved_env_vars = std::mem::take(&mut self.env_vars);
+        let saved_this = self.this_binding.take();
         self.inline_stack.push(InlineFrame {
             return_bb,
             return_incomings: vec![(slow_end_bb, slow_ret, SsaType::Any)],
             saved_vars,
             saved_consts,
             saved_env_vars,
+            saved_this,
         });
 
         if let Some(ev) = env_val {
@@ -353,6 +408,7 @@ impl<'a> Builder<'a> {
                 self.vars = frame.saved_vars;
                 self.const_vars = frame.saved_consts;
                 self.env_vars = frame.saved_env_vars;
+                self.this_binding = frame.saved_this;
                 return None;
             };
             let binding = evaluated_args
@@ -375,6 +431,7 @@ impl<'a> Builder<'a> {
             self.vars = frame.saved_vars;
             self.const_vars = frame.saved_consts;
             self.env_vars = frame.saved_env_vars;
+            self.this_binding = frame.saved_this;
             return None;
         }
         if !self.terminated {
@@ -394,6 +451,7 @@ impl<'a> Builder<'a> {
         self.vars = frame.saved_vars;
         self.const_vars = frame.saved_consts;
         self.env_vars = frame.saved_env_vars;
+        self.this_binding = frame.saved_this;
         self.ssa.inlined_calls += 1;
 
         for (from_bb, val, ty) in frame.return_incomings {
@@ -483,12 +541,14 @@ impl<'a> Builder<'a> {
         let saved_vars = std::mem::take(&mut self.vars);
         let saved_consts = std::mem::take(&mut self.const_vars);
         let saved_env_vars = std::mem::take(&mut self.env_vars);
+        let saved_this = self.this_binding.take();
         self.inline_stack.push(InlineFrame {
             return_bb,
             return_incomings: Vec::new(),
             saved_vars,
             saved_consts,
             saved_env_vars,
+            saved_this,
         });
 
         // Bind callee parameters directly to caller's unboxed `VarBinding`s!
@@ -499,6 +559,7 @@ impl<'a> Builder<'a> {
                 self.vars = frame.saved_vars;
                 self.const_vars = frame.saved_consts;
                 self.env_vars = frame.saved_env_vars;
+                self.this_binding = frame.saved_this;
                 return None;
             };
             let binding = evaluated_args
@@ -522,6 +583,7 @@ impl<'a> Builder<'a> {
             self.vars = frame.saved_vars;
             self.const_vars = frame.saved_consts;
             self.env_vars = frame.saved_env_vars;
+            self.this_binding = frame.saved_this;
             return None;
         }
         if !self.terminated {
@@ -541,6 +603,7 @@ impl<'a> Builder<'a> {
         self.vars = frame.saved_vars;
         self.const_vars = frame.saved_consts;
         self.env_vars = frame.saved_env_vars;
+        self.this_binding = frame.saved_this;
         self.ssa.inlined_calls += 1;
 
         let mut unified_ty: Option<SsaType> = None;
@@ -562,6 +625,114 @@ impl<'a> Builder<'a> {
             }
         }
 
+        self.switch_block(return_bb);
+        let ret_val = self.ssa.add_block_param(return_bb, ret_ty);
+        Some(VarBinding::plain(ret_val, ret_ty))
+    }
+
+    /// Speculatively inlines a guarded prototype method or getter body with
+    /// `this` bound directly to `receiver`.
+    pub(super) fn inline_method_or_getter(
+        &mut self,
+        target: &CalleeTarget,
+        receiver: VarBinding,
+        arg_exprs: &[&Expr],
+    ) -> Option<VarBinding> {
+        if self.inline_stack.len() >= MAX_INLINE_DEPTH
+            || !is_ssa_eligible(&target.ast)
+            || count_ast_nodes(&target.ast.body) > MAX_INLINE_NODES
+        {
+            return None;
+        }
+        let mut evaluated_args = Vec::with_capacity(arg_exprs.len());
+        for ae in arg_exprs {
+            evaluated_args.push(self.lower_expr_binding(ae)?);
+        }
+        let return_bb = self.ssa.new_block(false);
+        let saved_vars = std::mem::take(&mut self.vars);
+        let saved_consts = std::mem::take(&mut self.const_vars);
+        let saved_env_vars = std::mem::take(&mut self.env_vars);
+        let saved_this = self.this_binding.replace(receiver);
+        self.inline_stack.push(InlineFrame {
+            return_bb,
+            return_incomings: Vec::new(),
+            saved_vars,
+            saved_consts,
+            saved_env_vars,
+            saved_this,
+        });
+
+        let undef = self.emit(SsaType::Any, SsaOp::ConstBits(JsValue::UNDEFINED.to_bits()));
+        for (i, pat) in target.ast.params.iter().enumerate() {
+            let Pattern::Ident(pname) = pat else {
+                let frame = self.inline_stack.pop().unwrap();
+                self.vars = frame.saved_vars;
+                self.const_vars = frame.saved_consts;
+                self.env_vars = frame.saved_env_vars;
+                self.this_binding = frame.saved_this;
+                return None;
+            };
+            let binding = evaluated_args
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| VarBinding::plain(undef, SsaType::Any));
+            self.vars.insert(pname.clone(), binding);
+        }
+        let mut hoisted = HashSet::default();
+        collect_var_decls(&target.ast.body, &mut hoisted);
+        for vn in hoisted {
+            self.vars
+                .entry(vn)
+                .or_insert_with(|| VarBinding::plain(undef, SsaType::Any));
+        }
+
+        let res = self.lower_stmts(&target.ast.body);
+        if res.is_none() {
+            let frame = self.inline_stack.pop().unwrap();
+            self.vars = frame.saved_vars;
+            self.const_vars = frame.saved_consts;
+            self.env_vars = frame.saved_env_vars;
+            self.this_binding = frame.saved_this;
+            return None;
+        }
+        if !self.terminated {
+            let from_bb = self.cur_bb;
+            self.inline_stack
+                .last_mut()
+                .unwrap()
+                .return_incomings
+                .push((from_bb, undef, SsaType::Any));
+            self.terminate(SsaTerm::Jump {
+                target: return_bb,
+                args: vec![undef],
+            });
+        }
+
+        let frame = self.inline_stack.pop().unwrap();
+        self.vars = frame.saved_vars;
+        self.const_vars = frame.saved_consts;
+        self.env_vars = frame.saved_env_vars;
+        self.this_binding = frame.saved_this;
+        self.ssa.inlined_calls += 1;
+
+        let mut unified_ty: Option<SsaType> = None;
+        for &(_, _, ty) in &frame.return_incomings {
+            unified_ty = Some(unify_ssa_types(unified_ty, Some(ty)));
+        }
+        let ret_ty = unified_ty.unwrap_or(SsaType::Any);
+        for (from_bb, val, ty) in frame.return_incomings {
+            if ty != ret_ty {
+                self.switch_block(from_bb);
+                let coerced = self.coerce_to(val, ty, ret_ty)?;
+                self.ssa.set_term(
+                    from_bb,
+                    SsaTerm::Jump {
+                        target: return_bb,
+                        args: vec![coerced],
+                    },
+                );
+            }
+        }
         self.switch_block(return_bb);
         let ret_val = self.ssa.add_block_param(return_bb, ret_ty);
         Some(VarBinding::plain(ret_val, ret_ty))

@@ -221,6 +221,7 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
         let empty_callees = HashMap::default();
         let empty_by_id = HashMap::default();
         let empty_props = HashMap::default();
+        let empty_poly_props = HashMap::default();
         let empty_gvars = HashMap::default();
         let empty_glex = HashMap::default();
         let shapes = rt.build_literal_shape_catalog(&[ast.as_ref()]);
@@ -231,6 +232,7 @@ fn record_deopt_and_revert(rt: &mut Runtime, meta_key: u64, reason: u32) -> Opti
             callees_by_name: &empty_callees,
             callees_by_id: &empty_by_id,
             mono_props: &empty_props,
+            poly_props: &empty_poly_props,
             shapes: &shapes,
             global_var_slots: &empty_gvars,
             global_lex_slots: &empty_glex,
@@ -868,6 +870,12 @@ fn eval_ssa_op_general(
             let fn_v = get_v(rt, *callee);
             let avals: Vec<JsValue> = args.iter().map(|&a| get_v(rt, a)).collect();
             rt.call_value(fn_v, JsValue::UNDEFINED, &avals)
+        }
+        SsaOp::GuardProtoEpoch { .. } => Ok(JsValue::TRUE),
+        SsaOp::GuardPolyProto { obj, .. } => Ok(get_v(rt, *obj)),
+        SsaOp::LoadPolyOwnProp { obj, prop_name, .. } => {
+            let sym = rt.interner.intern(prop_name);
+            rt.get_property_sym(get_v(rt, *obj), sym)
         }
         SsaOp::CallSelfFast { args } => {
             let arg_vals: Vec<JsValue> = args.iter().map(|&a| get_v(rt, a)).collect();
