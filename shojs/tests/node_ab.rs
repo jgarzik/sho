@@ -3448,3 +3448,26 @@ require('./entry.cjs');
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("3 3\n"));
 }
+
+#[test]
+fn ab_class_accessors_stay_out_of_package_data_enumeration() {
+    let tmp = TempDir::new("class_accessors");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+class Metadata {
+  get valid() { return true; }
+  set valid(v) { this.data = [v]; }
+  static get ['info']() { return 1; }
+}
+const item = new Metadata();
+item.valid = 1;
+for (const key in item) console.log(key, item[key].find(v => v === 1));
+console.log(item.valid, Object.keys(Metadata).length);
+console.log(Object.keys({get valid() { return true; }}).join());
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("data 1\ntrue 0\nvalid\n"));
+}

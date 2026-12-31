@@ -6,6 +6,10 @@
 
 use crate::wasm_emit::{FuncSig, WasmType};
 
+/// DefineAccessor flags. Object literal accessors are enumerable by default.
+pub const ACCESSOR_GETTER: u32 = 1;
+pub const ACCESSOR_CLASS: u32 = 2;
+
 /// Shared unary operator tags between `compiler` and `abi.rs`.
 pub const UNOP_NEG: u32 = 0;
 pub const UNOP_POS: u32 = 1;

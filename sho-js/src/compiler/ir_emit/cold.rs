@@ -355,7 +355,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                     self.emit_abs_slot(dst);
                     self.emit_abs_slot(key_slot);
                     self.emit_abs_slot(val_slot);
-                    self.body.i32_const(i32::from(is_get));
+                    self.body.i32_const(if is_get {
+                        crate::rt_abi::ACCESSOR_GETTER as i32
+                    } else {
+                        0
+                    });
                     self.body.call(f);
                     self.emit_check_throw();
                 }
