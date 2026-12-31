@@ -105,6 +105,38 @@ launcher is a wrapper. Pass project names to select a subset, for example
 failed Node baselines count as errors. Keep reduced cases in the workspace
 tests so CI can exercise the same behavior without an npm installation.
 
+### Upstream tests
+
+Use disposable, trusted Git checkouts. These tests execute external code,
+launch subprocesses and write fixtures. Put the following repositories
+under one directory, preserving the names in the second column.
+
+| GitHub owner | Directory | Reference |
+| --- | --- | --- |
+| mathiasbynens | cssesc | v3.0.0 |
+| gtanner | qrcode-terminal | 90f66cf5c6b10bcb4358df96a9580f9eb383307b |
+| npm | node-semver | v7.8.6 |
+| npm | node-which | v6.0.1 |
+| npm | nopt | v9.0.0 |
+| npm | cli | v11.21.3 |
+
+Run the following in the parent directory of the checkouts.
+
+```sh
+nice npm install --ignore-scripts --no-audit --no-fund \
+  tap@16.3.10 mocha@10.8.2 sinon@1.17.7 expect.js@0.3.1 isexe@4 abbrev@4
+(cd cli && nice npm ci --ignore-scripts --no-audit --no-fund)
+```
+
+From the sho repository run
+`nice python3 scripts/check_node_suites.py /path/to/checkouts`.
+Append project names to select a subset. Use `--jobs` to limit parallelism.
+The runner uses the Mocha CLI for cssesc and qrcode-terminal. It runs
+tracked TAP test files directly for the other projects. It excludes
+fixtures and npm workspace subprojects. A failed Node baseline, timeout,
+nonzero exit, missing plan or different assertion counts fails the check.
+The upstream suites are independent of the offline workspace tests.
+
 ## Engineering rules
 
 - **Target `>= x86-64-v3` with native OS I/O.** Do not add cross-architecture
