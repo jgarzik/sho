@@ -1710,21 +1710,26 @@
     toString() { return this.file; }
   }
 
+  const stackError = Error;
+  const defineStack = Object.defineProperty;
+  const stackDescriptor = Object.getOwnPropertyDescriptor;
   b.setNodeHook('captureStackTrace', function captureStackTrace(target, omit) {
     const active = b.captureStackFiles(omit);
     if (!active.length && CjsModule._main) active.push(CjsModule._main.filename);
-    const files = active.slice(0, Math.max(0, Error.stackTraceLimit));
+    // Avoid invoking user-defined limit getters during construction.
+    const limit = stackDescriptor(stackError, 'stackTraceLimit')?.value;
+    const files = active.slice(0, typeof limit === 'number' ? Math.max(0, limit) : 0);
     let formatted = false;
     let stack;
-    Object.defineProperty(target, 'stack', {
+    defineStack(target, 'stack', {
       configurable: true,
       get() {
         if (!formatted) {
           const sites = files.map(file => new CallSite(file));
-          const prepare = Error.prepareStackTrace;
+          const prepare = stackError.prepareStackTrace;
           stack = typeof prepare === 'function'
             ? prepare(target, sites)
-            : Error.prototype.toString.call(target) +
+            : stackError.prototype.toString.call(target) +
               sites.map(site => '\n    at ' + site).join('');
           formatted = true;
         }

@@ -844,8 +844,19 @@ pub(crate) fn make_error_instance(
             );
         }
         install_error_cause(rt, err_ref, options_arg)?;
+        capture_error_stack(rt, err_val)?;
         Ok(err_val)
     })
+}
+
+fn capture_error_stack(rt: &mut Runtime, error: JsValue) -> JsResult<()> {
+    if crate::node::node_state(rt).is_some() {
+        crate::node::ensure_node_globals_loaded(rt)?;
+        if let Some(hook) = crate::node::node_state(rt).and_then(|n| n.root("captureStackTrace")) {
+            rt.call_value(hook, JsValue::UNDEFINED, &[error])?;
+        }
+    }
+    Ok(())
 }
 
 /// ECMA-262 20.5.7.1.1 `AggregateError(errors, message [, options])`.
@@ -892,6 +903,7 @@ fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsValue>
         errors_arr,
         PropertyAttrs::METHOD_DEFAULT,
     );
+    capture_error_stack(rt, err_val)?;
     Ok(err_val)
 }
 

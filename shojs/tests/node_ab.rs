@@ -3238,3 +3238,34 @@ for (const pack of [z.gzipSync, z.deflateSync]) {
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("sho\nsho\nsho\nsho\n"));
 }
+
+#[test]
+fn ab_constructed_errors_capture_module_before_stack_is_read() {
+    let tmp = TempDir::new("error_trace");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        tmp.path().join("origin.cjs"),
+        "module.exports = new TypeError('oops');",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        r#"
+const err = require('./origin.cjs');
+console.log(err.stack.split('\n')[0], err.stack.includes('origin.cjs'));
+console.log(Object.keys(err).includes('stack'));
+err.stack = 'replacement';
+console.log(err.stack, delete err.stack, err.stack);
+const other = new Error('later');
+Error.prepareStackTrace = (e, sites) => sites[0].getFileName();
+console.log(other.stack === __filename);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("TypeError: oops true\nfalse\nreplacement true undefined\ntrue\n"),
+    );
+}
