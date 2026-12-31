@@ -647,7 +647,7 @@ pub(super) fn call_object_native(
             Ok(rt.alloc_string(format!("[object {tag}]")))
         }
         ObjectFn::ProtoValueOf => Ok(this_arg),
-        ObjectFn::JsonStringify => json::stringify_with_space(rt, arg(0), arg(2)),
+        ObjectFn::JsonStringify => json::stringify_with_options(rt, arg(0), arg(1), arg(2)),
         ObjectFn::JsonParse => {
             let s = rt.to_string_rust(arg(0))?;
             json::parse(rt, &s)

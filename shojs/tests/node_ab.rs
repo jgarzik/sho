@@ -3513,3 +3513,29 @@ for (const numeric of [true, false]) {
     let order = "_auth -x .rc @scope //host:auth 1 auth\n";
     assert_ab_file(&script, &[], 0, Some(&order.repeat(2)));
 }
+
+#[test]
+fn ab_json_replacer_visits_holders_after_to_json() {
+    let tmp = TempDir::new("json_callback");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const source = {items: [{toJSON(k) {return 'item' + k}}, 2], drop: true};
+console.log(JSON.stringify(source, function(k, v) {
+  if (!k) console.log(this[''] === source);
+  if (Array.isArray(this)) console.log(typeof k, v);
+  if (k !== 'drop' && k !== '1') return v;
+}));
+try { JSON.stringify(source, () => { throw Error('caught') }) }
+catch (e) { console.log(e.message) }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\nstring item0\nstring 2\n{\"items\":[\"item0\",null]}\ncaught\n"),
+    );
+}
