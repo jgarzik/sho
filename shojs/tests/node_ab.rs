@@ -3471,3 +3471,27 @@ console.log(Object.keys({get valid() { return true; }}).join());
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("data 1\ntrue 0\nvalid\n"));
 }
+
+#[test]
+fn ab_terminal_controls_are_removed_from_package_metadata() {
+    let tmp = TempDir::new("terminal_controls");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { stripVTControlCharacters: strip } = require('node:util');
+console.log(strip('npm \x1b]4;0;?\x07 bad'));
+console.log(strip('\x1b]8;;https://example.org\x1b\\url\x1b]8;;\x1b\\'));
+console.log(strip('\x1b[?25l\x9b31mred\x1b[0m'));
+console.log(strip('a\x1b]abc') === 'a\x1b]abc');
+try { strip(1); } catch (e) { console.log(e.code); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("npm  bad\nurl\nred\ntrue\nERR_INVALID_ARG_TYPE\n"),
+    );
+}
