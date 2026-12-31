@@ -3213,3 +3213,28 @@ console.log(inspect({ [inspect.custom](depth, opts, fn) {
         Some("{ x: { foo: [ { bar: 'ok' } ] } }\n2/false/true\n"),
     );
 }
+
+#[test]
+fn ab_unzip_detects_split_gzip_and_zlib_headers() {
+    let tmp = TempDir::new("unzip_header");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const z = require('node:zlib');
+for (const pack of [z.gzipSync, z.deflateSync]) {
+  const data = pack('sho');
+  console.log(z.unzipSync(data).toString());
+  const stream = new z.Unzip();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  stream.on('end', () => console.log(Buffer.concat(chunks).toString()));
+  stream.write(Buffer.alloc(0));
+  stream.write(data.subarray(0, 1));
+  stream.end(data.subarray(1));
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("sho\nsho\nsho\nsho\n"));
+}

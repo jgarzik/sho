@@ -199,21 +199,31 @@
   // -------------------------------------------------------------------------
   // node:zlib (pure-Rust flate2 over HostServiceBroker)
   // -------------------------------------------------------------------------
+  const AUTO_UNZIP = 6;
+  function unzipMode(bytes) {
+    // Gzip starts with 1f 8b. A zlib deflate header ends in nibble 8,
+    // so the first byte alone selects the decoder even for split headers.
+    return bytes && bytes[0] === 0x1f ? 1 : 3;
+  }
+
   function streamClass(mode) {
     const { Transform } = internal.loadBuiltin('stream');
     return class extends Transform {
       constructor(opts = {}) {
         super({ destroy(err, cb) { this.close(); cb(err); } });
         const level = opts.level === undefined ? 6 : opts.level;
-        let id = b.zlibOpen(mode, level);
+        let id = mode === AUTO_UNZIP ? null : b.zlibOpen(mode, level);
         this._handle = {
           close() {
-            if (!id) return;
             const session = id;
             id = 0;
-            b.zlibClose(session);
+            if (session) b.zlibClose(session);
           },
           feed(chunk, finish) {
+            if (id === null) {
+              if (!finish && !chunk.length) return Buffer.alloc(0);
+              id = b.zlibOpen(unzipMode(chunk), level);
+            }
             if (!id) throw new Error('zlib stream closed');
             const session = id;
             if (finish) id = 0;
@@ -226,7 +236,6 @@
         this._handle.close();
         if (cb) g.process.nextTick(cb);
       }
-
 
       _processChunk(chunk, flag) {
         // Synchronous stream adapters can override close between writes.
@@ -272,7 +281,11 @@
     };
   }
   function makeZlibSync(mode) {
-    return (buf, opts = {}) => b.zlibOp(mode, opts.level !== undefined ? opts.level : 6, toBuf(buf));
+    return (buf, opts = {}) => {
+      const bytes = toBuf(buf);
+      const codec = mode === AUTO_UNZIP ? unzipMode(bytes) : mode;
+      return b.zlibOp(codec, opts.level ?? 6, bytes);
+    };
   }
   function makeZlibAsync(mode) {
     const syncFn = makeZlibSync(mode);
@@ -292,6 +305,7 @@
     };
     const names = [
       'Gzip', 'Gunzip', 'Deflate', 'Inflate', 'DeflateRaw', 'InflateRaw',
+      'Unzip',
     ];
     names.forEach((name, mode) => {
       const Stream = streamClass(mode);
