@@ -836,6 +836,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1326,6 +1336,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1333,26 +1354,26 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sho-abi"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "sho-gfx"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "sho-guest"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
 ]
 
 [[package]]
 name = "sho-http"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "sho-js"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1365,12 +1386,13 @@ dependencies = [
  "shomado-layout",
  "shomado-regexp",
  "shomado-unicode",
+ "unicode-normalization",
  "wast",
 ]
 
 [[package]]
 name = "shojs"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "aead",
  "aes",
@@ -1399,6 +1421,7 @@ dependencies = [
  "sec1",
  "sha1",
  "sha2 0.10.9",
+ "shake",
  "sho-abi",
  "sho-js",
  "shoken",
@@ -1409,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "shoken"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1420,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-css"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1430,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-dom"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-guest",
@@ -1438,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-font"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1447,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-html"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-guest",
@@ -1456,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-layout"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1469,14 +1492,14 @@ dependencies = [
 
 [[package]]
 name = "shomado-regexp"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "shomado-unicode",
 ]
 
 [[package]]
 name = "shomado-unicode"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "signature"
@@ -1531,6 +1554,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1571,6 +1600,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1581,6 +1616,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-width"
@@ -1671,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "websho"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "aead",
  "aes-gcm",

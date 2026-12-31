@@ -13,6 +13,8 @@ pub(super) fn install_global_uri_fns(rt: &mut Runtime, global: GcRef) {
         rt,
         global,
         &[
+            StringFn::Escape,
+            StringFn::Unescape,
             StringFn::EncodeURI,
             StringFn::EncodeURIComponent,
             StringFn::DecodeURI,
@@ -42,6 +44,7 @@ pub(super) fn install_string_builtins(rt: &mut Runtime, global: GcRef) {
             StringFn::ProtoCodePointAt,
             StringFn::ProtoConcat,
             StringFn::ProtoSlice,
+            StringFn::ProtoSubstr,
             StringFn::ProtoSubstring,
             StringFn::ProtoIndexOf,
             StringFn::ProtoLastIndexOf,
@@ -52,6 +55,7 @@ pub(super) fn install_string_builtins(rt: &mut Runtime, global: GcRef) {
             StringFn::ProtoMatchAll,
             StringFn::ProtoSearch,
             StringFn::ProtoSplit,
+            StringFn::ProtoNormalize,
             StringFn::ProtoTrim,
             StringFn::ProtoTrimStart,
             StringFn::ProtoTrimEnd,
@@ -68,6 +72,14 @@ pub(super) fn install_string_builtins(rt: &mut Runtime, global: GcRef) {
             StringFn::ProtoToString,
         ],
     );
+    for (alias, method) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let key = rt.interner.intern(method);
+        let value = rt
+            .get_property_sym(JsValue::from_object(str_proto), key)
+            .expect("installed string method");
+        let name = rt.interner.intern(alias);
+        rt.define_own_data_property(str_proto, name, value, PropertyAttrs::METHOD_DEFAULT);
+    }
     install_method_alias(
         rt,
         str_proto,
@@ -254,7 +266,7 @@ pub(super) fn call_string_native(
                 None => JsValue::UNDEFINED,
             })
         }
-        StringFn::ProtoSlice => {
+        StringFn::ProtoSlice | StringFn::ProtoSubstr => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             rt.root_push(s_val)?;
             let s_ref = s_val.as_string_ref().unwrap();
@@ -270,7 +282,11 @@ pub(super) fn call_string_native(
                 to_integer_or_infinity(rt.to_number(arg(1))?) as isize
             };
             let a = normalize_idx(start, len);
-            let b = normalize_idx(end, len);
+            let b = if matches!(func, StringFn::ProtoSubstr) {
+                a.saturating_add(end.max(0) as usize).min(len as usize)
+            } else {
+                normalize_idx(end, len)
+            };
             let slice_str = rt.heap.get_string(s_ref).slice_u16(a, b);
             Ok(rt.alloc_string(slice_str))
         }
@@ -423,6 +439,24 @@ pub(super) fn call_string_native(
         StringFn::ProtoSplit => {
             crate::regexp_builtins::string_proto_split(rt, this_arg, arg(0), arg(1))
         }
+        StringFn::ProtoNormalize => {
+            if this_arg.is_null() || this_arg.is_undefined() {
+                rt.throw_type_error("String.prototype.normalize requires a receiver");
+                return Err(JsThrow);
+            }
+            let input = rt.to_js_string(this_arg)?;
+            let form = if arg(0).is_undefined() {
+                String::from("NFC")
+            } else {
+                rt.to_string_rust(arg(0))?
+            };
+            if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                rt.throw_range_error("Invalid normalization form");
+                return Err(JsThrow);
+            }
+            let units = normalize_units(input.to_utf16_vec(), &form);
+            Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(units)))
+        }
         StringFn::ProtoTrim => {
             let s = rt.to_string_rust(this_arg)?;
             Ok(rt.alloc_string(s.trim().to_owned()))
@@ -527,6 +561,8 @@ pub(super) fn call_string_native(
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
         StringFn::IterProtoNext => string_iterator_next(rt, this_arg),
+        StringFn::Escape => legacy_escape(rt, arg(0)),
+        StringFn::Unescape => legacy_unescape(rt, arg(0)),
         StringFn::EncodeURI => uri_encode(rt, arg(0), true),
         StringFn::EncodeURIComponent => uri_encode(rt, arg(0), false),
         StringFn::DecodeURI => uri_decode(rt, arg(0), true),
@@ -572,6 +608,35 @@ pub(super) fn call_string_native(
 /// `String` clone on hot `String.prototype.*` methods; otherwise coerces via
 /// `to_string_rust` and allocates a GC string.
 #[inline]
+fn normalize_units(units: Vec<u16>, form: &str) -> Vec<u16> {
+    use unicode_normalization::UnicodeNormalization;
+
+    // Lone surrogates separate scalar runs and survive unchanged.
+    let mut output = Vec::with_capacity(units.len());
+    let mut run = String::new();
+    let flush = |run: &str, output: &mut Vec<u16>| {
+        let normalized: String = match form {
+            "NFD" => run.nfd().collect(),
+            "NFKD" => run.nfkd().collect(),
+            "NFKC" => run.nfkc().collect(),
+            _ => run.nfc().collect(),
+        };
+        output.extend(normalized.encode_utf16());
+    };
+    for scalar in char::decode_utf16(units) {
+        match scalar {
+            Ok(ch) => run.push(ch),
+            Err(err) => {
+                flush(&run, &mut output);
+                run.clear();
+                output.push(err.unpaired_surrogate());
+            }
+        }
+    }
+    flush(&run, &mut output);
+    output
+}
+
 fn coerce_to_string_val(rt: &mut Runtime, val: JsValue) -> JsResult<JsValue> {
     if val.is_string() {
         return Ok(val);
@@ -648,6 +713,50 @@ fn is_uri_reserved_or_hash(b: u8) -> bool {
         b,
         b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
     )
+}
+
+// Annex B escape operates on UTF-16 units, including isolated surrogates.
+fn legacy_escape(rt: &mut Runtime, value: JsValue) -> JsResult<JsValue> {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for unit in rt.to_js_string(value)?.to_utf16_vec() {
+        if let Ok(byte) = u8::try_from(unit) {
+            if byte.is_ascii_alphanumeric() || b"@*_+-./".contains(&byte) {
+                out.push(char::from(byte));
+            } else {
+                write!(out, "%{byte:02X}").unwrap();
+            }
+        } else {
+            write!(out, "%u{unit:04X}").unwrap();
+        }
+    }
+    Ok(rt.alloc_string(out))
+}
+
+fn legacy_unescape(rt: &mut Runtime, value: JsValue) -> JsResult<JsValue> {
+    let units = rt.to_js_string(value)?.to_utf16_vec();
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        if let Some(byte) = decode_pct_byte(&units, i) {
+            out.push(u16::from(byte));
+            i += 3;
+        } else if units[i] == u16::from(b'%')
+            && units.get(i + 1) == Some(&u16::from(b'u'))
+            && let Some(digits) = units.get(i + 2..i + 6)
+            && let Some(unit) = digits.iter().try_fold(0u16, |acc, &c| {
+                Some((acc << 4) | u16::from(hex_nibble_u16(c)?))
+            })
+        {
+            out.push(unit);
+            i += 6;
+        } else {
+            out.push(units[i]);
+            i += 1;
+        }
+    }
+    Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(out)))
 }
 
 fn uri_encode(rt: &mut Runtime, val: JsValue, include_reserved: bool) -> JsResult<JsValue> {

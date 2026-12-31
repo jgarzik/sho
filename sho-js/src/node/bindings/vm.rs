@@ -1,6 +1,6 @@
 //! Module loader (`resolveModule`, `builtinModules`), CommonJS wrapper, and `node:vm` bindings.
 
-use crate::gc::PropertyAttrs;
+use crate::gc::{JsFunction, ObjectKind, PropertyAttrs};
 use crate::runtime::Runtime;
 use crate::value::{JsResult, JsThrow, JsValue};
 
@@ -9,6 +9,67 @@ use super::{arg_bool, arg_str, arg_u32, set_prop};
 // ---------------------------------------------------------------------------
 // Loader, CommonJS Wrapper, WebAssembly, and `node:vm` Bindings
 // ---------------------------------------------------------------------------
+
+/// Active script transitions provide module names even without debug info.
+pub(super) fn b_capture_stack_files(
+    rt: &mut Runtime,
+    _this: JsValue,
+    args: &[JsValue],
+    _: bool,
+) -> JsResult<JsValue> {
+    let mut rt = rt.shadow_scope();
+    let omit = args
+        .first()
+        .and_then(|arg| arg.as_object_ref())
+        .and_then(|obj| match &rt.heap.get_object(obj).kind {
+            ObjectKind::Function(JsFunction::Compiled(f)) => Some(f.script_id),
+            ObjectKind::Function(JsFunction::Bytecode(f)) => {
+                f.parent_lazy.map(|p| p.0).or(f.module.lazy_owner_script_id)
+            }
+            _ => None,
+        })
+        .and_then(|id| {
+            rt.scripts
+                .get(id as usize)?
+                .as_ref()?
+                .module_specifier
+                .clone()
+        });
+    let mut skipping = omit.is_some();
+    let mut files = Vec::new();
+    for index in (0..rt.active_scripts.len()).rev() {
+        let id = rt.active_scripts[index] as usize;
+        let Some((name, entry)) = rt
+            .scripts
+            .get(id)
+            .and_then(Option::as_ref)
+            .and_then(|s| Some((s.module_specifier.clone()?, s.module_entry)))
+        else {
+            continue;
+        };
+        if skipping {
+            if Some(&name) == omit.as_ref() {
+                skipping = false;
+            }
+            continue;
+        }
+        if files.is_empty() && Some(&name) == omit.as_ref() {
+            continue;
+        }
+        let file = rt.alloc_string(name);
+        rt.root(file)?;
+        let (line, column) = entry.map_or((JsValue::NULL, JsValue::NULL), |(l, c)| {
+            (
+                JsValue::from_number(l as f64),
+                JsValue::from_number(c as f64),
+            )
+        });
+        let site = rt.alloc_array(vec![file, line, column]);
+        rt.root(site)?;
+        files.push(site);
+    }
+    Ok(rt.alloc_array(files))
+}
 
 pub(super) fn b_compile_cjs_wrapper(
     rt: &mut Runtime,

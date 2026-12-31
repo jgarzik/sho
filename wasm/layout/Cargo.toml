@@ -1,6 +1,6 @@
 [package]
 name = "shomado-layout"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 description = "Sandboxed pure-Rust CSS layout, geometry queries, and hit testing for shomado"
 license = "GPL-3.0-only"

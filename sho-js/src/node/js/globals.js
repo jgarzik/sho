@@ -72,9 +72,6 @@
     getMaxListeners() {
       return this._maxListeners === undefined ? EventEmitter.defaultMaxListeners : this._maxListeners;
     }
-    on(type, listener) {
-      return this.addListener(type, listener);
-    }
     addListener(type, listener) {
       if (typeof listener !== 'function') throw new TypeError('The "listener" argument must be of type Function');
       let ev = this._events;
@@ -150,9 +147,6 @@
       }
       wrapped.listener = listener;
       return this.prependListener(type, wrapped);
-    }
-    off(type, listener) {
-      return this.removeListener(type, listener);
     }
     removeListener(type, listener) {
       const ev = this._events;
@@ -280,6 +274,12 @@
       return true;
     }
   }
+  Object.defineProperty(EventEmitter.prototype, 'on', {
+    value: EventEmitter.prototype.addListener, writable: true, configurable: true,
+  });
+  Object.defineProperty(EventEmitter.prototype, 'off', {
+    value: EventEmitter.prototype.removeListener, writable: true, configurable: true,
+  });
   EventEmitter.defaultMaxListeners = 10;
   EventEmitter.EventEmitter = EventEmitter;
   internal.EventEmitter = EventEmitter;
@@ -962,11 +962,29 @@
   proc.execPath = argvList[0] || 'shojs';
   proc.execArgv = Array.isArray(boot.execArgv) ? boot.execArgv.slice() : [];
   internal.sandboxArgv = Array.isArray(boot.sandboxArgv) ? boot.sandboxArgv.slice() : [];
-  proc.env = b.createEnvProxy();
+  proc.env = new Proxy(b.createEnvProxy(), {
+    defineProperty(target, key, desc) {
+      // Descriptors must update the same string store as assignments.
+      if (!('value' in desc) || !desc.enumerable ||
+          !desc.configurable || !desc.writable) {
+        const err = new TypeError('Invalid process.env property descriptor');
+        err.code = 'ERR_INVALID_OBJECT_DEFINE_PROPERTY';
+        throw err;
+      }
+      target[key] = desc.value;
+      return true;
+    },
+  });
+  proc.getuid = () => getOsInfo().uid;
+  proc.getgid = () => getOsInfo().gid;
   proc.platform = 'linux';
   proc.arch = 'x64';
-  proc.version = 'v22.0.0';
-  proc.versions = { node: '22.0.0', shojs: '0.1.0', v8: '0.0.0', modules: '127' };
+  // Node 22.12 enabled synchronous require(esm) and module.exports interop.
+  proc.versions = {
+    node: '22.12.0', shojs: boot.version, v8: '0.0.0', modules: '127'
+  };
+  proc.version = 'v' + proc.versions.node;
+  proc.features = { require_module: true };
   proc.release = { name: 'node' };
   proc.stdout = makeStdioWritable(1);
   proc.stderr = makeStdioWritable(2);
@@ -1423,16 +1441,63 @@
   // -------------------------------------------------------------------------
   // Formatting & full `console`
   // -------------------------------------------------------------------------
-  function inspectValue(val, depth = 2, seen = new Set()) {
+  const inspectCustom = Symbol.for('nodejs.util.inspect.custom');
+  function inspectCollection(open, close, parts, depth, opts) {
+    if (!parts.length) return open + close;
+    const flat = open + ' ' + parts.join(', ') + ' ' + close;
+    const width = opts.colors ? flat.replace(/\x1b\[\d+m/g, '').length : flat.length;
+    const indent = '  '.repeat(depth);
+    if (width + indent.length <= (opts.breakLength ?? 80) && !flat.includes('\n')) {
+      return flat;
+    }
+    const pad = indent + '  ';
+    return open + '\n' + pad + parts.join(',\n' + pad) + '\n' + indent + close;
+  }
+  function inspectValue(val, depth = 2, seen = new Set(), opts = {}) {
     if (val === null) return 'null';
     const t = typeof val;
     if (t === 'undefined') return 'undefined';
     if (t === 'boolean' || t === 'number') return Object.is(val, -0) ? '-0' : String(val);
     if (t === 'bigint') return `${val}n`;
     if (t === 'symbol') return val.toString();
-    if (t === 'string') return depth < 0 ? val : `'${val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-    if (t === 'function') return `[Function: ${val.name || '(anonymous)'}]`;
-    if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
+    if (t === 'string') {
+      const escaped = val.replace(/[\\'\x00-\x1f\x7f-\x9f]/g, ch => {
+        switch (ch) {
+          case '\b': return '\\b';
+          case '\t': return '\\t';
+          case '\n': return '\\n';
+          case '\f': return '\\f';
+          case '\r': return '\\r';
+          case '\\': case "'": return '\\' + ch;
+          default:
+            const hex = ch.charCodeAt(0).toString(16).toUpperCase();
+            return '\\x' + hex.padStart(2, '0');
+        }
+      });
+      const quoted = "'" + escaped + "'";
+      return opts.colors ? '\x1b[32m' + quoted + '\x1b[39m' : quoted;
+    }
+    if (seen.has(val)) return '[Circular]';
+    if (opts.customInspect !== false) {
+      const hook = val[inspectCustom];
+      if (typeof hook === 'function' && hook !== internal.inspect) {
+        const options = { colors: false, depth: 2, ...opts };
+        const result = hook.call(val, depth, options, internal.inspect);
+        if (typeof result === 'string') return result;
+        if (result !== val) {
+          seen.add(val);
+          try { return inspectValue(result, depth, seen, opts); }
+          finally { seen.delete(val); }
+        }
+      }
+    }
+    if (t === 'function') {
+      const tag = Object.prototype.toString.call(val).slice(8, -1);
+      const kind = tag === 'AsyncFunction' || tag === 'GeneratorFunction' ||
+        tag === 'AsyncGeneratorFunction' ? tag : 'Function';
+      return val.name ? `[${kind}: ${val.name}]` : `[${kind} (anonymous)]`;
+    }
+    if (val instanceof Error) return val.stack || `[${Error.prototype.toString.call(val)}]`;
     if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
     if (val instanceof RegExp) return val.toString();
     if (Buffer.isBuffer(val)) {
@@ -1442,28 +1507,34 @@
       const more = val.length > 50 ? ` ... ${val.length - 50} more bytes` : '';
       return `<Buffer ${hex.join(' ')}${more}>`;
     }
-    if (seen.has(val)) return '[Circular]';
     if (depth < 0) return Array.isArray(val) ? '[Array]' : '[Object]';
+    const next = depth === null ? null : depth - 1;
+    const render = item => inspectValue(item, next, seen, opts);
     seen.add(val);
     try {
       if (Array.isArray(val)) {
-        const items = val.map((x) => inspectValue(x, depth - 1, seen));
-        return `[ ${items.join(', ')} ]`;
+        const items = val.map(render);
+        return inspectCollection('[', ']', items, seen.size - 1, opts);
       }
       if (val instanceof Map) {
         const items = [];
-        for (const [k, v] of val) items.push(`${inspectValue(k, depth - 1, seen)} => ${inspectValue(v, depth - 1, seen)}`);
+        for (const [k, v] of val) items.push(`${render(k)} => ${render(v)}`);
         return `Map(${val.size}) { ${items.join(', ')} }`;
       }
       if (val instanceof Set) {
         const items = [];
-        for (const v of val) items.push(inspectValue(v, depth - 1, seen));
+        for (const v of val) items.push(render(v));
         return `Set(${val.size}) { ${items.join(', ')} }`;
       }
+      // Inspection must not invoke a user-supplied constructor getter.
+      const proto = Object.getPrototypeOf(val);
+      const ctor = proto && Object.getOwnPropertyDescriptor(proto, 'constructor');
+      const name = typeof ctor?.value === 'function' && ctor.value.name;
+      const prefix = name && name !== 'Object' ? name + ' ' : '';
       const keys = Object.keys(val);
-      if (keys.length === 0) return '{}';
-      const parts = keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : inspectValue(k, 0, seen)}: ${inspectValue(val[k], depth - 1, seen)}`);
-      return `{ ${parts.join(', ')} }`;
+      if (keys.length === 0) return prefix + '{}';
+      const parts = keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : inspectValue(k, 0, seen)}: ${render(val[k])}`);
+      return inspectCollection(prefix + '{', '}', parts, seen.size - 1, opts);
     } finally {
       seen.delete(val);
     }
@@ -1509,6 +1580,11 @@
       this._timers = new Map();
       this._counts = new Map();
       this._indent = 0;
+      for (const key of Object.getOwnPropertyNames(Console.prototype)) {
+        if (key !== 'constructor' && !key.startsWith('_')) {
+          this[key] = this[key].bind(this);
+        }
+      }
     }
     _write(stream, text) {
       const pad = this._indent > 0 ? '  '.repeat(this._indent) : '';
@@ -1650,6 +1726,56 @@
     return b.resolveModule(String(request), parentDir || b.cwd(), false);
   }
 
+  // A site represents a module transition, anchored at module entry.
+  class CallSite {
+    constructor([file, line, column]) {
+      this.file = file;
+      this.line = line;
+      this.column = column;
+    }
+    getFileName() { return this.file; }
+    getScriptNameOrSourceURL() { return this.file; }
+    getFunctionName() { return null; }
+    getMethodName() { return null; }
+    getTypeName() { return null; }
+    getLineNumber() { return this.line; }
+    getColumnNumber() { return this.column; }
+    isToplevel() { return true; }
+    isConstructor() { return false; }
+    isEval() { return false; }
+    isNative() { return false; }
+    toString() { return this.file; }
+  }
+
+  const stackError = Error;
+  const defineStack = Object.defineProperty;
+  const stackDescriptor = Object.getOwnPropertyDescriptor;
+  b.setNodeHook('captureStackTrace', function captureStackTrace(target, omit) {
+    const active = b.captureStackFiles(omit);
+    if (!active.length && CjsModule._main) active.push([CjsModule._main.filename, null, null]);
+    // Avoid invoking user-defined limit getters during construction.
+    const limit = stackDescriptor(stackError, 'stackTraceLimit')?.value;
+    const files = active.slice(0, typeof limit === 'number' ? Math.max(0, limit) : 0);
+    let formatted = false;
+    let stack;
+    defineStack(target, 'stack', {
+      configurable: true,
+      get() {
+        if (!formatted) {
+          const sites = files.map(file => new CallSite(file));
+          const prepare = stackError.prepareStackTrace;
+          stack = typeof prepare === 'function'
+            ? prepare(target, sites)
+            : stackError.prototype.toString.call(target) +
+              sites.map(site => '\n    at ' + site).join('');
+          formatted = true;
+        }
+        return stack;
+      },
+      set(value) { stack = value; formatted = true; },
+    });
+  });
+
   class CjsModule {
     constructor(id, parent) {
       this.id = id;
@@ -1661,10 +1787,37 @@
       this.children = [];
       this.paths = [];
     }
+    load(filename) {
+      this.filename = filename;
+      this.path = posixDirname(filename);
+      const ext = filename.slice(filename.lastIndexOf('.'));
+      const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
+      loader(this, filename);
+      this.loaded = true;
+    }
+    _compile(source, filename) {
+      const fn = b.compileCjsWrapper(source, filename);
+      const req = makeRequireFunction(this);
+      return fn.call(this.exports, this.exports, req, this, filename, this.path);
+    }
     require(id) {
       return loadCjsModule(id, this, false);
     }
   }
+  const defaultRequire = CjsModule.prototype.require;
+  const defaultCompile = CjsModule.prototype._compile;
+  CjsModule.Module = CjsModule;
+  CjsModule._nodeModulePaths = function _nodeModulePaths(from) {
+    if (typeof from !== 'string') throw new TypeError('Expected a path');
+    let dir = posixNormalize(from.startsWith('/') ? from : b.cwd() + '/' + from);
+    const paths = [];
+    while (dir !== '/') {
+      if (!dir.endsWith('/node_modules')) paths.push(dir + '/node_modules');
+      dir = posixDirname(dir);
+    }
+    paths.push('/node_modules');
+    return paths;
+  };
   CjsModule._cache = Object.create(null);
   CjsModule._extensions = Object.create(null);
   CjsModule._resolveFilename = function _resolveFilename(request, parent) {
@@ -1684,13 +1837,11 @@
     let lastId = paths;
     let lastPath;
     function require(id) {
+      if (mod.require !== defaultRequire) return mod.require(id);
       if (id === lastId && mod.path === dir) {
         const cached = CjsModule._cache[lastPath];
         if (cached !== undefined) return cached.exports;
       }
-      return lookup(id);
-    }
-    function lookup(id) {
       if (typeof id !== 'string' || mod.path !== dir) {
         return loadCjsModule(id, mod, false);
       }
@@ -1722,13 +1873,14 @@
     return makeRequireFunction(dummy);
   };
 
-  CjsModule._extensions['.js'] = function loadJs(mod, filename) {
+  function readSource(filename) {
     const bytes = b.fsReadFileSync(filename);
-    const src = b.decodeBytes(bytes, 0, bytes.length, 'utf8');
-    const fn = b.compileCjsWrapper(src, filename);
-    const req = makeRequireFunction(mod);
-    fn.call(mod.exports, mod.exports, req, mod, filename, mod.path);
-  };
+    return b.decodeBytes(bytes, 0, bytes.length, 'utf8');
+  }
+  function loadJs(mod, filename) {
+    mod._compile(readSource(filename), filename);
+  }
+  CjsModule._extensions['.js'] = loadJs;
   CjsModule._extensions['.cjs'] = CjsModule._extensions['.js'];
   CjsModule._extensions['.ts'] = CjsModule._extensions['.js'];
   CjsModule._extensions['.cts'] = CjsModule._extensions['.js'];
@@ -1779,7 +1931,21 @@
       const dot = resolved.lastIndexOf('.');
       const ext = dot !== -1 ? resolved.slice(dot) : '.js';
       const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
-      loader(mod, resolved);
+      // Avoid retaining loader and compiler frames through every nested
+      // require. Respect both extension hooks and patched _compile methods.
+      if (loader !== loadJs) {
+        loader(mod, resolved);
+      } else {
+        const compile = mod._compile;
+        const source = readSource(resolved);
+        if (compile === defaultCompile) {
+          const fn = b.compileCjsWrapper(source, resolved);
+          const req = makeRequireFunction(mod);
+          fn.call(mod.exports, mod.exports, req, mod, resolved, mod.path);
+        } else {
+          compile.call(mod, source, resolved);
+        }
+      }
       mod.loaded = true;
     } catch (err) {
       delete CjsModule._cache[resolved];
@@ -1830,6 +1996,7 @@
   });
   b.setNodeHook('adoptMainModule', (mod, req) => {
     Object.setPrototypeOf(mod, CjsModule.prototype);
+    if (mod.require === req) delete mod.require;
     CjsModule._main = mod;
     CjsModule._cache[mod.filename] = mod;
     const realReq = makeRequireFunction(mod);
@@ -1845,9 +2012,7 @@
     mod.id = '.';
     CjsModule._main = mod;
     CjsModule._cache[resolved] = mod;
-    const fn = b.compileCjsWrapper(src, resolved);
-    const req = makeRequireFunction(mod);
-    fn.call(mod.exports, mod.exports, req, mod, resolved, mod.path);
+    mod._compile(src, resolved);
     mod.loaded = true;
     return mod.exports;
   });

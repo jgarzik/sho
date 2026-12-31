@@ -331,11 +331,24 @@
     };
   }
 
+  // OSC strings end with BEL or ST. CSI has separate parameter,
+  // intermediate and final bytes, including private terminal modes.
+  const vtControl = /\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+  function stripVTControlCharacters(value) {
+    if (typeof value !== 'string') {
+      const error = new TypeError('The "str" argument must be a string');
+      error.code = 'ERR_INVALID_ARG_TYPE';
+      throw error;
+    }
+    return value.replace(vtControl, '');
+  }
+
   function inspect(val, opts) {
     const depth = opts && opts.depth !== undefined ? opts.depth : 2;
-    return inspectValue(val, depth);
+    return inspectValue(val, depth, new Set(), opts || {});
   }
   inspect.custom = kInspectCustom;
+  internal.inspect = inspect;
 
   function inherits(ctor, superCtor) {
     ctor.super_ = superCtor;
@@ -410,7 +423,7 @@
     isDeepStrictEqual: (a, b2) => deepEqualImpl(a, b2, true),
     get TextEncoder() { return g.TextEncoder; },
     get TextDecoder() { return g.TextDecoder; },
-    stripVTControlCharacters: (s) => String(s).replace(/\x1b\[[0-9;]*[A-Za-z]/g, ''),
+    stripVTControlCharacters,
     parseArgs,
     types: utilTypes,
   }));

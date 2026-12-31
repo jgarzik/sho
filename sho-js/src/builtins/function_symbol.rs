@@ -479,7 +479,10 @@ pub(super) fn call_function_symbol_native(
             Ok(JsValue::from_object(bound))
         }
         FunctionSymbolFn::FunctionProtoToString => {
-            Ok(rt.alloc_string("function () { [compiled] }".to_owned()))
+            let text = arrow_source(rt, this_arg)
+                .unwrap_or("function () { [compiled] }")
+                .to_owned();
+            Ok(rt.alloc_string(text))
         }
         FunctionSymbolFn::FunctionProtoHasInstance => Ok(JsValue::from_bool(
             rt.ordinary_has_instance(this_arg, arg(0))?,
@@ -618,4 +621,33 @@ fn unbox_symbol(rt: &mut Runtime, val: JsValue) -> JsResult<u32> {
     }
     rt.throw_type_error("Symbol.prototype method requires a Symbol");
     Err(JsThrow)
+}
+
+// For synchronous arrows the parameter span starts at the first token
+// of the function. Other forms need an earlier start to include the
+// function keyword, method name or async modifier.
+fn arrow_source(rt: &Runtime, value: JsValue) -> Option<&str> {
+    let (id, index) = match &rt.heap.get_object(value.as_object_ref()?).kind {
+        ObjectKind::Function(JsFunction::Bytecode(f)) => f.parent_lazy?,
+        ObjectKind::Function(JsFunction::Compiled(f)) if f.is_lazy() => (f.script_id, f.table_slot),
+        ObjectKind::Function(JsFunction::Compiled(f)) => {
+            let script = rt.scripts.get(f.script_id as usize)?.as_ref()?;
+            let meta = script.funcs.iter().find(|m| m.table_slot == f.table_slot)?;
+            let (start, end) = meta.arrow_span?;
+            return script
+                .lazy_source
+                .as_ref()?
+                .get(start as usize..end as usize);
+        }
+        _ => return None,
+    };
+    let script = rt.scripts.get(id as usize)?.as_ref()?;
+    let entry = script.lazy_funcs.get(index as usize)?;
+    if !entry.ctx.is_arrow || entry.ctx.is_async {
+        return None;
+    }
+    script
+        .lazy_source
+        .as_ref()?
+        .get(entry.params_start as usize..entry.body_end as usize)
 }

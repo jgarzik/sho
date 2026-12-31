@@ -311,6 +311,7 @@ pub(super) struct Parser<'a> {
     pub(super) lexer: Lexer<'a>,
     pub(super) buf: VecDeque<Token>,
     pub(super) lex_err: Option<CompileError>,
+    strict_escape_error: bool,
     pub(super) last_end: u32,
     pub(super) src_len: usize,
     pub(super) base_offset: u32,
@@ -348,6 +349,7 @@ impl<'a> Parser<'a> {
             lexer: Lexer::new(src),
             buf: VecDeque::with_capacity(8),
             lex_err: None,
+            strict_escape_error: false,
             last_end: 0,
             src_len,
             base_offset,
@@ -396,6 +398,7 @@ impl<'a> Parser<'a> {
                         kind: TokenKind::Eof,
                         newline_before: false,
                         escaped_ident: false,
+                        legacy_escape: false,
                         start: end,
                         end,
                     });
@@ -407,6 +410,9 @@ impl<'a> Parser<'a> {
 
     #[inline]
     pub(super) fn check_lex_err(&mut self) -> CompileResult<()> {
+        if self.strict_escape_error {
+            return Err(syntax_err("legacy escape in strict string literal"));
+        }
         if let Some(e) = self.lex_err.take() {
             return Err(e);
         }
@@ -535,6 +541,9 @@ impl<'a> Parser<'a> {
         let tok = self.buf.pop_front().unwrap();
         self.last_end = tok.end;
         self.ensure_buffered(0);
+        if self.strict && tok.legacy_escape {
+            self.strict_escape_error = true;
+        }
         tok
     }
 
@@ -582,22 +591,39 @@ impl<'a> Parser<'a> {
         self.finish_lex_err(res)
     }
 
+    // A later strict directive also applies to preceding directives.
+    fn strict_directive(&mut self, prologue: &mut bool, legacy: &mut bool) -> bool {
+        if !*prologue {
+            return false;
+        }
+        if !matches!(self.cur_kind(), TokenKind::Str(_))
+            || !(matches!(
+                self.peek_kind(1),
+                TokenKind::Semi | TokenKind::Eof | TokenKind::RBrace
+            ) || self.peek_tok(1).newline_before)
+        {
+            *prologue = false;
+            return false;
+        }
+        *legacy |= self.cur().legacy_escape;
+        if self.cur().end - self.cur().start == 12
+            && matches!(self.cur_kind(), TokenKind::Str(s) if s == "use strict")
+        {
+            self.strict_escape_error |= *legacy;
+            return true;
+        }
+        false
+    }
+
     fn parse_program_inner(&mut self) -> CompileResult<Program> {
         let mut body = Vec::new();
         let mut saw_strict = self.strict;
         let mut in_prologue = true;
+        let mut legacy = false;
         while !matches!(self.cur_kind(), TokenKind::Eof) {
-            if in_prologue && matches!(self.cur_kind(), TokenKind::Str(s) if s == "use strict") {
-                if matches!(
-                    self.peek_kind(1),
-                    TokenKind::Semi | TokenKind::Eof | TokenKind::RBrace
-                ) || self.peek_tok(1).newline_before
-                {
-                    saw_strict = true;
-                    self.strict = true;
-                }
-            } else {
-                in_prologue = false;
+            if self.strict_directive(&mut in_prologue, &mut legacy) {
+                saw_strict = true;
+                self.strict = true;
             }
             if self.is_module {
                 if matches!(self.cur_kind(), TokenKind::Import)

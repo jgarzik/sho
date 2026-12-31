@@ -47,9 +47,9 @@ use svc::{
     b_zlib_feed, b_zlib_op, b_zlib_open,
 };
 use vm::{
-    b_builtin_modules, b_compile_cjs_wrapper, b_ensure_bundle_loaded, b_is_file_esm,
-    b_node_manifest, b_require_esm_sync, b_resolve_module, b_set_node_hooks, b_vm_run_in_context,
-    b_vm_run_in_this_context,
+    b_builtin_modules, b_capture_stack_files, b_compile_cjs_wrapper, b_ensure_bundle_loaded,
+    b_is_file_esm, b_node_manifest, b_require_esm_sync, b_resolve_module, b_set_node_hooks,
+    b_vm_run_in_context, b_vm_run_in_this_context,
 };
 
 use crate::ext::{AsyncContextSnapshot, HostClassOps, HostPropDescriptor, HostPropResult};
@@ -955,6 +955,8 @@ fn b_boot_config(
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
     rt.root_push(obj)?;
+    let version = rt.alloc_string(shoken::version());
+    set_prop(rt, r, "version", version);
     let mode_s = rt.alloc_string(boot.mode);
     set_prop(rt, r, "mode", mode_s);
     let entry_v = match boot.entry_path {
@@ -1017,6 +1019,12 @@ fn b_boot_config(
     }
     let preloads = rt.alloc_array(preload_vals);
     set_prop(rt, r, "preloads", preloads);
+    set_prop(
+        rt,
+        r,
+        "memoryLimit",
+        JsValue::from_number(rt.max_memory_bytes as f64),
+    );
 
     let mut exec_vals = Vec::with_capacity(boot.exec_argv.len());
     for a in &boot.exec_argv {
@@ -1715,6 +1723,7 @@ pub fn create_internal_binding_object(rt: &mut Runtime) -> JsResult<JsValue> {
     // Loader / VM
     register_binding_fn(rt, r, "resolveModule", b_resolve_module, 3);
     register_binding_fn(rt, r, "builtinModules", b_builtin_modules, 0);
+    register_binding_fn(rt, r, "captureStackFiles", b_capture_stack_files, 0);
     register_binding_fn(rt, r, "compileCjsWrapper", b_compile_cjs_wrapper, 2);
     register_binding_fn(rt, r, "isFileEsm", b_is_file_esm, 1);
     register_binding_fn(rt, r, "requireEsmSync", b_require_esm_sync, 1);

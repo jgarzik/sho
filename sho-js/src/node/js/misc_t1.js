@@ -4,6 +4,12 @@
   const g = globalThis;
   const Buffer = g.Buffer;
 
+  internal.registerBuiltin('v8', () => ({
+    getHeapStatistics() {
+      return { heap_size_limit: internal.boot.memoryLimit };
+    },
+  }));
+
   // -------------------------------------------------------------------------
   // node:os
   // -------------------------------------------------------------------------
@@ -110,7 +116,24 @@
       const encoded = abs.split('/').map((s) => encodeURIComponent(s)).join('/');
       return new g.URL('file://' + encoded);
     }
+    class Url {
+      constructor() {
+        for (const key of [
+          'protocol', 'slashes', 'auth', 'host', 'port', 'hostname', 'hash',
+          'search', 'query', 'pathname', 'path', 'href',
+        ]) this[key] = null;
+      }
+      parse(input, parseQueryString) {
+        return Object.assign(this, parseFields(input, parseQueryString));
+      }
+      format() { return format(this); }
+      resolve(to) { return resolve(this.format(), to); }
+    }
     function parse(urlStr, parseQueryString = false) {
+      if (urlStr instanceof Url) return urlStr;
+      return new Url().parse(urlStr, parseQueryString);
+    }
+    function parseFields(urlStr, parseQueryString) {
       let u;
       try { u = new g.URL(String(urlStr)); } catch (_) {
         const qsIdx = String(urlStr).indexOf('?');
@@ -147,7 +170,7 @@
       return `${proto}${slashes}${host}${pathname}${search}${hash}`;
     }
     function resolve(from, to) { return new g.URL(to, from).href; }
-    return { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath, pathToFileURL, parse, format, resolve, domainToASCII: (s) => String(s), domainToUnicode: (s) => String(s) };
+    return { Url, URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath, pathToFileURL, parse, format, resolve, domainToASCII: (s) => String(s), domainToUnicode: (s) => String(s) };
   });
 
   // -------------------------------------------------------------------------
@@ -386,6 +409,7 @@
         this._triggerAsyncId = b.asyncExecId();
       }
       this._destroyed = false;
+      emitHook('init', this._asyncId, type, this._triggerAsyncId, this);
     }
 
     static bind(fn, type, thisArg) {
@@ -417,7 +441,12 @@
       const prevRes = activeAsyncResource;
       activeAsyncResource = this;
       try {
-        return fn.apply(thisArg, args);
+        emitHook('before', this._asyncId);
+        try {
+          return fn.apply(thisArg, args);
+        } finally {
+          emitHook('after', this._asyncId);
+        }
       } finally {
         activeAsyncResource = prevRes;
         b.asyncScopeSwap(prev[0], prev[1], prev[2]);
@@ -425,7 +454,10 @@
     }
 
     emitDestroy() {
+      if (this._destroyed) return this;
       this._destroyed = true;
+      const id = this._asyncId;
+      if (hooks.size) b.nextTick(() => emitHook('destroy', id));
       return this;
     }
 
@@ -453,12 +485,29 @@
     return res;
   }
 
-  function createHook() {
-    const err = new Error(
-      'async_hooks.createHook() is not implemented in shojs; use AsyncLocalStorage or AsyncResource'
-    );
-    err.code = 'ERR_NOT_IMPLEMENTED';
-    throw err;
+  const hooks = new Set();
+
+  function emitHook(event, ...args) {
+    // Changes made during dispatch take effect on the next event.
+    for (const hook of [...hooks]) hook[event]?.(...args);
+  }
+
+  function createHook(callbacks) {
+    const hook = {
+      enable() { hooks.add(hook); return hook; },
+      disable() { hooks.delete(hook); return hook; },
+    };
+    for (const name of ['init', 'before', 'after', 'destroy', 'promiseResolve']) {
+      const fn = callbacks[name];
+      if (fn === undefined) continue;
+      if (typeof fn !== 'function') {
+        const err = new TypeError(name + ' must be a function');
+        err.code = 'ERR_ASYNC_CALLBACK';
+        throw err;
+      }
+      hook[name] = fn;
+    }
+    return hook;
   }
 
   const asyncHooksExports = {

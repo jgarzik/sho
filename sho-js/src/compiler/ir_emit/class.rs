@@ -367,7 +367,6 @@ impl<'a> ModuleCompiler<'a> {
 
         let mut fc = FuncCompiler::new(
             self,
-            fn_idx,
             FuncCompileFlags {
                 is_strict: true,
                 has_direct_eval,
@@ -751,8 +750,11 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                                 self.emit_abs_slot(target_slot);
                                 self.emit_abs_slot(key_slot);
                                 self.emit_abs_slot(fn_slot);
-                                self.body
-                                    .i32_const(i32::from(*kind == ClassElemKind::Getter));
+                                let mut flags = crate::rt_abi::ACCESSOR_CLASS;
+                                if *kind == ClassElemKind::Getter {
+                                    flags |= crate::rt_abi::ACCESSOR_GETTER;
+                                }
+                                self.body.i32_const(flags as i32);
                                 self.body.call(f_acc);
                                 self.emit_check_throw();
                             }

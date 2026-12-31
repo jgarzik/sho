@@ -1351,7 +1351,7 @@ pub extern "C" fn js_rt_define_accessor(
     obj_slot: u32,
     key_slot: u32,
     fn_slot: u32,
-    is_getter: u32,
+    flags: u32,
 ) -> i32 {
     with_rt(rt_ptr, |rt| {
         let obj = rt.shadow.get(obj_slot as usize);
@@ -1379,7 +1379,7 @@ pub extern "C" fn js_rt_define_accessor(
             rt.throw_type_error("Cannot define property on non-extensible object");
             return 1;
         }
-        if is_getter != 0 {
+        if flags & crate::rt_abi::ACCESSOR_GETTER != 0 {
             getter = fn_val;
         } else {
             setter = fn_val;
@@ -1389,7 +1389,7 @@ pub extern "C" fn js_rt_define_accessor(
             sym,
             getter,
             setter,
-            PropertyAttrs::accessor(true, true),
+            PropertyAttrs::accessor(flags & crate::rt_abi::ACCESSOR_CLASS == 0, true),
         );
         0
     })

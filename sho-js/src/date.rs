@@ -213,6 +213,20 @@ pub fn parse_date_string(input: &str) -> f64 {
     if let Some(t) = parse_iso8601(s) {
         return time_clip(t);
     }
+    // V8 legacy dates interpret small bare numbers as months or short
+    // years. Four-digit strings already took the ISO path above.
+    if s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let n = s.parse::<u16>().expect("one to three digits");
+        let (year, month) = match n {
+            0 => (2000, 0),
+            1..=12 => (2001, n - 1),
+            13..=31 => return f64::NAN,
+            32..=49 => (2000 + n, 0),
+            50..=99 => (1900 + n, 0),
+            _ => (n, 0),
+        };
+        return make_date(make_day(year.into(), month.into(), 1.0), 0.0);
+    }
     if let Some(t) = parse_rfc2822_like(s) {
         return time_clip(t);
     }

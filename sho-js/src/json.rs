@@ -2,7 +2,7 @@
 
 use crate::fxhash::FxHashSet;
 use crate::gc::ObjectKind;
-use crate::intern::SYM_TO_JSON;
+use crate::intern::{SYM_EMPTY, SYM_TO_JSON};
 use crate::js_string::{JsString, write_json_quoted_ascii};
 use crate::runtime::Runtime;
 use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId, format_number};
@@ -11,13 +11,123 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId, format_number};
 /// serialization yields `undefined` (e.g. `undefined`, functions, symbols),
 /// or `Err(JsThrow)` with `TypeError` set in `rt.pending_exception` on cycles.
 pub fn stringify(rt: &mut Runtime, val: JsValue) -> JsResult<Option<String>> {
+    serialize(rt, val, None, JsValue::UNDEFINED)
+}
+
+fn serialize(
+    rt: &mut Runtime,
+    val: JsValue,
+    replacer: Option<JsValue>,
+    holder: JsValue,
+) -> JsResult<Option<String>> {
     let mut stack = FxHashSet::default();
     let mut out = String::with_capacity(64);
-    if stringify_into(rt, val, &mut stack, &mut out)? {
+    if stringify_into(
+        rt,
+        val,
+        holder,
+        Key::Name(SYM_EMPTY),
+        replacer,
+        &mut stack,
+        &mut out,
+    )? {
         Ok(Some(out))
     } else {
         Ok(None)
     }
+}
+
+pub(crate) fn stringify_with_options(
+    rt: &mut Runtime,
+    value: JsValue,
+    replacer: JsValue,
+    space: JsValue,
+) -> JsResult<JsValue> {
+    // Coerce boxed values before any user toJSON callbacks run.
+    let primitive = match space.as_object_ref().map(|r| &rt.heap.get_object(r).kind) {
+        Some(ObjectKind::BoxedPrimitive(inner)) => *inner,
+        _ => space,
+    };
+    let gap = if primitive.is_number() {
+        vec![u16::from(b' '); (rt.to_number(space)? as usize).min(10)]
+    } else if primitive.is_string() {
+        let mut units = rt.to_js_string(space)?.to_utf16_vec();
+        units.truncate(10);
+        units
+    } else {
+        Vec::new()
+    };
+    let text = if rt.is_callable(replacer) {
+        rt.with_shadow_scope(|rt| {
+            let holder = rt.alloc_ordinary_object();
+            rt.root_push(holder)?;
+            rt.define_own_data_property(
+                holder.as_object_ref().expect("ordinary object"),
+                SYM_EMPTY,
+                value,
+                crate::gc::PropertyAttrs::DATA_DEFAULT,
+            );
+            serialize(rt, value, Some(replacer), holder)
+        })?
+    } else {
+        stringify(rt, value)?
+    };
+    let Some(text) = text else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    if gap.is_empty() {
+        return Ok(rt.alloc_string(text));
+    }
+    Ok(rt.alloc_string(indent_json(&text, &gap)))
+}
+
+// Format only the emitted JSON so getters and toJSON run once and the
+// compact serializer pays no per-member cost. The gap can end in an
+// unpaired surrogate after the required ten-code-unit truncation.
+fn indent_json(text: &str, gap: &[u16]) -> JsString {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut indent = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            out.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            if !escaped && ch == '"' {
+                quoted = false;
+            }
+            escaped = !escaped && ch == '\\';
+            continue;
+        }
+        // Outside quoted strings the serializer emits only ASCII.
+        match ch {
+            '[' | '{' => {
+                out.push(ch as u16);
+                if matches!(chars.peek(), Some(']' | '}')) {
+                    out.push(chars.next().unwrap() as u16);
+                    continue;
+                }
+                indent.extend_from_slice(gap);
+            }
+            ']' | '}' => indent.truncate(indent.len() - gap.len()),
+            ',' => out.push(ch as u16),
+            ':' => {
+                out.extend(": ".encode_utf16());
+                continue;
+            }
+            _ => {
+                quoted = ch == '"';
+                out.push(ch as u16);
+                continue;
+            }
+        }
+        out.push(u16::from(b'\n'));
+        out.extend_from_slice(&indent);
+        if matches!(ch, ']' | '}') {
+            out.push(ch as u16);
+        }
+    }
+    JsString::from_utf16(out)
 }
 
 /// Writes an `i64` in base 10 directly into `out` without intermediate heap
@@ -83,44 +193,52 @@ fn write_sym_json_quoted(rt: &Runtime, sym: SymId, out: &mut String) {
     }
 }
 
+enum Key {
+    Name(SymId),
+    Index(usize),
+}
+
 fn stringify_into(
     rt: &mut Runtime,
     mut val: JsValue,
+    holder: JsValue,
+    key: Key,
+    replacer: Option<JsValue>,
     stack: &mut FxHashSet<GcRef>,
     out: &mut String,
 ) -> JsResult<bool> {
-    let saved_sp = rt.shadow.sp();
+    let mut rt = rt.shadow_scope();
     rt.root_push(val)?;
-    // Call `toJSON()` if present on an object.
-    if let Some(obj_ref) = val.as_object_ref() {
-        let to_json = match rt.get_property_sym(val, SYM_TO_JSON) {
-            Ok(v) => v,
-            Err(JsThrow) => {
-                rt.shadow.pop_to(saved_sp);
-                return Err(JsThrow);
-            }
+    let method = if val.as_object_ref().is_some() || val.is_bigint() {
+        rt.get_property_sym(val, SYM_TO_JSON)?
+    } else {
+        JsValue::UNDEFINED
+    };
+    // Materialize the string key only if user code can observe it.
+    if rt.is_callable(method) || replacer.is_some() {
+        rt.root_push(method)?;
+        let name = match key {
+            Key::Name(sym) => rt.interner.get_js_string(sym),
+            Key::Index(i) => i.to_string().into(),
         };
-        if rt.is_callable(to_json) {
-            val = match rt.call_value(to_json, JsValue::from_object(obj_ref), &[]) {
-                Ok(v) => v,
-                Err(JsThrow) => {
-                    rt.shadow.pop_to(saved_sp);
-                    return Err(JsThrow);
-                }
-            };
-            // Replace root slot with the `toJSON()` result so it stays rooted.
-            rt.shadow.set(saved_sp, val);
+        let name = rt.alloc_string(name);
+        rt.root_push(name)?;
+        if rt.is_callable(method) {
+            val = rt.call_value(method, val, &[name])?;
+            rt.root_push(val)?;
+        }
+        if let Some(callback) = replacer {
+            val = rt.call_value(callback, holder, &[name, val])?;
+            rt.root_push(val)?;
         }
     }
-
-    let wrote = stringify_value_rooted(rt, val, stack, out);
-    rt.shadow.pop_to(saved_sp);
-    wrote
+    stringify_value_rooted(&mut rt, val, replacer, stack, out)
 }
 
 fn stringify_value_rooted(
     rt: &mut Runtime,
     val: JsValue,
+    replacer: Option<JsValue>,
     stack: &mut FxHashSet<GcRef>,
     out: &mut String,
 ) -> JsResult<bool> {
@@ -163,9 +281,13 @@ fn stringify_value_rooted(
         return Ok(false);
     }
     if let ObjectKind::BoxedPrimitive(inner) = rt.heap.get_object(obj_ref).kind {
-        return stringify_into(rt, inner, stack, out);
+        return stringify_value_rooted(rt, inner, replacer, stack, out);
     }
 
+    if stack.len() >= MAX_JSON_DEPTH {
+        rt.throw_range_error("JSON nesting depth exceeded");
+        return Err(JsThrow);
+    }
     if !stack.insert(obj_ref) {
         rt.throw_type_error("Converting circular structure to JSON");
         return Err(JsThrow);
@@ -214,7 +336,7 @@ fn stringify_value_rooted(
                     return Err(JsThrow);
                 }
             };
-            match stringify_into(rt, elem, stack, out) {
+            match stringify_into(rt, elem, val, Key::Index(i), replacer, stack, out) {
                 Ok(true) => {}
                 Ok(false) => out.push_str("null"),
                 Err(JsThrow) => {
@@ -275,7 +397,7 @@ fn stringify_value_rooted(
             }
             write_sym_json_quoted(rt, sym, out);
             out.push(':');
-            match stringify_into(rt, prop_val, stack, out) {
+            match stringify_into(rt, prop_val, val, Key::Name(sym), replacer, stack, out) {
                 Ok(true) => {
                     first = false;
                 }
@@ -323,7 +445,7 @@ fn stringify_value_rooted(
             }
             key_str.write_json_quoted(out);
             out.push(':');
-            match stringify_into(rt, prop_val, stack, out) {
+            match stringify_into(rt, prop_val, val, Key::Name(sym), replacer, stack, out) {
                 Ok(true) => {
                     first = false;
                 }

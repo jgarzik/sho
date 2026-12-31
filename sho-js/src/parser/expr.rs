@@ -983,6 +983,26 @@ impl<'a> Parser<'a> {
                 self.leave();
                 let expr = expr?;
                 self.expect(&TokenKind::RParen)?;
+                // Parentheses end short-circuiting before a new member access.
+                if matches!(self.cur_kind(), TokenKind::Dot | TokenKind::LBracket) {
+                    let mut link = &expr;
+                    while let Expr::Member {
+                        obj: next,
+                        optional,
+                        ..
+                    }
+                    | Expr::Call {
+                        callee: next,
+                        optional,
+                        ..
+                    } = link
+                    {
+                        if *optional {
+                            return Ok(Expr::Sequence(vec![expr]));
+                        }
+                        link = next;
+                    }
+                }
                 Ok(expr)
             }
             TokenKind::LBracket => self.with_depth(Self::parse_array_literal),

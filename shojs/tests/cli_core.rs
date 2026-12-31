@@ -302,7 +302,7 @@ fn bundle_retry_after_stack_overflow() {
                 throw e;
             }
         }
-        for (let d = 120; d <= 140 && !firstErr; d++) {
+        for (let d = DEPTH - 8; d <= DEPTH + 12 && !firstErr; d++) {
             try { deep(d); } catch (e) {
                 if (e instanceof RangeError) firstErr = e.name;
             }
@@ -310,7 +310,8 @@ fn bundle_retry_after_stack_overflow() {
         const c = require("crypto");
         console.log(firstErr, typeof c.createHash);
     "#;
-    let out = run_shojs(&["-e", src], None);
+    let src = src.replace("DEPTH", &sho_js::runtime::MAX_CALL_DEPTH.to_string());
+    let out = run_shojs(&["-e", &src], None);
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -385,7 +386,7 @@ fn globals_retry_after_stack_overflow() {
             return r;
         }
         let firstErr = null;
-        for (let d = 115; d <= 145 && !firstErr; d++) {
+        for (let d = DEPTH - 13; d <= DEPTH + 17 && !firstErr; d++) {
             try { deep(d); } catch (e) {
                 if (e instanceof RangeError) firstErr = e.name;
             }
@@ -400,7 +401,8 @@ fn globals_retry_after_stack_overflow() {
             new URL("https://example.com/ok").pathname
         );
     "#;
-    let out = run_shojs(&["-e", src], None);
+    let src = src.replace("DEPTH", &sho_js::runtime::MAX_CALL_DEPTH.to_string());
+    let out = run_shojs(&["-e", &src], None);
     assert!(
         out.status.success(),
         "stderr: {}",

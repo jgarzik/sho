@@ -35,16 +35,21 @@ pub(crate) fn compile_script_tier0(
 }
 
 /// Executes a precompiled Tier-0 top-level script (registering a lightweight
-/// bytecode-backed `CompiledScript` if it contains lazy functions).
+/// bytecode-backed `CompiledScript` for lazy functions or module stacks).
 pub(crate) fn run_script_tier0(
     rt: &mut Runtime,
     script_id: u32,
     src: &str,
-    compiled: CompiledBytecode,
+    mut compiled: CompiledBytecode,
     module_specifier: Option<String>,
 ) -> JsResult<JsValue> {
     let has_lazy = !compiled.lazy_entries.is_empty();
-    if has_lazy {
+    let register = has_lazy || module_specifier.is_some();
+    if register {
+        // Even an eager CommonJS wrapper needs its module name after return.
+        Rc::get_mut(&mut compiled.module)
+            .expect("freshly compiled bytecode")
+            .lazy_owner_script_id = Some(script_id);
         rt.register_script(
             script_id,
             CompiledScript {
@@ -63,11 +68,14 @@ pub(crate) fn run_script_tier0(
                 import_namespaces: Vec::new(),
                 import_ns_names: Vec::new(),
                 module_meta: None,
+                module_entry: module_specifier
+                    .as_ref()
+                    .and_then(|_| CompiledScript::cjs_entry(src)),
                 module_specifier,
                 hotness: u32::MAX,
                 tier_up_threshold: u32::MAX,
                 wasm_bytes: 0,
-                lazy_source: Some(Rc::<str>::from(src)),
+                lazy_source: has_lazy.then(|| Rc::<str>::from(src)),
                 lazy_funcs: compiled.lazy_entries,
                 is_delazified: false,
                 native_code: None,
@@ -84,7 +92,7 @@ pub(crate) fn run_script_tier0(
     let global_this = JsValue::from_object(rt.global_obj);
     let res = exec::exec_bytecode(rt, &compiled.module, 0, global_this, &[], None);
 
-    if has_lazy {
+    if register {
         rt.pop_active_script();
     }
     res
@@ -154,6 +162,7 @@ pub(crate) fn run_direct_tier0(
                 import_ns_names: Vec::new(),
                 module_meta: None,
                 module_specifier: None,
+                module_entry: None,
                 hotness: u32::MAX,
                 tier_up_threshold: u32::MAX,
                 wasm_bytes: 0,
@@ -274,11 +283,32 @@ pub(crate) fn call_bytecode_fn(
     if pushed_nt {
         rt.new_target_stack.push(JsValue::UNDEFINED);
     }
-    let res = exec::exec_bytecode(rt, &bf.module, bf.func_idx, effective_this, args, bf.env);
+    let res = exec_function(rt, bf, effective_this, args);
     if pushed_nt {
         rt.new_target_stack.pop();
     }
     res
+}
+
+fn exec_function(
+    rt: &mut Runtime,
+    bf: &BytecodeFnData,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> JsResult<JsValue> {
+    let owner = bf
+        .parent_lazy
+        .map(|p| p.0)
+        .or(bf.module.lazy_owner_script_id);
+    let enter = owner.filter(|id| rt.active_scripts.last() != Some(id));
+    if let Some(id) = enter {
+        rt.push_active_script(id);
+    }
+    let result = exec::exec_bytecode(rt, &bf.module, bf.func_idx, receiver, args, bf.env);
+    if enter.is_some() {
+        rt.pop_active_script();
+    }
+    result
 }
 
 /// Executes a [`BytecodeFnData`] `new` construction from `Runtime::construct_value_with_new_target`.
@@ -315,7 +345,7 @@ pub(crate) fn construct_bytecode_fn(
         return Err(JsThrow);
     };
     rt.new_target_stack.push(new_target);
-    let ret = exec::exec_bytecode(rt, &bf.module, bf.func_idx, instance, args, bf.env);
+    let ret = exec_function(rt, bf, instance, args);
     rt.new_target_stack.pop();
     let final_this = rt.shadow.get(inst_slot);
     rt.shadow.pop_to(saved_sp);

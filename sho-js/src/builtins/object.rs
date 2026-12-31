@@ -31,6 +31,7 @@ pub(super) fn install_object_builtins(rt: &mut Runtime, global: GcRef) {
             ObjectFn::Keys,
             ObjectFn::Values,
             ObjectFn::Entries,
+            ObjectFn::FromEntries,
             ObjectFn::Assign,
             ObjectFn::Freeze,
             ObjectFn::IsFrozen,
@@ -300,10 +301,10 @@ pub(super) fn call_object_native(
         ObjectFn::SetPrototypeOf => {
             let target = arg(0);
             let proto = arg(1);
-            let Some(obj_ref) = target.as_object_ref() else {
+            if target.is_nullish() {
                 rt.throw_type_error("Object.setPrototypeOf called on non-object");
                 return Err(JsThrow);
-            };
+            }
             let new_proto = if proto.is_null() {
                 None
             } else if let Some(p) = proto.as_object_ref() {
@@ -311,6 +312,9 @@ pub(super) fn call_object_native(
             } else {
                 rt.throw_type_error("Object prototype may only be an Object or null");
                 return Err(JsThrow);
+            };
+            let Some(obj_ref) = target.as_object_ref() else {
+                return Ok(target);
             };
             if !crate::proxy::mop_set_prototype_of(rt, obj_ref, new_proto)? {
                 rt.throw_type_error("Cannot set prototype of object");
@@ -354,6 +358,7 @@ pub(super) fn call_object_native(
             }
             Ok(out_val)
         }
+        ObjectFn::FromEntries => object_from_entries(rt, arg(0)),
         ObjectFn::Entries => {
             let v = arg(0);
             let Some(obj_ref) = v.as_object_ref() else {
@@ -642,10 +647,7 @@ pub(super) fn call_object_native(
             Ok(rt.alloc_string(format!("[object {tag}]")))
         }
         ObjectFn::ProtoValueOf => Ok(this_arg),
-        ObjectFn::JsonStringify => match json::stringify(rt, arg(0))? {
-            Some(s) => Ok(rt.alloc_string(s)),
-            None => Ok(JsValue::UNDEFINED),
-        },
+        ObjectFn::JsonStringify => json::stringify_with_options(rt, arg(0), arg(1), arg(2)),
         ObjectFn::JsonParse => {
             let s = rt.to_string_rust(arg(0))?;
             json::parse(rt, &s)
@@ -839,8 +841,19 @@ pub(crate) fn make_error_instance(
             );
         }
         install_error_cause(rt, err_ref, options_arg)?;
+        capture_error_stack(rt, err_val)?;
         Ok(err_val)
     })
+}
+
+fn capture_error_stack(rt: &mut Runtime, error: JsValue) -> JsResult<()> {
+    if crate::node::node_state(rt).is_some() {
+        crate::node::ensure_node_globals_loaded(rt)?;
+        if let Some(hook) = crate::node::node_state(rt).and_then(|n| n.root("captureStackTrace")) {
+            rt.call_value(hook, JsValue::UNDEFINED, &[error])?;
+        }
+    }
+    Ok(())
 }
 
 /// ECMA-262 20.5.7.1.1 `AggregateError(errors, message [, options])`.
@@ -887,6 +900,7 @@ fn aggregate_error_ctor(rt: &mut Runtime, args: &[JsValue]) -> JsResult<JsValue>
         errors_arr,
         PropertyAttrs::METHOD_DEFAULT,
     );
+    capture_error_stack(rt, err_val)?;
     Ok(err_val)
 }
 
@@ -896,6 +910,41 @@ fn error_is_error(rt: &Runtime, val: JsValue) -> JsValue {
         .as_object_ref()
         .is_some_and(|r| matches!(rt.heap.get_object(r).kind, ObjectKind::Error { .. }));
     JsValue::from_bool(is_err)
+}
+
+fn object_from_entries(rt: &mut Runtime, items: JsValue) -> JsResult<JsValue> {
+    let out = rt.alloc_ordinary_object();
+    rt.root_push(out)?;
+    let object = out.as_object_ref().unwrap();
+    let (iter, next) = rt.get_iterator(items)?;
+    rt.root_push_all(&[iter, next])?;
+    let mut count = 0;
+    while let Some(pair) = rt.iterator_step(iter, next)? {
+        let result = rt.with_shadow_scope(|rt| {
+            rt.root_push(pair)?;
+            if count >= MAX_ITER_ELEMS {
+                rt.throw_range_error("Object.fromEntries iterable limit exceeded");
+                return Err(JsThrow);
+            }
+            if !pair.is_object() {
+                rt.throw_type_error("Iterator value is not an entry object");
+                return Err(JsThrow);
+            }
+            let key = rt.get_property_val(pair, JsValue::from_number(0.0))?;
+            rt.root_push(key)?;
+            let value = rt.get_property_val(pair, JsValue::from_number(1.0))?;
+            rt.root_push(value)?;
+            let name = rt.to_property_key(key)?;
+            rt.define_own_data_property(object, name, value, PropertyAttrs::DATA_DEFAULT);
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = rt.iterator_close(iter, true);
+            return Err(JsThrow);
+        }
+        count += 1;
+    }
+    Ok(out)
 }
 
 /// ES2024 `Object.groupBy(items, callbackfn)`.

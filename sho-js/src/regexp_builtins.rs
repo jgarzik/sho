@@ -894,7 +894,9 @@ pub fn regexp_proto_split(
     }
     let s_str = rt.to_js_string(arg0)?;
     rt.with_shadow_scope(|rt| -> JsResult<JsValue> {
-        let s_val = rt.alloc_string(s_str.clone());
+        // The sticky splitter can probe every offset. Widen ASCII once
+        // so the regexp bridge can borrow the same UTF-16 buffer throughout.
+        let s_val = rt.alloc_string(crate::js_string::JsString::Utf16(s_str.to_utf16_vec()));
         rt.root_push(s_val)?;
         let species = rt.species_constructor(this_arg, rt.intrinsics.regexp_ctor)?;
         rt.root_push(species)?;

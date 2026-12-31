@@ -129,6 +129,8 @@ pub struct Token {
     /// True if an `Ident` token contained a `\uXXXX` or `\u{...}` Unicode escape
     /// (preventing it from acting as a contextual keyword like `async`/`await`/`of`).
     pub escaped_ident: bool,
+    /// Strictness is known only when the parser consumes this literal.
+    pub legacy_escape: bool,
     /// Byte offset of the first byte of this token in the lexed source slice.
     pub start: u32,
     /// Exclusive end byte offset of this token in the lexed source slice.
@@ -223,14 +225,16 @@ impl<'a> Lexer<'a> {
                 kind: TokenKind::Eof,
                 newline_before,
                 escaped_ident: false,
+                legacy_escape: false,
                 start,
                 end: start,
             });
         };
 
         let mut escaped_ident = false;
+        let mut legacy_escape = false;
         let kind = match b {
-            b'\'' | b'"' => self.lex_string(b)?,
+            b'\'' | b'"' => self.lex_string(b, &mut legacy_escape)?,
             b'`' => self.lex_template_chunk(true)?,
             b'/' if self.allow_regexp => self.lex_regexp()?,
             b'0'..=b'9' => self.lex_number()?,
@@ -274,6 +278,7 @@ impl<'a> Lexer<'a> {
             kind,
             newline_before,
             escaped_ident,
+            legacy_escape,
             start,
             end: self.pos as u32,
         })
@@ -527,7 +532,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_string(&mut self, quote: u8) -> CompileResult<TokenKind> {
+    fn lex_string(&mut self, quote: u8, legacy: &mut bool) -> CompileResult<TokenKind> {
         self.pos += 1; // opening quote
         let mut out: Vec<u16> = Vec::new();
         while let Some(ch) = self.bump_char() {
@@ -538,7 +543,28 @@ impl<'a> Lexer<'a> {
                 return Err(CompileError::syntax("unterminated string literal"));
             }
             if ch == '\\' {
-                self.lex_escape_into_u16(&mut out, false)?;
+                if let Some(first @ b'0'..=b'9') = self.peek()
+                    && (first != b'0' || self.peek_at(1).is_some_and(|b| b.is_ascii_digit()))
+                {
+                    *legacy = true;
+                    self.pos += 1;
+                    if first >= b'8' {
+                        out.push(u16::from(first));
+                        continue;
+                    }
+                    // At most three octal digits, with a maximum value of 255.
+                    let mut value = first - b'0';
+                    for _ in 0..if value < 4 { 2 } else { 1 } {
+                        let Some(next @ b'0'..=b'7') = self.peek() else {
+                            break;
+                        };
+                        value = value * 8 + (next - b'0');
+                        self.pos += 1;
+                    }
+                    out.push(u16::from(value));
+                } else {
+                    self.lex_escape_into_u16(&mut out, false)?;
+                }
             } else {
                 push_char_u16(&mut out, ch);
             }

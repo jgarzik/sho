@@ -1,6 +1,6 @@
 [package]
 name = "shomado-html"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 description = "Sandboxed pure-Rust HTML5 tokenizer and tree builder component for shomado"
 license = "GPL-3.0-only"

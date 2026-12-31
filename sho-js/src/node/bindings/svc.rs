@@ -245,6 +245,13 @@ pub(super) fn b_crypto_hash(
     let data = extract_bytes(rt, args.get(1).copied().unwrap_or(JsValue::UNDEFINED))?;
     let mut body = Vec::with_capacity(1 + alg.len() + data.len());
     push_len8_str(&mut body, &alg);
+    if let Some(default) = match alg.to_ascii_lowercase().replace('-', "").as_str() {
+        "shake128" => Some(16),
+        "shake256" => Some(32),
+        _ => None,
+    } {
+        body.extend_from_slice(&arg_u32(rt, args, 2, default)?.to_le_bytes());
+    }
     body.extend_from_slice(&data);
     let out = call_svc(rt, SVC_CRYPTO_HASH, &body)?;
     alloc_buffer(rt, out)
@@ -371,8 +378,12 @@ pub(super) fn b_crypto_keygen(
     args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let kind = arg_u32(rt, args, 0, 0)? as u8; // 0=ed25519, 1=x25519
-    let out = call_svc(rt, SVC_CRYPTO_KEYGEN, &[kind])?;
+    let kind = arg_u32(rt, args, 0, 0)? as u8;
+    let mut request = vec![kind];
+    if let Some(bytes) = args.get(1) {
+        request.extend_from_slice(&extract_bytes(rt, *bytes)?);
+    }
+    let out = call_svc(rt, SVC_CRYPTO_KEYGEN, &request)?;
     let mut rd = WireReader::new(&out);
     let priv_bytes = rd
         .read_len32_bytes()

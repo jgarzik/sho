@@ -346,6 +346,7 @@ fn run_frame(
                     needs_outer_env: true,
                     is_immutable_self_fn: false,
                     lazy_idx: d.lazy_idx,
+                    arrow_span: None,
                     name_sym: d.name_sym,
                     name_str,
                 };

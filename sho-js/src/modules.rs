@@ -944,7 +944,7 @@ fn link_new_modules_inner(
         // Root `env` and `meta_ref` across GC-triggering allocations until inserted into
         // `rt.module_records`.
         let mut scope = rt.shadow_scope();
-        scope.root(JsValue::from_object(env))?;
+        scope.root(JsValue::from_env(env))?;
         let meta_ref = scope.alloc_object_with_proto(None);
         scope.root(JsValue::from_object(meta_ref))?;
         let rt = &mut *scope;
@@ -1900,4 +1900,25 @@ fn failed_link_resolution_releases_temporary_roots() {
     assert!(link_new_modules(&mut rt, &parsed, &["entry".to_owned()]).is_err());
     assert_eq!(rt.shadow.sp(), saved);
     assert!(!rt.module_records.contains_key("entry"));
+}
+
+#[test]
+fn module_environment_survives_gc_during_dependency_resolution() {
+    let mut rt = Runtime::default();
+    let mut parsed = HashMap::default();
+    let prog = parse_module_with_lazy(
+        "import 'dep'; export let one, two, three;",
+        rt.lazy_parse_config,
+    )
+    .unwrap();
+    parsed.insert("entry".to_owned(), prog);
+    rt.host_hooks.try_resolve_module = Some(|rt, _, spec| {
+        rt.gc_collect();
+        // Reuse any prematurely reclaimed environment slots.
+        rt.alloc_env(None, 1);
+        Ok(spec.to_owned())
+    });
+    link_new_modules(&mut rt, &parsed, &["entry".to_owned()]).unwrap();
+    let env = rt.module_records["entry"].env.unwrap();
+    assert_eq!(rt.heap.get_env(env).slots.len(), 3);
 }

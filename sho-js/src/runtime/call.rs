@@ -1440,7 +1440,7 @@ mod tests {
         ));
         let getter_val = JsValue::from_object(getter);
 
-        // 250 TDZ errors exceed MAX_CALL_DEPTH (192); call_depth & shadow stack
+        // 250 TDZ errors exceed MAX_CALL_DEPTH (240); call_depth & shadow stack
         // must unwind on every error so subsequent calls keep working.
         for _ in 0..250 {
             let err = rt.call_value(getter_val, JsValue::UNDEFINED, &[]);

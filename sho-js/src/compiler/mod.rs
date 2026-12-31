@@ -91,6 +91,7 @@ pub struct PendingFuncMeta {
     pub fast_export_idx: u32,
     /// Index into `CompiledProgram::lazy_funcs`, or `u32::MAX` if eagerly compiled.
     pub lazy_idx: u32,
+    pub arrow_span: Option<(u32, u32)>,
     pub name: String,
 }
 
@@ -111,6 +112,7 @@ impl PendingFuncMeta {
             export_idx,
             fast_export_idx: u32::MAX,
             lazy_idx: u32::MAX,
+            arrow_span: None,
             name: String::new(),
         }
     }
@@ -483,22 +485,20 @@ impl<'a> ModuleCompiler<'a> {
         let entry_slot_idx = self
             .wasm
             .reserve_defined_func(format!("f{entry_idx}"), self.js_fn_type);
-        let init_body = self.compile_module_init_funcs(init_idx, &prog.body, outer_envs)?;
+        let init_body = self.compile_module_init_funcs(&prog.body, outer_envs)?;
         self.wasm.set_defined_func_body(init_slot_idx, init_body);
-        let entry_body = self.compile_module_entry(entry_idx, &prog.body, outer_envs, has_tla)?;
+        let entry_body = self.compile_module_entry(&prog.body, outer_envs, has_tla)?;
         self.wasm.set_defined_func_body(entry_slot_idx, entry_body);
         Ok(())
     }
 
     fn compile_module_init_funcs(
         &mut self,
-        fn_idx: u32,
         stmts: &[Stmt],
         outer_envs: &[Vec<EnvVarInfo>],
     ) -> CompileResult<FuncBody> {
         let mut fc = FuncCompiler::new(
             self,
-            fn_idx,
             FuncCompileFlags {
                 is_strict: true,
                 ..FuncCompileFlags::default()
@@ -642,6 +642,7 @@ impl<'a> ModuleCompiler<'a> {
         let export_idx = self.wasm.export_count();
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity,
+            arrow_span: func.arrow_span(),
             is_arrow: func.is_arrow,
             is_constructor: is_constructor && !func.is_generator && !func.is_async,
             is_strict: func.is_strict,
@@ -767,6 +768,7 @@ impl<'a> ModuleCompiler<'a> {
             let lazy_idx = self.lazy_funcs.len() as u32;
             let fn_idx = self.reserve_func(PendingFuncMeta {
                 arity,
+                arrow_span: func.arrow_span(),
                 is_arrow: func.is_arrow,
                 is_constructor: is_constructor && !func.is_generator && !func.is_async,
                 is_strict: func.is_strict,
@@ -840,6 +842,7 @@ impl<'a> ModuleCompiler<'a> {
                 .map_or((0xFF, u32::MAX), |(k, _)| (*k, export_idx + 1));
             let fn_idx = self.reserve_func(PendingFuncMeta {
                 arity,
+                arrow_span: func.arrow_span(),
                 is_arrow: func.is_arrow,
                 is_constructor: is_constructor && !func.is_generator && !func.is_async,
                 is_strict: func.is_strict,
@@ -1022,7 +1025,6 @@ impl<'a> ModuleCompiler<'a> {
         };
         let mut fc = FuncCompiler::new_with_fast(
             self,
-            fn_idx,
             flags,
             captured_names,
             outer_envs.to_vec(),
@@ -1200,7 +1202,6 @@ struct FuncCompileFlags {
 
 struct FuncCompiler<'a, 'b> {
     mc: &'a mut ModuleCompiler<'b>,
-    fn_idx: u32,
     is_strict: bool,
     is_script: bool,
     is_direct_eval: bool,
@@ -1305,14 +1306,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     fn new(
         mc: &'a mut ModuleCompiler<'b>,
-        fn_idx: u32,
         flags: FuncCompileFlags,
         captured_names: HashSet<String>,
         outer_envs: Vec<Vec<EnvVarInfo>>,
     ) -> Self {
         Self::new_with_fast(
             mc,
-            fn_idx,
             flags,
             captured_names,
             outer_envs,
@@ -1324,7 +1323,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
     #[allow(clippy::too_many_arguments)]
     fn new_with_fast(
         mc: &'a mut ModuleCompiler<'b>,
-        fn_idx: u32,
         flags: FuncCompileFlags,
         captured_names: HashSet<String>,
         outer_envs: Vec<Vec<EnvVarInfo>>,
@@ -1397,7 +1395,6 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
         Self {
             mc,
-            fn_idx,
             is_strict: flags.is_strict,
             is_script: flags.is_script,
             is_direct_eval: flags.is_direct_eval,
@@ -3134,13 +3131,14 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
         if let Some(sn) = self_expr_name {
             self.needs_outer_env = true;
             let tmp = self.alloc_slot();
-            let f_mk = self.mc.import_rt(crate::rt_abi::RtFn::MakeClosure);
+            let get = self.mc.import_rt(crate::rt_abi::RtFn::EnvGet);
             self.body.local_get(P_RT);
-            self.body.i32_const(self.mc.script_id as i32);
-            self.body.i32_const(self.fn_idx as i32);
             self.body.local_get(P_ENV);
+            self.body.i32_const(0);
+            self.body.i32_const(0);
             self.emit_abs_slot(tmp);
-            self.body.call(f_mk);
+            self.body.call(get);
+            self.emit_check_throw();
             self.emit_var_init(sn, tmp)?;
         }
 

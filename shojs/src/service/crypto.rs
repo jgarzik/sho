@@ -1,4 +1,4 @@
-//! Pure-Rust cryptography handlers (`node:crypto` hashes, HMAC, KDFs, ciphers, Ed25519, X25519).
+//! Pure-Rust cryptography handlers for the Node host service broker.
 
 use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher};
 use aes_gcm::aead::{AeadInPlace, KeyInit};
@@ -10,6 +10,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use md5::Md5;
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature as EcSignature, SigningKey as EcKey, VerifyingKey as EcPublic};
+use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
 use rand_core::OsRng;
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -44,6 +47,26 @@ fn normalize_hash_alg(alg: &str) -> String {
 pub(super) fn handle_crypto_hash(body: &[u8], out: &mut Vec<u8>) -> Result<(), ServiceError> {
     let mut r = SliceReader::new(body);
     let alg = normalize_hash_alg(r.read_len8_str()?);
+    if matches!(alg.as_str(), "shake128" | "shake256") {
+        use shake::{ExtendableOutput, Shake128, Shake256, Update};
+        let len = r.read_u32()? as usize;
+        if len > super::MAX_SVC_REPLY_BYTES.saturating_sub(out.len()) {
+            return Err(ServiceError::new("digest exceeds service reply limit"));
+        }
+        let start = out.len();
+        out.resize(start + len, 0);
+        let data = r.read_rest();
+        if alg == "shake128" {
+            Shake128::default()
+                .chain(data)
+                .finalize_xof_into(&mut out[start..]);
+        } else {
+            Shake256::default()
+                .chain(data)
+                .finalize_xof_into(&mut out[start..]);
+        }
+        return Ok(());
+    }
     let data = r.read_rest();
     match alg.as_str() {
         "md5" => out.extend_from_slice(&Md5::digest(data)),
@@ -330,6 +353,22 @@ fn run_stream_cipher<S: KeyIvInit + StreamCipher>(
     Ok(())
 }
 
+fn ec_public_key(bytes: &[u8]) -> Result<EcPublic, ServiceError> {
+    // Registry PEM can contain a single unwrapped base64 line.
+    let spki;
+    let der = if bytes.starts_with(b"-----BEGIN PUBLIC KEY-----") {
+        let mut input = bytes;
+        spki = rustls_pemfile::public_keys(&mut input)
+            .next()
+            .and_then(Result::ok)
+            .ok_or_else(|| ServiceError::new("invalid public key PEM"))?;
+        spki.as_ref()
+    } else {
+        bytes
+    };
+    EcPublic::from_public_key_der(der).map_err(|_| ServiceError::new("invalid P-256 public key"))
+}
+
 pub(super) fn handle_crypto_keygen(body: &[u8], out: &mut Vec<u8>) -> Result<(), ServiceError> {
     let mut r = SliceReader::new(body);
     let kind = r.read_u8()?;
@@ -354,6 +393,31 @@ pub(super) fn handle_crypto_keygen(body: &[u8], out: &mut Vec<u8>) -> Result<(),
             out.extend_from_slice(pk.as_bytes());
             Ok(())
         }
+        2 => {
+            let key = EcKey::random(&mut OsRng);
+            let private = key
+                .to_pkcs8_der()
+                .map_err(|_| ServiceError::new("invalid P-256 private key"))?;
+            let public = key
+                .verifying_key()
+                .to_public_key_der()
+                .map_err(|_| ServiceError::new("invalid P-256 public key"))?;
+            for bytes in [private.as_bytes(), public.as_bytes()] {
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            Ok(())
+        }
+        // Public-key import returns the same record with no private key.
+        3 => {
+            let public = ec_public_key(r.read_rest())?
+                .to_public_key_der()
+                .map_err(|_| ServiceError::new("invalid P-256 public key"))?;
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(public.as_bytes().len() as u32).to_le_bytes());
+            out.extend_from_slice(public.as_bytes());
+            Ok(())
+        }
         _ => Err(ServiceError::new(format!("unsupported keygen kind {kind}"))),
     }
 }
@@ -361,8 +425,15 @@ pub(super) fn handle_crypto_keygen(body: &[u8], out: &mut Vec<u8>) -> Result<(),
 pub(super) fn handle_crypto_sign(body: &[u8], out: &mut Vec<u8>) -> Result<(), ServiceError> {
     let mut r = SliceReader::new(body);
     let kind = r.read_u8()?;
+    if kind == 2 {
+        let key = EcKey::from_pkcs8_der(r.read_len32_bytes()?)
+            .map_err(|_| ServiceError::new("invalid P-256 private key"))?;
+        let signature: EcSignature = key.sign(r.read_rest());
+        out.extend_from_slice(signature.to_der().as_bytes());
+        return Ok(());
+    }
     if kind != 0 {
-        return Err(ServiceError::new("only Ed25519 signing is supported"));
+        return Err(ServiceError::new("unsupported signing key type"));
     }
     let priv_bytes = r.read_len32_bytes()?;
     let data = r.read_rest();
@@ -377,8 +448,16 @@ pub(super) fn handle_crypto_sign(body: &[u8], out: &mut Vec<u8>) -> Result<(), S
 pub(super) fn handle_crypto_verify(body: &[u8], out: &mut Vec<u8>) -> Result<(), ServiceError> {
     let mut r = SliceReader::new(body);
     let kind = r.read_u8()?;
+    if kind == 2 {
+        let bytes = r.read_len32_bytes()?;
+        let key = ec_public_key(bytes)?;
+        let signature = EcSignature::from_der(r.read_len32_bytes()?);
+        let valid = signature.is_ok_and(|sig| key.verify(r.read_rest(), &sig).is_ok());
+        out.push(u8::from(valid));
+        return Ok(());
+    }
     if kind != 0 {
-        return Err(ServiceError::new("only Ed25519 verification is supported"));
+        return Err(ServiceError::new("unsupported verification key type"));
     }
     let pub_bytes = r.read_len32_bytes()?;
     let sig_bytes = r.read_len32_bytes()?;

@@ -145,6 +145,13 @@ pub struct FuncNode {
     pub is_async: bool,
 }
 
+impl FuncNode {
+    pub(crate) fn arrow_span(&self) -> Option<(u32, u32)> {
+        let (start, _, end) = self.source_span?;
+        (self.is_arrow && !self.is_async).then_some((start, end))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassElemKind {
     Method,

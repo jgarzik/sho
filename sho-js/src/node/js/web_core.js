@@ -415,8 +415,16 @@
     return res || (leadingSlash ? '/' : '');
   }
 
+  function invalidUrl(input) {
+    const err = new TypeError('Invalid URL');
+    err.code = 'ERR_INVALID_URL';
+    err.input = input;
+    return err;
+  }
+
   function parseUrlParts(raw, base) {
-    let input = String(raw).trim();
+    const original = String(raw);
+    const input = original.trim();
     const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/s.exec(input);
     let protocol, rest;
     if (schemeMatch) {
@@ -438,9 +446,7 @@
         rest = '//' + baseUrl.host + dir + input;
       }
     } else {
-      const err = new TypeError(`Invalid URL: ${raw}`);
-      err.code = 'ERR_INVALID_URL';
-      throw err;
+      throw invalidUrl(original);
     }
 
     let hash = '';
@@ -478,7 +484,7 @@
       }
       if (authority.startsWith('[')) {
         const close = authority.indexOf(']');
-        if (close === -1) throw new TypeError(`Invalid URL: ${raw}`);
+        if (close === -1) throw invalidUrl(original);
         hostname = authority.slice(0, close + 1).toLowerCase();
         if (authority[close + 1] === ':') port = authority.slice(close + 2);
       } else {
@@ -490,7 +496,7 @@
           hostname = authority.toLowerCase();
         }
       }
-      if (port && !/^\d+$/.test(port)) throw new TypeError(`Invalid URL port: ${raw}`);
+      if (port && !/^\d+$/.test(port)) throw invalidUrl(original);
       if (port && DEFAULT_PORTS[protocol] === port) port = '';
       if (pathname) pathname = normalizeUrlPath(pathname);
     } else {

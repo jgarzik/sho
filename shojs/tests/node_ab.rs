@@ -1184,21 +1184,6 @@ main().catch((err) => { console.error(err); process.exit(1); });
     )
     .unwrap();
     assert_ab_file(&script, &[data_file.to_str().unwrap()], 0, None);
-
-    // Explicit failure check: `async_hooks.createHook()` must fail with ERR_NOT_IMPLEMENTED.
-    let hook_out = run_bin(
-        shojs_bin(),
-        &[
-            "-e",
-            "const ah = require('node:async_hooks'); try { ah.createHook({}); console.log('NO'); } catch (e) { console.log(e.code); }",
-        ],
-        None,
-    );
-    assert_eq!(hook_out.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&hook_out.stdout).trim(),
-        "ERR_NOT_IMPLEMENTED"
-    );
 }
 
 #[test]
@@ -2520,4 +2505,1334 @@ try { require('alias/async'); } catch (e) { console.log(e.code); }
         0,
         Some("true\ntrue\nERR_REQUIRE_ASYNC_MODULE\n"),
     );
+}
+
+#[test]
+fn ab_process_identity_and_legacy_constants() {
+    let tmp = TempDir::new("identity");
+    let script = tmp.path().join("identity.cjs");
+    fs::write(
+        &script,
+        r#"
+const user = require('os').userInfo();
+console.log(process.getuid() === user.uid, process.getgid() === user.gid);
+const c = require('constants');
+console.log(c.hasOwnProperty('O_RDONLY'), c.O_RDONLY, c.ENOENT, c.SIGINT, c === require('node:constants'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true\ntrue 0 2 2 true\n"));
+}
+
+#[test]
+fn ab_detached_console_formats_nested_arguments() {
+    let tmp = TempDir::new("inspect");
+    let script = tmp.path().join("log.cjs");
+    fs::write(
+        &script,
+        r#"
+const log = console.log;
+log('parsed', {foo: 'bar', argv: {
+  remain: ['file'], cooked: ['--foo', 'bar', '--', 'file'],
+  original: ['--foo=bar', '--', 'file']
+}});
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "parsed {\n  foo: 'bar',\n  argv: {\n    remain: [ 'file' ],\n",
+            "    cooked: [ '--foo', 'bar', '--', 'file' ],\n",
+            "    original: [ '--foo=bar', '--', 'file' ]\n  }\n}\n"
+        )),
+    );
+}
+
+#[test]
+fn ab_named_function_expressions_keep_the_original_closure() {
+    let tmp = TempDir::new("self");
+    let script = tmp.path().join("self.cjs");
+    fs::write(
+        &script,
+        r#"
+function make(x) {
+  return function named(n) {
+    return n ? named(n - 1) : [named, named.options + x];
+  };
+}
+const a = make(3), b = make(8);
+a.options = 5;
+b.options = 7;
+console.log(a(1)[0] === a, b(1)[0] === b, a(0)[1], b(0)[1]);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true 8 15\n"));
+}
+
+#[test]
+fn ab_legacy_string_escapes_follow_strictness() {
+    let tmp = TempDir::new("escapes");
+    let script = tmp.path().join("test.cjs");
+    fs::write(
+        &script,
+        r#"
+console.log('\033'.charCodeAt(0), '\400', '\378'.charCodeAt(0), '\8\9');
+for (const src of ['"\\123"; "use strict";','"use strict"; return "\\123" + 1;',
+                   '"use strict"; "\\033"', '"use strict"; "\\9"', '`\\123`']) {
+  try { Function(src); } catch(e) { console.log(e.name); }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("27  0 31 89\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\n"),
+    );
+}
+
+#[test]
+fn ab_substr_uses_utf16_start_and_length() {
+    let tmp = TempDir::new("substr");
+    let script = tmp.path().join("test.cjs");
+    fs::write(
+        &script,
+        r#"
+console.log('v20.1'.substr(0,4), 'ab😀c'.substr(-3,2),
+  'xyz'.substr(-Infinity,1), 'abc'.substr(1,Infinity));
+console.log('x'.substr(0,-1).length, 'hi'.substr(1));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("v20. 😀 x bc\n0 i\n"));
+}
+
+#[test]
+fn ab_optional_chain_skips_remaining_links_only_on_short_circuit() {
+    let tmp = TempDir::new("chain");
+    let script = tmp.path().join("chain.cjs");
+    fs::write(
+        &script,
+        r#"
+function test(obj) {
+  let calls = 0;
+  console.log(obj.name?.toLowerCase().split(' ').join('-'));
+  console.log(obj.f?.(++calls).value, obj.name?.[calls++].length, calls);
+  try { console.log((obj.name?.toLowerCase()).length); }
+  catch (e) { console.log(e.name); }
+}
+test({ name: null });
+test({ name: 'CI JOB', f() { return { value: 3 }; } });
+try { ({}).missing?.x; ({ a: {} }).a?.missing.value; }
+catch (e) { console.log(e.name); }
+(async () => console.log((await Promise.resolve(null))?.x.y))();
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "undefined\nundefined undefined 0\nTypeError\n",
+            "ci-job\n3 1 2\n6\nTypeError\nundefined\n"
+        )),
+    );
+}
+
+#[test]
+fn version_metadata_matches_synchronous_module_support() {
+    let out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "console.log(process.version, process.versions.node,
+                         process.features.require_module,
+                         process.versions.shojs)",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let expected = concat!("v22.12.0 22.12.0 true ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(out.stdout, expected.as_bytes());
+}
+
+#[test]
+fn ab_numeric_open_flags_use_linux_values() {
+    let tmp = TempDir::new("flags");
+    let script = tmp.path().join("flags.cjs");
+    fs::write(
+        &script,
+        r#"
+const fs = require('node:fs');
+const c = fs.constants;
+const fd = fs.openSync('test', c.O_CREAT | c.O_EXCL | c.O_WRONLY);
+fs.writeSync(fd, Buffer.from('hello'));
+fs.closeSync(fd);
+const r = fs.openSync('test', c.O_RDONLY);
+const buf = Buffer.alloc(5);
+fs.readSync(r, buf, 0, 5, 0);
+fs.closeSync(r);
+fs.unlinkSync('test');
+console.log(buf.toString(), c.O_WRONLY, c.O_CREAT, c.O_EXCL);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("hello 1 64 128\n"));
+}
+
+#[test]
+fn ab_async_object_method_does_not_turn_commonjs_into_esm() {
+    let tmp = TempDir::new("async-method");
+    let script = tmp.path().join("main.cjs");
+    fs::write(
+        tmp.path().join("plugin.js"),
+        "module.exports = {async finalize(x) { return await x }}",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        "require('./plugin').finalize(42).then(console.log)",
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("42\n"));
+}
+
+#[test]
+fn ab_string_normalize_preserves_unpaired_surrogates() {
+    let tmp = TempDir::new("normalize");
+    let script = tmp.path().join("normalize.cjs");
+    fs::write(
+        &script,
+        r#"
+console.log('e\u0301'.normalize(), 'é'.normalize('NFD').length);
+console.log('ﬃ'.normalize('NFKC'), '①'.normalize('NFKD'));
+console.log('e\ud800\u0301'.normalize().charCodeAt(1));
+try { 'a'.normalize('bad') } catch (e) { console.log(e.name) }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("é 2\nffi 1\n55296\nRangeError\n"));
+}
+
+#[test]
+fn ab_string_trim_aliases_share_function_identity() {
+    let tmp = TempDir::new("trim");
+    let script = tmp.path().join("trim.cjs");
+    fs::write(
+        &script,
+        r#"
+const p = String.prototype;
+console.log(p.trimLeft === p.trimStart, p.trimRight === p.trimEnd);
+console.log(' test '.trimRight().length);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true\n5\n"));
+}
+
+#[test]
+fn nested_callbacks_leave_room_for_error_recovery() {
+    let out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            r#"
+function nest(n) {
+  return n ? [n].map(x => nest(x - 1))[0] : 'done';
+}
+console.log(nest(50));
+try { nest(10000); } catch (e) { console.log(e.name); }
+console.log(nest(2));
+"#,
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"done\nRangeError\ndone\n");
+}
+
+#[test]
+fn ab_from_entries_reads_iterables_and_closes_on_error() {
+    let tmp = TempDir::new("entries");
+    let script = tmp.path().join("entries.cjs");
+    fs::write(
+        &script,
+        r#"
+const sym = Symbol();
+const result = Object.fromEntries(new Map([['__proto__', 42], [sym, 'ok']]));
+console.log(result.__proto__, result[sym], Object.getPrototypeOf(result) === Object.prototype);
+function* bad() { try { yield null; } finally { console.log('closed'); } }
+try { Object.fromEntries(bad()); } catch (e) { console.log(e.name); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("42 ok true\nclosed\nTypeError\n"));
+}
+
+#[test]
+fn ab_regexp_split_reuses_long_input_and_preserves_captures() {
+    let tmp = TempDir::new("split");
+    let script = tmp.path().join("split.cjs");
+    fs::write(
+        &script,
+        r#"
+const input = '0'.repeat(100000) + '  end';
+const parts = input.split(/(\s+)/);
+console.log(parts[0].length, parts[1].length, parts[2]);
+console.log('a😀b'.split(/(?:)/u).join('-'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("100000 2 end\na-😀-b\n"));
+}
+
+#[test]
+fn ab_module_compile_hook_wraps_required_files() {
+    let tmp = TempDir::new("compile-hook");
+    let script = tmp.path().join("main.cjs");
+    fs::write(tmp.path().join("value.js"), "module.exports = 17").unwrap();
+    fs::write(
+        &script,
+        r#"
+const Module = require('module');
+const compile = Module.prototype._compile;
+Module.prototype._compile = function (source, filename) {
+  console.log(filename === this.filename);
+  return compile.call(this, source.replace('17', '42'), filename);
+};
+console.log(require('./value'), require('./value'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true\n42 42\n"));
+}
+
+#[test]
+fn ab_async_hooks_track_resource_scope_and_disable() {
+    let tmp = TempDir::new("async-hook");
+    let script = tmp.path().join("main.cjs");
+    fs::write(
+        &script,
+        r#"
+const {createHook, AsyncResource, executionAsyncId} = require('async_hooks');
+const events = [];
+let tracked;
+const hook = createHook({
+  init(id, type, trigger, resource) {
+    if (type === 'custom') {
+      tracked = id;
+      events.push(type, trigger === executionAsyncId(), resource.asyncId() === id);
+    }
+  },
+  before(id) { if (id === tracked) events.push('before') },
+  after(id) { if (id === tracked) events.push('after') },
+  destroy(id) { if (id === tracked) events.push('destroy') },
+});
+hook.enable().enable();
+const r = new AsyncResource('custom');
+r.runInAsyncScope(() => events.push(executionAsyncId() === tracked));
+r.emitDestroy();
+setImmediate(() => {
+  hook.disable().disable();
+  new AsyncResource('custom');
+  console.log(events.join(' '));
+  try { createHook({init: 1}) } catch (e) { console.log(e.code) }
+});
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("custom true true before true after destroy\nERR_ASYNC_CALLBACK\n"),
+    );
+}
+
+#[test]
+fn ab_event_aliases_do_not_redispatch_to_overrides() {
+    let tmp = TempDir::new("events");
+    let script = tmp.path().join("events.cjs");
+    fs::write(
+        &script,
+        r#"
+const E = require('events').EventEmitter;
+class Stream extends E {
+  addListener(...args) { return this.on(...args); }
+  removeListener(...args) { return this.off(...args); }
+}
+const s = new Stream();
+const cb = () => console.log('called');
+s.addListener('x', cb).emit('x');
+s.removeListener('x', cb).emit('x');
+console.log(E.prototype.on === E.prototype.addListener);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("called\ntrue\n"));
+}
+
+#[test]
+fn ab_capture_stack_trace_uses_calling_module() {
+    let tmp = TempDir::new("stack");
+    let script = tmp.path().join("stack.cjs");
+    fs::write(
+        &script,
+        r#"
+const obj = {};
+Error.captureStackTrace(obj);
+console.log(obj.stack.includes(__filename), Object.keys(obj).length);
+Error.stackTraceLimit = 1;
+Error.prepareStackTrace = (target, frames) =>
+  [target === obj, frames.length, frames[0].getFileName() === __filename];
+Error.captureStackTrace(obj);
+console.log(obj.stack.join(' '));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true 0\ntrue 1 true\n"));
+}
+
+#[test]
+fn ab_deep_require_with_compile_interceptor() {
+    let tmp = TempDir::new("require-depth");
+    let script = tmp.path().join("main.cjs");
+    fs::write(
+        &script,
+        r#"
+const M = require('module');
+const compile = M.prototype._compile;
+M.prototype._compile = function (...args) { return compile.apply(this, args); };
+console.log(require('./0'));
+"#,
+    )
+    .unwrap();
+    for i in 0..28 {
+        let src = format!("module.exports = require('./{}');", i + 1);
+        fs::write(tmp.path().join(format!("{i}.js")), src).unwrap();
+    }
+    fs::write(tmp.path().join("28.js"), "module.exports = 42;").unwrap();
+    assert_ab_file(&script, &[], 0, Some("42\n"));
+}
+
+#[test]
+fn ab_module_subclass_load_respects_require_override() {
+    let tmp = TempDir::new("module-load");
+    let script = tmp.path().join("entry.cjs");
+    fs::write(
+        tmp.path().join("child.js"),
+        "module.exports = require('path').sep",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        r#"
+const Module = require('module');
+class Child extends Module {
+  require(id) { return id === 'path' ? { sep: 'mock' } : super.require(id); }
+}
+const file = require.resolve('./child');
+const child = new Child(file, module);
+child.load(file);
+console.log(child.exports, child.loaded);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("mock true\n"));
+}
+
+#[test]
+fn ab_stack_capture_excludes_helper_module() {
+    let tmp = TempDir::new("stack-helper");
+    let script = tmp.path().join("entry.cjs");
+    fs::write(
+        tmp.path().join("helper.js"),
+        r#"
+module.exports = function helper() {
+  const obj = {};
+  Error.captureStackTrace(obj, helper);
+  return obj.stack[0].getFileName();
+};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        r#"
+Error.prepareStackTrace = (_, sites) => sites;
+console.log(require('./helper')() === __filename);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true\n"));
+}
+
+#[test]
+fn ab_http2_header_and_status_constants() {
+    let tmp = TempDir::new("http2");
+    let script = tmp.path().join("constants.cjs");
+    fs::write(
+        &script,
+        r#"
+const c = require('http2').constants;
+console.log(c.HTTP2_HEADER_LOCATION, c.HTTP2_HEADER_USER_AGENT,
+  c.HTTP2_HEADER_CONTENT_TYPE, c.HTTP_STATUS_INTERNAL_SERVER_ERROR,
+  c.HTTP_STATUS_TOO_MANY_REQUESTS, c.HTTP_STATUS_REQUEST_TIMEOUT);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("location user-agent content-type 500 429 408\n"),
+    );
+}
+
+#[test]
+fn ab_heap_statistics_expose_memory_budget() {
+    let tmp = TempDir::new("heap");
+    let script = tmp.path().join("heap.cjs");
+    fs::write(
+        &script,
+        r#"
+const {getHeapStatistics} = require('node:v8');
+const limit = getHeapStatistics().heap_size_limit;
+console.log(Number.isSafeInteger(limit), limit > 0);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true\n"));
+}
+
+#[test]
+fn ab_process_env_data_descriptors_update_the_environment() {
+    let tmp = TempDir::new("env");
+    let script = tmp.path().join("env.cjs");
+    fs::write(
+        &script,
+        r#"
+const env = process.env;
+Object.defineProperty(env, 'HOME', {
+  value: '/mock', enumerable: true, configurable: true, writable: true,
+});
+console.log(env.HOME, require('os').homedir());
+try { Object.defineProperty(env, 'X', {value: 1}); }
+catch (err) { console.log(err.code); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("/mock /mock\nERR_INVALID_OBJECT_DEFINE_PROPERTY\n"),
+    );
+}
+
+#[test]
+fn ab_legacy_url_parse_returns_url_instance() {
+    let tmp = TempDir::new("legacy-url");
+    let script = tmp.path().join("url.cjs");
+    fs::write(
+        &script,
+        r#"
+const url = require('node:url');
+const parsed = url.parse('https://example.org/api?q=value', true);
+console.log(parsed instanceof url.Url, parsed.query.q, parsed.format());
+const relative = new url.Url();
+console.log(relative.parse('/abc') === relative, relative.format());
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true value https://example.org/api?q=value\ntrue /abc\n"),
+    );
+}
+
+#[test]
+fn ab_http_outgoing_message_can_initialize_request_subclasses() {
+    let tmp = TempDir::new("outgoing");
+    let script = tmp.path().join("request.cjs");
+    fs::write(
+        &script,
+        r#"
+const http = require('http');
+function Request() { http.OutgoingMessage.call(this); }
+require('util').inherits(Request, http.ClientRequest);
+const req = new Request();
+req.setHeader('X-Foo', 'test');
+console.log(req instanceof http.OutgoingMessage, req.getHeaders()['x-foo']);
+req.removeHeader('x-foo');
+console.log(req.hasHeader('X-Foo'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true test\nfalse\n"));
+}
+
+#[test]
+fn ab_generic_descriptor_keeps_class_getter_and_setter() {
+    let tmp = TempDir::new("accessor");
+    let script = tmp.path().join("accessor.cjs");
+    fs::write(
+        &script,
+        r#"
+class Request {
+  get url() { return this._url; }
+  set url(value) { this._url = value; }
+}
+Object.defineProperties(Request.prototype, {url: {enumerable: true}});
+const req = new Request();
+req.url = 'path';
+console.log(req.url, req._url, Object.keys(Request.prototype).join());
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("path path url\n"));
+}
+
+#[test]
+fn ab_incoming_message_has_empty_trailers_before_end() {
+    let tmp = TempDir::new("incoming_trailers");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { IncomingMessage } = require('node:http');
+const message = new IncomingMessage(null);
+console.log(Object.keys(message.trailers).length, message.rawTrailers.length);
+console.log(message.trailers !== new IncomingMessage(null).trailers);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("0 0\ntrue\n"));
+}
+
+#[test]
+fn ab_zlib_constructors_and_synchronous_chunks() {
+    let tmp = TempDir::new("zlib_chunks");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const z = require('node:zlib');
+for (const [encode, decode] of [
+  ['Gzip', 'Gunzip'], ['Deflate', 'Inflate'], ['DeflateRaw', 'InflateRaw']
+]) {
+  const stream = z['create' + encode]();
+  const packed = stream._processChunk(Buffer.from('sho'), z.constants.Z_FINISH);
+  const result = new z[decode]()._processChunk(packed, z.constants.Z_FINISH);
+  console.log(stream instanceof z[encode], result.toString());
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true sho\ntrue sho\ntrue sho\n"));
+}
+
+#[test]
+fn ab_set_prototype_validates_proto_and_preserves_primitives() {
+    let tmp = TempDir::new("primitive_proto");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const values = [false, 0, 'token', Symbol(), 1n];
+console.log(values.every(v => Object.setPrototypeOf(v, {}) === v));
+for (const args of [[null, {}], [undefined, null], [1, false]]) {
+  try { Object.setPrototypeOf(...args); }
+  catch (err) { console.log(err.name); }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\nTypeError\nTypeError\nTypeError\n"),
+    );
+}
+
+#[test]
+fn ab_child_process_supports_interceptors_and_spawn() {
+    let tmp = TempDir::new("child_constructor");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { ChildProcess, spawn } = require('node:child_process');
+const child = new ChildProcess();
+child.on('exit', code => console.log(code, child.killed, child.connected));
+child.emit('exit', 3);
+console.log(child.exitCode, child.signalCode, child.spawnfile);
+const real = spawn('/bin/true');
+console.log(real instanceof ChildProcess);
+real.on('close', code => console.log(code));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("3 false false\nnull null null\ntrue\n0\n"),
+    );
+}
+
+#[test]
+fn ab_inspect_custom_formats_nested_objects() {
+    let tmp = TempDir::new("custom_inspect");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { inspect } = require('node:util');
+const x = { [inspect.custom]() { return { foo: [{ bar: 'ok' }] }; } };
+console.log(inspect({ x }, { depth: null, compact: true }));
+console.log(inspect({ [inspect.custom](depth, opts, fn) {
+  return [depth, opts.colors, fn === inspect].join('/');
+} }));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("{ x: { foo: [ { bar: 'ok' } ] } }\n2/false/true\n"),
+    );
+}
+
+#[test]
+fn ab_unzip_detects_split_gzip_and_zlib_headers() {
+    let tmp = TempDir::new("unzip_header");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const z = require('node:zlib');
+for (const pack of [z.gzipSync, z.deflateSync]) {
+  const data = pack('sho');
+  console.log(z.unzipSync(data).toString());
+  const stream = new z.Unzip();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  stream.on('end', () => console.log(Buffer.concat(chunks).toString()));
+  stream.write(Buffer.alloc(0));
+  stream.write(data.subarray(0, 1));
+  stream.end(data.subarray(1));
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("sho\nsho\nsho\nsho\n"));
+}
+
+#[test]
+fn ab_constructed_errors_capture_module_before_stack_is_read() {
+    let tmp = TempDir::new("error_trace");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        tmp.path().join("origin.cjs"),
+        "module.exports = new TypeError('oops');",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        r#"
+const err = require('./origin.cjs');
+console.log(err.stack.split('\n')[0], err.stack.includes('origin.cjs'));
+console.log(Object.keys(err).includes('stack'));
+err.stack = 'replacement';
+console.log(err.stack, delete err.stack, err.stack);
+const other = new Error('later');
+Error.prepareStackTrace = (e, sites) => sites[0].getFileName();
+console.log(other.stack === __filename);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("TypeError: oops true\nfalse\nreplacement true undefined\ntrue\n"),
+    );
+}
+
+#[test]
+fn ab_json_space_handles_escaped_text_and_utf16_truncation() {
+    let tmp = TempDir::new("json_space");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const input = { a: [1, {}, [], null], missing: undefined, b: 'abc",:[{}]' };
+for (const space of [2.5, -1, Infinity, new Number(1), new String('--'),
+                     '123456789😀', '\t', null]) {
+  console.log(JSON.stringify(JSON.stringify(input, null, space)));
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_inspect_identifies_async_and_generator_methods() {
+    let tmp = TempDir::new("inspect_methods");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { inspect } = require('node:util');
+class Command {
+  static async completion() {}
+  async exec() {}
+}
+console.log(inspect(Command.completion), inspect(Command.prototype.exec));
+console.log(inspect(function* gen() {}), inspect(async function* iter() {}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "[AsyncFunction: completion] [AsyncFunction: exec]\n",
+            "[GeneratorFunction: gen] [AsyncGeneratorFunction: iter]\n"
+        )),
+    );
+}
+
+#[test]
+fn ab_nested_commonjs_packages_fit_within_call_limit() {
+    let tmp = TempDir::new("deep_commonjs");
+    for i in 0..42 {
+        let src = format!("module.exports = require('./{}');", i + 1);
+        fs::write(tmp.path().join(format!("{i}.js")), src).unwrap();
+    }
+    fs::write(tmp.path().join("42.js"), "console.log('loaded');").unwrap();
+    assert_ab_file(&tmp.path().join("0.js"), &[], 0, Some("loaded\n"));
+}
+
+#[test]
+fn ab_legacy_escape_roundtrips_utf16_code_units() {
+    let tmp = TempDir::new("legacy_escape");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const s = 'abc09@*_+-./ !~é☃😀\ud800';
+console.log(escape(s), unescape(escape(s)) === s);
+console.log(unescape('%ZZ%u0ab%41'), escape(null), unescape(42));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "abc09@*_+-./%20%21%7E%E9%u2603%uD83D%uDE00%uD800 true\n",
+            "%ZZ%u0abA null 42\n"
+        )),
+    );
+}
+
+#[test]
+fn ab_inspected_errors_without_stack_use_brackets() {
+    let tmp = TempDir::new("inspect_error");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const err = new Error('message');
+delete err.stack;
+console.log(require('node:util').inspect(err));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("[Error: message]\n"));
+}
+
+#[test]
+fn ab_explicit_constructor_uses_class_name() {
+    let tmp = TempDir::new("constructor_name");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+class Package { constructor() {} }
+const Derived = class Entry extends Package { constructor() { super(); } };
+class Renamed { constructor() {} static name = 'command'; }
+console.log(new Package().constructor.name, new Derived().constructor.name);
+console.log(Renamed.name, (class { constructor() {} }).name === '');
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("Package Entry\ncommand true\n"));
+}
+
+#[test]
+fn ab_inspect_names_package_result_instances() {
+    let tmp = TempDir::new("inspect_class");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { inspect } = require('node:util');
+class Result { constructor() { this.raw = 'foo'; } }
+const result = new Result();
+Object.defineProperty(result, 'constructor', {
+  get() { throw new Error('unexpected getter'); }
+});
+console.log(inspect(result), inspect(new (class Empty {})()));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("Result { raw: 'foo' } Empty {}\n"));
+}
+
+#[test]
+fn ab_module_constructor_and_package_search_paths() {
+    let tmp = TempDir::new("module_paths");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { Module } = require('node:module');
+const mod = new Module(__filename, module);
+console.log(mod instanceof require('module'), mod.parent === module);
+console.log(Module._nodeModulePaths('/pkg/node_modules/lib/../lib').join(' '));
+console.log(Module._nodeModulePaths('/').join(' '));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "true true\n/pkg/node_modules/lib/node_modules /pkg/node_modules ",
+            "/node_modules\n/node_modules\n"
+        )),
+    );
+}
+
+#[test]
+fn ab_stack_sites_locate_module_entry_after_leading_whitespace() {
+    let tmp = TempDir::new("entry_position");
+    let script = tmp.path().join("check.cjs");
+    fs::write(tmp.path().join("entry.cjs"), "\n\n  new Error('x').stack;").unwrap();
+    fs::write(
+        &script,
+        r#"
+Error.prepareStackTrace = (_, [site]) => {
+  console.log(site.getLineNumber(), site.getColumnNumber());
+};
+require('./entry.cjs');
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("3 3\n"));
+}
+
+#[test]
+fn ab_class_accessors_stay_out_of_package_data_enumeration() {
+    let tmp = TempDir::new("class_accessors");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+class Metadata {
+  get valid() { return true; }
+  set valid(v) { this.data = [v]; }
+  static get ['info']() { return 1; }
+}
+const item = new Metadata();
+item.valid = 1;
+for (const key in item) console.log(key, item[key].find(v => v === 1));
+console.log(item.valid, Object.keys(Metadata).length);
+console.log(Object.keys({get valid() { return true; }}).join());
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("data 1\ntrue 0\nvalid\n"));
+}
+
+#[test]
+fn ab_terminal_controls_are_removed_from_package_metadata() {
+    let tmp = TempDir::new("terminal_controls");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { stripVTControlCharacters: strip } = require('node:util');
+console.log(strip('npm \x1b]4;0;?\x07 bad'));
+console.log(strip('\x1b]8;;https://example.org\x1b\\url\x1b]8;;\x1b\\'));
+console.log(strip('\x1b[?25l\x9b31mred\x1b[0m'));
+console.log(strip('a\x1b]abc') === 'a\x1b]abc');
+try { strip(1); } catch (e) { console.log(e.code); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("npm  bad\nurl\nred\ntrue\nERR_INVALID_ARG_TYPE\n"),
+    );
+}
+
+#[test]
+fn ab_english_collation_orders_package_config_keys() {
+    let tmp = TempDir::new("config_sort");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const keys = ['auth', '1', '_auth', '//host:auth', '@scope', '-x', '.rc'];
+for (const numeric of [true, false]) {
+  console.log(keys.sort(new Intl.Collator('en', { numeric }).compare).join(' '));
+}
+"#,
+    )
+    .unwrap();
+    let order = "_auth -x .rc @scope //host:auth 1 auth\n";
+    assert_ab_file(&script, &[], 0, Some(&order.repeat(2)));
+}
+
+#[test]
+fn ab_json_replacer_visits_holders_after_to_json() {
+    let tmp = TempDir::new("json_callback");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const source = {items: [{toJSON(k) {return 'item' + k}}, 2], drop: true};
+console.log(JSON.stringify(source, function(k, v) {
+  if (!k) console.log(this[''] === source);
+  if (Array.isArray(this)) console.log(typeof k, v);
+  if (k !== 'drop' && k !== '1') return v;
+}));
+try { JSON.stringify(source, () => { throw Error('caught') }) }
+catch (e) { console.log(e.message) }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\nstring item0\nstring 2\n{\"items\":[\"item0\",null]}\ncaught\n"),
+    );
+}
+
+#[test]
+fn ab_json_module_attributes_on_static_imports_and_exports() {
+    let tmp = TempDir::new("json_module");
+    let script = tmp.path().join("check.mjs");
+    fs::write(tmp.path().join("list.json"), r#"["png","jpg"]"#).unwrap();
+    fs::write(
+        tmp.path().join("relay.mjs"),
+        "export { default as list } from './list.json' with { 'type': 'json', };",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        r#"
+import list from './list.json' with {type: 'json'};
+import {list as other} from './relay.mjs';
+console.log(list.join(','), list === other);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("png,jpg true\n"));
+}
+
+#[test]
+fn ab_shake_hashes_use_configurable_output_lengths() {
+    let tmp = TempDir::new("shake");
+    let script = tmp.path().join("hash.cjs");
+    fs::write(
+        &script,
+        r#"
+const crypto = require('node:crypto');
+for (const alg of ['shake128', 'shake256']) {
+  console.log(crypto.getHashes().includes(alg));
+  console.log(crypto.createHash(alg).update('abc').digest('hex'));
+  for (const outputLength of [0, 16, 48]) {
+    const h = crypto.createHash(alg, {outputLength}).update('a');
+    console.log(h.update('bc').digest('base64'));
+  }
+  for (const outputLength of [-1, 1.5, '16']) {
+    try { crypto.createHash(alg, {outputLength}) }
+    catch (e) { console.log(e.code) }
+  }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_inspect_escapes_control_characters_in_nested_strings() {
+    let tmp = TempDir::new("inspect_controls");
+    let script = tmp.path().join("inspect.cjs");
+    fs::write(
+        &script,
+        r#"
+const {inspect} = require('node:util');
+const text = 'a\x00b\b\t\n\v\f\r\x1b\x7f\x9f';
+console.log(inspect({text}));
+console.log(inspect({[inspect.custom]() { return {text} }}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_date_parse_short_numeric_inputs() {
+    let tmp = TempDir::new("date_numeric");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+for (const value of [0,1,12,13,31,32,49,50,99,100,999,'00','0000']) {
+  console.log(Date.parse(value));
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_inspect_colored_strings_and_long_arrays() {
+    let tmp = TempDir::new("inspect_arrays");
+    let script = tmp.path().join("inspect.cjs");
+    fs::write(
+        &script,
+        r#"
+const {inspect} = require('node:util');
+console.log(inspect(['a','b'], {colors:true}));
+const row = {name: 'example', email: 'example@example.com', other: 'other'};
+console.log(inspect([row, row]));
+console.log(inspect(['first','second'], {breakLength:10}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_http_external_socket_receives_destroy_reason_once() {
+    let tmp = TempDir::new("request_destroy");
+    let script = tmp.path().join("request.cjs");
+    fs::write(
+        &script,
+        r#"
+const http = require('node:http');
+const req = Object.create(http.ClientRequest.prototype);
+http.OutgoingMessage.call(req);
+req.on('error', e => console.log('error', e.message));
+req.on('close', () => console.log('close'));
+req.socket = {destroy(e) { console.log('socket', e?.message); }};
+console.log(req.destroy(Error('reason')) === req, req.destroyed);
+req.destroy(Error('again'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("socket reason\ntrue true\n"));
+}
+
+#[test]
+fn ab_spawn_schedules_events_when_global_process_is_replaced() {
+    let tmp = TempDir::new("spawn_tick");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const {spawn} = require('node:child_process');
+const original = process;
+try {
+  globalThis.process = {env: original.env, cwd: original.cwd};
+  const child = spawn('/bin/true', [], {stdio:'ignore'});
+  child.on('spawn', () => console.log('spawn'));
+  child.on('close', code => console.log('close', code));
+} finally {
+  globalThis.process = original;
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("spawn\nclose 0\n"));
+}
+
+#[test]
+fn ab_block_arrow_source_preserves_parameters_and_comments() {
+    let tmp = TempDir::new("arrow_source");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const run = (c) => { /* keep me */ return c + 1 };
+console.log(String(run));
+run(1);
+console.log(String(run));
+for (let i=0; i<5000; i++) run(i);
+console.log(String(run));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_ec_registry_signatures_interoperate_with_node() {
+    let tmp = TempDir::new("ec_signatures");
+    let script = tmp.path().join("ec.cjs");
+    fs::write(
+        &script,
+        r#"
+const crypto = require('node:crypto');
+const {publicKey, privateKey} = crypto.generateKeyPairSync('ec', {
+  namedCurve: 'P-256',
+});
+const data = Buffer.from('pkg@1.0.0:sha512-example');
+const pem = publicKey.export({type:'spki',format:'pem'});
+const sig = crypto.sign('sha256', data, privateKey);
+const payload = publicKey.export({type:'spki',format:'der'}).toString('base64');
+const flat = '-----BEGIN PUBLIC KEY-----\n' + payload +
+  '\n-----END PUBLIC KEY-----';
+if (!crypto.verify('sha256', data, flat, sig)) throw Error('single line');
+const imported = crypto.createPublicKey(pem);
+if (!crypto.verify(undefined, data, imported, sig)) throw Error('import');
+if (!crypto.verify(undefined, data, {key:imported}, sig)) throw Error('wrapper');
+try { crypto.createPublicKey('bad'); throw Error('bad key accepted'); }
+catch (e) { if (e.message === 'bad key accepted') throw e; }
+const signed = crypto.createSign('sha256').update(data).sign(privateKey);
+if (!crypto.verify('sha256', data, publicKey, signed)) throw Error('sign');
+console.log(crypto.verify('sha256', data, publicKey, sig));
+console.log(crypto.verify('sha256', Buffer.from('other'), publicKey, sig));
+const {key, signature} = process.argv[2] ? JSON.parse(process.argv[2])
+  : {key:pem, signature:sig.toString('base64')};
+const verifier = crypto.createVerify('SHA256');
+verifier.write(data);
+verifier.end();
+console.log(verifier.verify(key, signature, 'base64'));
+console.log(JSON.stringify({key:pem, signature:sig.toString('base64')}));
+"#,
+    )
+    .unwrap();
+    let mut previous = String::new();
+    for bin in [Some(shojs_bin()), system_node(), Some(shojs_bin())]
+        .into_iter()
+        .flatten()
+    {
+        let output = run_bin(bin, &["ec.cjs", &previous], Some(tmp.path()));
+        assert!(
+            output.status.success(),
+            "{bin}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        previous = text
+            .strip_prefix("true\nfalse\ntrue\n")
+            .expect("valid signatures accepted and changed data rejected")
+            .trim()
+            .to_owned();
+        assert!(previous.contains("BEGIN PUBLIC KEY"));
+    }
+}
+
+#[test]
+fn ab_write_stream_close_waits_for_pending_data_and_can_repeat() {
+    let tmp = TempDir::new("stream_close");
+    let script = tmp.path().join("close.cjs");
+    fs::write(
+        &script,
+        r#"
+const fs = require('node:fs');
+const {promisify} = require('node:util');
+const file = fs.createWriteStream('out');
+file.on('finish', () => console.log('finish'));
+file.on('close', () => console.log('closed'));
+file.write('one');
+file.write('two');
+const close = promisify(file.close).bind(file);
+close().then(() => close()).then(() => {
+  console.log(fs.readFileSync('out','utf8'));
+});
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("finish\nclosed\nonetwo\n"));
+}
+
+#[test]
+fn ab_zlib_stream_can_expand_more_than_one_broker_reply() {
+    use std::io::Write;
+
+    let tmp = TempDir::new("large_zlib");
+    let out = fs::File::create(tmp.path().join("data.gz")).unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+    for _ in 0..1024 {
+        gzip.write_all(&[65; 16384]).unwrap();
+    }
+    gzip.finish().unwrap();
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const z = require('node:zlib');
+const packed = require('node:fs').readFileSync('data.gz');
+const stream = new z.Gunzip();
+const result = stream._processChunk(packed, z.constants.Z_FINISH);
+console.log(result.length, result[0], result[result.length-1]);
+for (const maxOutputLength of [0, '1', 128]) {
+  try {
+    new z.Gunzip({maxOutputLength})._processChunk(packed, z.constants.Z_FINISH);
+  } catch (err) { console.log(err.code); }
+}
+"#,
+    )
+    .unwrap();
+    let expected = concat!(
+        "16777216 65 65\nERR_OUT_OF_RANGE\n",
+        "ERR_INVALID_ARG_TYPE\nERR_BUFFER_TOO_LARGE\n",
+    );
+    assert_ab_file(&script, &[], 0, Some(expected));
+}
+
+#[test]
+fn ab_invalid_url_errors_expose_input_separately() {
+    let tmp = TempDir::new("invalid_url");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+for (const input of ['//example.org', 'https://[bad', 'http://host:abc']) {
+  try { new URL(input) }
+  catch (e) { console.log(e.message, e.code, e.input === input) }
+}
+"#,
+    )
+    .unwrap();
+    let line = "Invalid URL ERR_INVALID_URL true\n";
+    assert_ab_file(&script, &[], 0, Some(&line.repeat(3)));
 }

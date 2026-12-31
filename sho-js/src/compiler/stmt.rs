@@ -20,7 +20,6 @@ use crate::wasm_emit::FuncBody;
 impl<'a> ModuleCompiler<'a> {
     pub(super) fn compile_module_entry(
         &mut self,
-        fn_idx: u32,
         stmts: &[Stmt],
         outer_envs: &[Vec<EnvVarInfo>],
         is_async: bool,
@@ -33,7 +32,6 @@ impl<'a> ModuleCompiler<'a> {
         let has_direct_eval = stmts_have_direct_eval(stmts);
         let mut fc = FuncCompiler::new(
             self,
-            fn_idx,
             FuncCompileFlags {
                 is_strict: true,
                 is_async,

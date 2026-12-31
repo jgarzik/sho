@@ -80,13 +80,9 @@
   const abi = internal.manifest.abi;
   const fsConstants = {
     F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
-    O_RDONLY: abi.FS_OPEN_READ,
-    O_WRONLY: abi.FS_OPEN_WRITE,
-    O_RDWR: abi.FS_OPEN_READ | abi.FS_OPEN_WRITE,
-    O_CREAT: abi.FS_OPEN_CREATE,
-    O_TRUNC: abi.FS_OPEN_TRUNC,
-    O_APPEND: abi.FS_OPEN_APPEND,
-    O_EXCL: abi.FS_OPEN_EXCL,
+    O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
+    O_CREAT: 0o100, O_EXCL: 0o200, O_TRUNC: 0o1000, O_APPEND: 0o2000,
+    O_DIRECTORY: 0o200000, O_NOFOLLOW: 0o400000,
     COPYFILE_EXCL: 1,
   };
 
@@ -408,7 +404,23 @@
   function fchmodSync(fd, mode) {
     b.fsFchmodSync(fd, parseModeArg(mode));
   }
-  function openSync(p, flags = 'r', mode = 0o666) { return b.fsOpenSync(toPathStr(p), flags, mode); }
+  // Node exposes Linux flags, while the filesystem ring uses ABI bits.
+  function openSync(p, flags = 'r', mode = 0o666) {
+    if (typeof flags === 'number') {
+      const access = flags & 3;
+      if (access === 3) throw new RangeError('Invalid file access mode');
+      let bits = access === 1 ? 0 : abi.FS_OPEN_READ;
+      if (access !== 0) bits |= abi.FS_OPEN_WRITE;
+      if (flags & fsConstants.O_CREAT) bits |= abi.FS_OPEN_CREATE;
+      if (flags & fsConstants.O_TRUNC) bits |= abi.FS_OPEN_TRUNC;
+      if (flags & fsConstants.O_APPEND) bits |= abi.FS_OPEN_APPEND;
+      if (flags & fsConstants.O_EXCL) bits |= abi.FS_OPEN_EXCL;
+      if (flags & fsConstants.O_DIRECTORY) bits |= abi.FS_OPEN_DIRECTORY;
+      if (flags & fsConstants.O_NOFOLLOW) bits |= abi.FS_OPEN_NOFOLLOW;
+      flags = bits;
+    }
+    return b.fsOpenSync(toPathStr(p), flags, mode);
+  }
   function closeSync(fd) { b.fsCloseSync(fd); }
   function readSync(fd, buf, offset = 0, len = buf.length, pos = null) { return b.fsReadSync(fd, buf, offset, len, pos); }
   function writeSync(fd, buf, offset = 0, len, pos = null) {
@@ -540,11 +552,20 @@
         cb(err);
       },
     });
+    stream.close = function close(cb) {
+      // Finalization owns the fd until all queued writes have drained.
+      if (this.writableFinished || this.destroyed) {
+        if (typeof cb === 'function') b.nextTick(cb);
+        return;
+      }
+      if (typeof cb === 'function') this.once('close', cb);
+      if (!this.writableEnded) this.end();
+    };
     stream.path = toPathStr(p);
     g.process.nextTick(() => {
       if (stream.destroyed || openState !== 'opening') return;
       try {
-        fd = b.fsOpenSync(stream.path, flags, mode);
+        fd = openSync(stream.path, flags, mode);
         openState = 'open';
         const q = waitOpen.splice(0, waitOpen.length);
         stream.emit('open', fd);
@@ -748,6 +769,10 @@
       });
     },
   };
+  internal.registerBuiltin('constants', () => Object.assign(
+    {}, fsConstants, internal.manifest.osErrno,
+    internal.SIGNAL_TO_NUM
+  ));
   internal.registerBuiltin('fs', () => fsModule);
   internal.registerBuiltin('fs/promises', () => fsPromises);
 });

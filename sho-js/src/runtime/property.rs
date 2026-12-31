@@ -2252,21 +2252,19 @@ impl Runtime {
             existing.is_some_and(|p| p.attrs.configurable())
         };
 
+        let accessor = has_get || has_set;
+        let data = has_value || has_writable;
         if let Some(ex) = existing
             && !ex.attrs.configurable()
+            && (configurable
+                || enumerable != ex.attrs.enumerable()
+                || (accessor && !ex.attrs.is_accessor())
+                || (data && ex.attrs.is_accessor()))
         {
-            if configurable || enumerable != ex.attrs.enumerable() {
-                return Ok(false);
-            }
-            if (has_get || has_set) && !ex.attrs.is_accessor() {
-                return Ok(false);
-            }
-            if (has_value || has_writable) && ex.attrs.is_accessor() {
-                return Ok(false);
-            }
+            return Ok(false);
         }
 
-        if has_get || has_set {
+        if accessor || (!data && existing.is_some_and(|p| p.attrs.is_accessor())) {
             let saved_sp = self.shadow.sp();
             let getter = if has_get {
                 let g = self.get_property_sym(desc, SYM_GET)?;

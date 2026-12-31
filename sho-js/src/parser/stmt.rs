@@ -16,11 +16,33 @@ use super::validate::{
 use super::{ParamList, ParsedFuncBody, Parser, PreParseAccum, make_method_func};
 
 impl<'a> Parser<'a> {
+    fn static_module_source(&mut self) -> CompileResult<String> {
+        let source = self.expect_string_literal()?;
+        if !self.is_contextual("with") {
+            return Ok(source);
+        }
+        self.bump();
+        self.expect(&TokenKind::LBrace)?;
+        if !self.eat(&TokenKind::RBrace) {
+            let name = self.parse_module_export_name()?;
+            self.expect(&TokenKind::Colon)?;
+            let value = self.expect_string_literal()?;
+            // The host currently selects JSON modules by extension. Reject
+            // any attribute that this loader cannot enforce.
+            if name != "type" || value != "json" || !source.ends_with(".json") {
+                return Err(syntax_err("unsupported module import attribute"));
+            }
+            self.eat(&TokenKind::Comma);
+            self.expect(&TokenKind::RBrace)?;
+        }
+        Ok(source)
+    }
+
     pub(super) fn parse_import_decl(&mut self) -> CompileResult<Stmt> {
         self.bump(); // consume `import`
         // Side-effect import: `import "mod";`
         if matches!(self.cur_kind(), TokenKind::Str(_)) {
-            let source = self.expect_string_literal()?;
+            let source = self.static_module_source()?;
             self.eat_semi()?;
             return Ok(Stmt::ImportDecl {
                 specifiers: Vec::new(),
@@ -47,7 +69,7 @@ impl<'a> Parser<'a> {
             )));
         }
         self.bump(); // consume `from`
-        let source = self.expect_string_literal()?;
+        let source = self.static_module_source()?;
         self.eat_semi()?;
         Ok(Stmt::ImportDecl { specifiers, source })
     }
@@ -102,7 +124,7 @@ impl<'a> Parser<'a> {
                 return Err(syntax_err("expected `from` in `export *` declaration"));
             }
             self.bump();
-            let source = self.expect_string_literal()?;
+            let source = self.static_module_source()?;
             self.eat_semi()?;
             return Ok(Stmt::ExportAll { alias, source });
         }
@@ -143,7 +165,7 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::RBrace)?;
             let source = if self.is_contextual("from") {
                 self.bump();
-                Some(self.expect_string_literal()?)
+                Some(self.static_module_source()?)
             } else {
                 None
             };
@@ -1078,16 +1100,13 @@ impl<'a> Parser<'a> {
         let mut is_strict = parent_strict;
         let mut body_has_use_strict = false;
         let mut in_prologue = true;
+        let mut legacy = false;
         let mut err = None;
         while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
-            if in_prologue && matches!(self.cur_kind(), TokenKind::Str(s) if s == "use strict") {
+            if self.strict_directive(&mut in_prologue, &mut legacy) {
                 is_strict = true;
                 body_has_use_strict = true;
                 self.strict = true;
-            } else if in_prologue && matches!(self.cur_kind(), TokenKind::Str(_)) {
-                // Other directive prologue strings keep `in_prologue = true`.
-            } else {
-                in_prologue = false;
             }
             if let Some(acc_ref) = acc.as_deref_mut() {
                 // Parse one statement at a time, harvest captures/private-refs/
@@ -1493,6 +1512,7 @@ impl<'a> Parser<'a> {
                 }
             };
             let fn_name = match &key {
+                _ if is_ctor => name.clone(),
                 PropKey::Ident(s) | PropKey::Private(s) => Some(s.clone()),
                 PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                 _ => None,

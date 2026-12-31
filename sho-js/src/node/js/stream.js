@@ -210,36 +210,41 @@
     }
   }
 
+  function initWritable(stream, opts) {
+    stream.writable = true;
+    stream.writableEnded = false;
+    stream.writableFinished = false;
+    stream.destroyed = false;
+    if (opts) {
+      stream._objectMode = Boolean(opts.objectMode || opts.writableObjectMode);
+      stream._writeImpl = opts.write || null;
+      stream._finalImpl = opts.final || null;
+      stream._destroyImpl = opts.destroy || null;
+      stream._highWaterMark = opts.writableHighWaterMark || opts.highWaterMark || 16384;
+    } else {
+      stream._objectMode = false;
+      stream._writeImpl = null;
+      stream._finalImpl = null;
+      stream._destroyImpl = null;
+      stream._highWaterMark = 16384;
+    }
+    stream._corked = 0;
+    stream._pending = null;
+    stream._pendingHead = 0;
+    stream._writing = false;
+    stream._flushing = false;
+    stream._bufferedBytes = 0;
+    stream._needDrain = false;
+    stream._onWriteDone = null;
+    stream._writeSz = 0;
+    stream._writeCb = null;
+  }
+  internal.initWritable = initWritable;
+
   class Writable extends Stream {
     constructor(opts) {
       super();
-      this.writable = true;
-      this.writableEnded = false;
-      this.writableFinished = false;
-      this.destroyed = false;
-      if (opts) {
-        this._objectMode = Boolean(opts.objectMode || opts.writableObjectMode);
-        this._writeImpl = opts.write || null;
-        this._finalImpl = opts.final || null;
-        this._destroyImpl = opts.destroy || null;
-        this._highWaterMark = opts.writableHighWaterMark || opts.highWaterMark || 16384;
-      } else {
-        this._objectMode = false;
-        this._writeImpl = null;
-        this._finalImpl = null;
-        this._destroyImpl = null;
-        this._highWaterMark = 16384;
-      }
-      this._corked = 0;
-      this._pending = null;
-      this._pendingHead = 0;
-      this._writing = false;
-      this._flushing = false;
-      this._bufferedBytes = 0;
-      this._needDrain = false;
-      this._onWriteDone = null;
-      this._writeSz = 0;
-      this._writeCb = null;
+      initWritable(this, opts);
     }
     _getWriteDone() {
       let fn = this._onWriteDone;
