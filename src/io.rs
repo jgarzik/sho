@@ -211,7 +211,7 @@ pub(crate) fn kill_and_reap_pidfd(pidfd: RawFd) {
 
 /// Executes `openat2(2)` with `how` and returns the fresh `OwnedFd` or positive Linux errno.
 pub(crate) fn openat2_raw(dir_fd: RawFd, path: &CStr, how: &OpenHow) -> Result<OwnedFd, i32> {
-    loop {
+    retry_open(how, || {
         // SAFETY: `path` is NUL-terminated and `how` has exact `struct open_how` layout.
         let fd = unsafe {
             libc::syscall(
@@ -223,16 +223,25 @@ pub(crate) fn openat2_raw(dir_fd: RawFd, path: &CStr, how: &OpenHow) -> Result<O
             )
         };
         if fd < 0 {
-            let err = io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if err == libc::EINTR {
-                continue;
-            }
-            return Err(err);
+            return Err(last_errno());
         }
         // SAFETY: `openat2` returned a valid owned file descriptor.
-        return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    })
+}
+
+fn retry_open<T>(how: &OpenHow, mut open: impl FnMut() -> Result<T, i32>) -> Result<T, i32> {
+    // A concurrent rename can prevent Linux from verifying confinement.
+    // Retry with identical resolution flags, never relax the boundary.
+    let scoped = how.resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+    let blocking = how.flags & libc::O_NONBLOCK as u64 == 0;
+    let mut retries = if scoped && blocking { 3 } else { 0 };
+    loop {
+        match open() {
+            Err(libc::EINTR) => continue,
+            Err(libc::EAGAIN) if retries > 0 => retries -= 1,
+            result => return result,
+        }
     }
 }
 
@@ -1231,6 +1240,30 @@ mod tests {
     use std::fs;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn scoped_open_retries_transient_lookup_races_only() {
+        let mut how = OpenHow::default();
+        for resolve in [RESOLVE_IN_ROOT, RESOLVE_BENEATH] {
+            how.resolve = resolve;
+            let mut results = [Err(libc::EINTR), Err(libc::EAGAIN), Ok(7)].into_iter();
+            assert_eq!(retry_open(&how, || results.next().unwrap()), Ok(7));
+            let mut attempts = 0;
+            let result: Result<(), _> = retry_open(&how, || {
+                attempts += 1;
+                assert!(attempts <= 4);
+                Err(libc::EAGAIN)
+            });
+            assert_eq!(result, Err(libc::EAGAIN));
+            assert_eq!(attempts, 4);
+        }
+        how.flags = libc::O_NONBLOCK as u64;
+        let mut results = [Err(libc::EAGAIN), Ok(7)].into_iter();
+        assert_eq!(
+            retry_open(&how, || results.next().unwrap()),
+            Err(libc::EAGAIN)
+        );
+    }
 
     #[test]
     fn openat2_resolve_beneath_blocks_dotdot_absolute_and_symlink_escapes() {
