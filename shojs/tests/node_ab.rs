@@ -3659,3 +3659,26 @@ req.destroy(Error('again'));
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("socket reason\ntrue true\n"));
 }
+
+#[test]
+fn ab_spawn_schedules_events_when_global_process_is_replaced() {
+    let tmp = TempDir::new("spawn_tick");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const {spawn} = require('node:child_process');
+const original = process;
+try {
+  globalThis.process = {env: original.env, cwd: original.cwd};
+  const child = spawn('/bin/true', [], {stdio:'ignore'});
+  child.on('spawn', () => console.log('spawn'));
+  child.on('close', code => console.log('close', code));
+} finally {
+  globalThis.process = original;
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("spawn\nclose 0\n"));
+}

@@ -224,7 +224,7 @@
       const envArr = encodeEnvArray(opts.env !== undefined ? opts.env : g.process.env);
       info = b.procSpawn(prog, argv, envArr, opts.cwd || null, stdioModes[0], stdioModes[1], stdioModes[2], false);
     } catch (err) {
-      g.process.nextTick(() => child.emit('error', err));
+      b.nextTick(() => child.emit('error', err));
       return child;
     }
 
@@ -279,7 +279,7 @@
       if (child.stderr && child.stderr._setRef) child.stderr._setRef(false);
       return child;
     };
-    g.process.nextTick(() => child.emit('spawn'));
+    b.nextTick(() => child.emit('spawn'));
     return child;
   }
 
@@ -431,7 +431,7 @@
         true,
       );
     } catch (err) {
-      g.process.nextTick(() => child.emit('error', err));
+      b.nextTick(() => child.emit('error', err));
       return child;
     }
 
@@ -505,10 +505,10 @@
       const onAbort = () => {
         if (!exited) child.kill();
       };
-      if (opts.signal.aborted) g.process.nextTick(onAbort);
+      if (opts.signal.aborted) b.nextTick(onAbort);
       else opts.signal.addEventListener('abort', onAbort, { once: true });
     }
-    g.process.nextTick(() => child.emit('spawn'));
+    b.nextTick(() => child.emit('spawn'));
     return child;
   }
 
