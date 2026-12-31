@@ -1288,7 +1288,19 @@
       else cb();
     }
     abort() { if (this.socket) this.socket.destroy(); }
-    destroy(err) { if (this.socket) this.socket.destroy(); return super.destroy(err); }
+    destroy(err) {
+      if (this.destroyed) return this;
+      const socket = this.socket;
+      if (socket && !socket._httpDispatched) {
+        // External sockets forward their own error and close events.
+        this.destroyed = true;
+        this.writable = false;
+        socket.destroy(err);
+        return this;
+      }
+      if (socket && socket._httpActive === this) this._completeSocket(false);
+      return super.destroy(err);
+    }
   }
 
   function makeClientRequest(urlOrOpts, optsOrCb, cbArg, defaultHttps) {

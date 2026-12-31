@@ -3638,3 +3638,24 @@ console.log(inspect(['first','second'], {breakLength:10}));
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_http_external_socket_receives_destroy_reason_once() {
+    let tmp = TempDir::new("request_destroy");
+    let script = tmp.path().join("request.cjs");
+    fs::write(
+        &script,
+        r#"
+const http = require('node:http');
+const req = Object.create(http.ClientRequest.prototype);
+http.OutgoingMessage.call(req);
+req.on('error', e => console.log('error', e.message));
+req.on('close', () => console.log('close'));
+req.socket = {destroy(e) { console.log('socket', e?.message); }};
+console.log(req.destroy(Error('reason')) === req, req.destroyed);
+req.destroy(Error('again'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("socket reason\ntrue true\n"));
+}
