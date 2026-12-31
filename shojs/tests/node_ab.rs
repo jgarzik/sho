@@ -2484,3 +2484,40 @@ try {
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("true 11\n"));
 }
+
+#[test]
+fn ab_package_symlinks_share_identity_and_sync_rejects_async_graphs() {
+    let tmp = TempDir::new("package-link");
+    let root = tmp.path();
+    let modules = root.join("node_modules");
+    let package = modules.join("original");
+    fs::create_dir_all(&package).unwrap();
+    std::os::unix::fs::symlink(&package, modules.join("alias")).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"exports":{
+          ".":"./entry.cjs",
+          "./async":{"module-sync":"./async.mjs","default":"./entry.cjs"}
+        }}"#,
+    )
+    .unwrap();
+    fs::write(package.join("entry.cjs"), "module.exports = {}").unwrap();
+    fs::write(package.join("async.mjs"), "export default await 13").unwrap();
+    let script = root.join("main.cjs");
+    fs::write(
+        &script,
+        r#"
+const first = require('original');
+console.log(first === require('alias'));
+console.log(require.resolve('original') === require.resolve('alias'));
+try { require('alias/async'); } catch (e) { console.log(e.code); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\ntrue\nERR_REQUIRE_ASYNC_MODULE\n"),
+    );
+}
