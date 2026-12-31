@@ -2317,3 +2317,48 @@ main().catch((err) => { console.error(err); process.exit(1); });
         r#"{"parentExecArgvHasDenyNet":true,"m1":{"preloaded":"yes","netDenied":true,"hasDenyNet":true},"m2":{"preloaded":null,"netDenied":true,"hasDenyNet":true}}"#
     );
 }
+
+#[test]
+fn ab_package_self_reference_and_sync_conditions() {
+    let tmp = TempDir::new("package-self");
+    let root = tmp.path();
+    let nested = root.join("src");
+    let other = root.join("node_modules/@demo/app");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("index.js"), "module.exports = 'other'").unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"@demo/app","exports":{
+          ".":{"module-sync":"./sync.mjs","default":"./fallback.cjs"},
+          "./feature":{"require":"./c.cjs","import":"./i.mjs"}
+        }}"#,
+    )
+    .unwrap();
+    for (file, body) in [
+        ("sync.mjs", "export const value = 'sync'"),
+        ("fallback.cjs", "exports.value = 'fallback'"),
+        ("c.cjs", "module.exports = 'cjs'"),
+        ("i.mjs", "export default 'esm'"),
+    ] {
+        fs::write(root.join(file), body).unwrap();
+    }
+    let script = nested.join("main.mjs");
+    fs::write(
+        &script,
+        r#"
+import { createRequire } from 'node:module';
+import { value } from '@demo/app';
+import feature from '@demo/app/feature';
+const require = createRequire(import.meta.url);
+console.log(value, require('@demo/app').value, feature,
+            require('@demo/app/feature'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("sync sync esm cjs\n"));
+
+    fs::write(nested.join("package.json"), "{}").unwrap();
+    fs::write(&script, "import x from '@demo/app'; console.log(x)").unwrap();
+    assert_ab_file(&script, &[], 0, Some("other\n"));
+}

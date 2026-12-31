@@ -240,6 +240,7 @@ fn try_directory(rt: &mut Runtime, dir: &str, conds: &[String], is_esm: bool) ->
 fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
     let mut c = Vec::with_capacity(6);
     c.push("node".to_owned());
+    c.push("module-sync".to_owned());
     c.push(if is_esm {
         "import".to_owned()
     } else {
@@ -258,25 +259,27 @@ fn build_conditions(rt: &Runtime, is_esm: bool) -> Vec<String> {
 
 /// Checks whether the nearest ancestor `package.json` sets top-level `"type": "module"`.
 pub fn nearest_package_is_esm(rt: &Runtime, file_path: &str) -> bool {
-    let mut dir = dirname_posix(file_path).to_owned();
+    package_scope(rt, dirname_posix(file_path))
+        .and_then(|(_, text)| extract_json_string_field(&text, "type"))
+        .is_some_and(|ty| ty == "module")
+}
+
+// A dependency without a manifest cannot inherit its consumer's package.
+fn package_scope<'a>(rt: &Runtime, mut dir: &'a str) -> Option<(&'a str, String)> {
     for _ in 0..64 {
-        let pkg_path = if dir == "/" {
-            "/package.json".to_owned()
-        } else {
-            format!("{dir}/package.json")
-        };
-        if let Some(text) = read_text_file(rt, &pkg_path) {
-            if let Some(ty) = extract_json_string_field(&text, "type") {
-                return ty == "module";
-            }
-            return false;
+        if dir.ends_with("/node_modules") || dir == "node_modules" {
+            break;
+        }
+        let path = format!("{}/package.json", dir.trim_end_matches('/'));
+        if let Some(text) = read_text_file(rt, &path) {
+            return Some((dir, text));
         }
         if dir == "/" || dir == "." {
             break;
         }
-        dir = dirname_posix(&dir).to_owned();
+        dir = dirname_posix(dir);
     }
-    false
+    None
 }
 
 /// Depth-aware extraction of a top-level string property from `package.json`
@@ -403,6 +406,30 @@ enum PkgTarget {
     Main(String),
     /// Neither `"exports"` nor `"main"` matched.
     None,
+}
+
+fn not_exported(dir: &str, subpath: &str) -> ResolveError {
+    ResolveError {
+        code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
+        message: format!("Package subpath '{subpath}' not exported by {dir}/package.json"),
+    }
+}
+
+fn resolve_mapped_file(rt: &Runtime, dir: &str, target: &str) -> Result<String, ResolveError> {
+    let joined = normalize_posix_path(&format!("{dir}/{target}"));
+    if !target.starts_with("./") || !is_within_dir(dir, &joined) {
+        return Err(ResolveError {
+            code: "ERR_INVALID_PACKAGE_TARGET",
+            message: format!("Invalid package target '{target}'"),
+        });
+    }
+    if !path_is_file(rt, &joined) {
+        return Err(ResolveError {
+            code: "MODULE_NOT_FOUND",
+            message: format!("Cannot find module '{joined}'"),
+        });
+    }
+    Ok(canonicalize_resolved(rt, joined))
 }
 
 /// Resolves a package `exports` / `main` entry inside `pkg_dir` for `subpath`.
@@ -784,8 +811,20 @@ fn resolve_module_inner(
         });
     }
 
-    // 3. Bare package specifier -> walk ancestor `node_modules`.
+    // A self-reference has priority only when the scope defines exports.
     let (pkg_name, subpath) = split_package_specifier(&spec);
+    if let Some((dir, text)) = package_scope(rt, &base_dir)
+        && extract_json_string_field(&text, "name").as_deref() == Some(pkg_name)
+    {
+        match resolve_pkg_json_target(rt, &text, &subpath, &conds, true) {
+            PkgTarget::ExportsMatch(target) => {
+                return resolve_mapped_file(rt, dir, &target);
+            }
+            PkgTarget::NotExported => return Err(not_exported(dir, &subpath)),
+            _ => {}
+        }
+    }
+
     let mut cur = base_dir;
     for _ in 0..64 {
         let pkg_dir = if cur == "/" {
