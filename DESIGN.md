@@ -423,6 +423,12 @@ sharing wire contracts from a single source of truth:
     test_runner}.rs`, `sandbox.rs`, `code_cache.rs` (HMAC-SHA256 disk cache),
     `tls_provider.rs`, and inline `service/` (`HostServiceBroker` over
     `OP_IPC_CALL`).
+  - Resolves package maps with runtime-local conditions. The fallible
+    `try_resolve_module` hook propagates Node errors during linking and
+    rejects dynamic imports. Other hosts can use `on_resolve_module`.
+    Each CommonJS `require` checks remembered paths against `require.cache`.
+    Explicit resolution rechecks the file. ES imports reuse a resolved path
+    only while its module record exists.
   - Auto-detects Component Model, Core WASI 0.1, plain Core `.wasm`, CJS, ESM
     (including Node 23+ automatic top-level ESM syntax detection for `.js`/
     `.ts`), and erasable TypeScript (`.ts`/`.mts`/`.cts`, opt-out via

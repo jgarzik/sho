@@ -1,57 +1,27 @@
 # Roadmap
 
-Remaining work in dependency and priority order, nearest first. Each milestone
-builds on the previous one and keeps `cargo test --workspace` green. Current
-architecture lives in [DESIGN.md](../DESIGN.md).
+Keep `cargo test --workspace` green at each milestone. See
+[DESIGN.md](../DESIGN.md) for the current architecture.
 
-## 1. Product packaging (`shoken`, `shomado`, `shojs`) and Windows I/O
+## 1. Node.js package compatibility and throughput
 
-Formalize the multi-product catalog and native OS backends:
+- Compare real npm workloads with Node.js, starting with dual-mode packages.
+  Cover package maps, module identity, cache invalidation and loader errors.
+  Expand to application dependency trees and server workloads.
+- Target a steady-state geometric mean of at least 0.90x Node throughput.
+  Report individual ratios and measure startup separately. Use
+  [the package benchmarks](benchmark.md#npm-package-workloads) to select
+  the next bottleneck.
+- Test Node loader behavior during synchronous main-module evaluation,
+  including transient filesystem metadata and module eviction.
 
-- **Native Windows async I/O backend:** Add a native Windows `IOCP + RIO`
-  proactor backend for `shoken` (`>= x86-64-v3`) without lowest-common-
-  denominator portability wrappers.
-- **Packaging and schemas:** Publish versioned `shoken` engine releases, a
-  versioned `shomado` `.wasm` module catalog with `interfaces/` schemas, and
-  `shojs` distribution builds while keeping `shoken::aot` build-time embedding
-  seamless.
+## 2. Browser compatibility
 
-## 2. Two-tier OS-process isolation and hardening (Completed on Linux 6.6+)
-
-Completed end-to-end across `shoken`, `sho-js`, and `websho` (see
-[doc/sandbox.md](sandbox.md)):
-
-- **Cross-process transport & shared RX code:** `ChannelTransport::OsProcess`
-  (`shoken::OsProcessChannel`) provides `SIGBUS`-proof sealed `memfd` SPSC
-  rings (`F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`) with `eventfd` doorbells
-  integrated into worker `io_uring` (`IORING_OP_POLL_ADD`), `CompletionRing`,
-  and `NativeRing`, plus `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`) descriptor passing.
-  `SharedCodeMemfd` (`F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`)
-  enables zero-copy cross-process RX page sharing through `CodeCache`,
-  alongside PIC-eligible `sho-js` Tier-2 `jit_ssa` caching (`CACHE_TIER_JS_SSA`).
-- **Linux confinement:** `shoken::sandbox` provides `PR_SET_DUMPABLE(0)`,
-  safe `rlimit` caps, opportunistic (or `--strict-sandbox` mandatory)
-  `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS | CLONE_NEWIPC` namespaces, and
-  optional parent-delegated cgroup v2 (`memory.max`, `pids.max`). `websho`
-  runs every per-site renderer over sealed `memfd` rings, broker-owned
-  read-only `SharedCodeMemfd` sharing, `shoken::sandbox`, and tightened
-  `seccomp-bpf` (`fcntl` restricted strictly to `F_GET_SEALS`).
-- **Native-code verification:** Always-on fail-closed pure-Rust x86-64-v3
-  structural verifier (`shoken::verify`) runs before `mprotect(RX)` on all
-  `shoken` WASM code (T1 baseline JIT, Cranelift T2/OSR, cached PIC,
-  `SharedCodeMemfd`, and build-time AOT), enforcing x86-64-v3 opcode allowlists,
-  CFG/jump-table/metadata bounds, and T1 pinned-register/SFI write invariants.
-
-## 3. Expanding `websho` and `shomado` browser modules
-
-The Browser MVP foundation (`sho-js --features browser` Web IDL DOM/Events/
-CSS/CSSOM View geometry/MutationObserver/DOMParser/live `<script>` +
-`document.write()` passing 100% of upstream `html5lib-tests` `scripted_*.dat`,
-plus the `seccomp-bpf`-sandboxed `websho` CLI with `--screenshot`, isolated
-host compositor, and WebSocket + Protobuf v1 server under
-`interfaces/websho/v1/browser.proto`) is in place. Remaining browser
-milestones:
-
+- Pin a Web Platform Tests baseline for `websho`. Start with UTF-8 encoding
+  and streaming decoding, URL handling and Fetch. Share conformance cases
+  with `shojs` where the host contracts agree.
+- Prioritize rendering and API work by reproducible failures. Add reftests
+  alongside the existing document, screenshot and sandbox suites.
 - **Layout and text coverage:** Bidirectional text and complex-script shaping,
   `@font-face`, `@import`, counters, multi-column layout, subgrid, and
   percentage heights in table cells.
@@ -59,13 +29,13 @@ milestones:
   IndexedDB, HTTP cache, `wasm/streams`, and same-origin multi-realm
   shared-heap support (`iframe` navigation and `postMessage`).
 - **Site-per-process & permissions:** Connect `websho` browsing contexts to
-  Tier-2 OS process isolation (milestone 2) with origin-bound permissions and
+  OS process isolation with origin-bound permissions and
   extended Protobuf control RPCs (network interception, tracing, emulation).
 - **Media and WPT:** Audio and video, SVG and canvas drawing on `wasm/raster`,
   and continuous testing against Web Platform Tests (WPT), including reftests
   now that pages can be rendered.
 
-## 4. `sho-js` and `shoken` x86-64-v3 performance and kernel tuning
+## 3. `sho-js` and `shoken` x86-64-v3 performance and kernel tuning
 
 Measured x86-64-v3 engine and Linux `io_uring` kernel optimizations prioritized
 by P-core and E-core A/B impact (always keeping strict single-mapping W^X and
@@ -92,7 +62,7 @@ were explicitly rejected on security and latency grounds):
 - **T1 baseline emitter & indirect calls:** Add an XMM register class for
   `f32`/`f64` (eliminating GPR round-trips, inlining `min`/`max`, RIP-relative
   float constants), track known-zero upper 32 bits to elide `mov r32, r32`
-  before memory accesses (gated by debug SFI traps and Milestone 2's native
+  before memory accesses (gated by debug SFI traps and the native
   code verifier), shorten `call_indirect` (same-instance context-restore
   elision, callee-side type check, 64 B dispatch entry), and adopt BMI2
   (`shlx`/`shrx`/`sarx`/`rorx`), `andn`, SIB `lea`, and VEX 3-operand SIMD.
@@ -114,3 +84,15 @@ were explicitly rejected on security and latency grounds):
   decode/validate/emit for T1, PGO + HFSort AOT function layout with 2 MiB
   huge-page hot AOT text, and hardware LBR (`perf_event_open`) speculative
   `call_indirect` devirtualization for Tier-2.
+
+## 4. Product packaging (`shoken`, `shomado`, `shojs`) and Windows I/O
+
+Formalize the multi-product catalog and native OS backends:
+
+- **Native Windows async I/O backend:** Add a native Windows `IOCP + RIO`
+  proactor backend for `shoken` (`>= x86-64-v3`) without lowest-common-
+  denominator portability wrappers.
+- **Packaging and schemas:** Publish versioned `shoken` engine releases, a
+  versioned `shomado` `.wasm` module catalog with `interfaces/` schemas, and
+  `shojs` distribution builds while keeping `shoken::aot` build-time embedding
+  seamless.

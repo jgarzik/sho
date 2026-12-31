@@ -454,3 +454,54 @@ Rejected / reverted A/B design choices during this wave:
 - **Caching tiny Tier-1 scripts in `DiskCodeCache`:** Gated Tier-1 disk cache
   to `>= 1024` CLIF ops so cold CLI scripts avoid filesystem I/O (`1.31 ms`
   cold startup preserved) while built-in Node bundles speed up `10x–11.4x`.
+
+## npm package workloads
+
+Build with `nice cargo build --release --locked -p shojs`. Run
+`python3 scripts/bench_packages.py --cpu 2` on an available P-core and
+repeat on an E-core. The harness installs lockfile-pinned packages in a
+temporary directory via `npm ci --ignore-scripts`. Use `npm_config_offline=true`
+with a warm npm cache. Set `--shojs` to compare a saved binary.
+
+Each case alternates Node and shojs across seven paired runs. Startup times
+include process creation, loading both module formats and verifying results.
+The steady cases warm up for one batch and time an equal batch in process.
+The harness compares checksums and reports median milliseconds, median
+absolute deviation (MAD) and Node time divided by shojs time. The throughput
+target is a geometric mean of 0.90x across the five steady cases.
+
+The hypothesis is that repeated resolution dominates loaded module access.
+With 1,000 warmup and 1,000 measured calls, use
+`strace -f -c shojs workload.mjs require 1000` in the installed fixture to
+check whether metadata lookups scale with calls. The library cases exercise
+string matching and brace expansion independently of loader throughput.
+
+On a Core Ultra 9 285K with Node 26.15.1 and a release build, the baseline
+at `03e2922` measured 0.107x on CPU 2 and 0.154x on CPU 12. The table shows
+medians in milliseconds with path caching. Each time includes its MAD in
+parentheses. Startup stands alone.
+
+| CPU | Case | Node | shojs | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| 2 | Startup | 25.63 (0.38) | 23.86 (1.06) | 1.074x |
+| 2 | Resolve | 55.35 (0.87) | 5.77 (0.03) | 9.598x |
+| 2 | Require | 0.428 (0.010) | 2.530 (0.045) | 0.169x |
+| 2 | Import | 8.74 (0.13) | 1.69 (0.01) | 5.169x |
+| 2 | Balanced match | 2.37 (0.19) | 13.75 (0.06) | 0.172x |
+| 2 | Brace expansion | 4.63 (0.58) | 25.40 (0.54) | 0.182x |
+| 2 | Steady geometric mean | | | 0.766x |
+| 12 | Startup | 30.42 (1.35) | 25.95 (0.35) | 1.172x |
+| 12 | Resolve | 83.24 (2.43) | 9.44 (0.28) | 8.822x |
+| 12 | Require | 0.887 (0.250) | 3.710 (0.034) | 0.239x |
+| 12 | Import | 14.57 (0.06) | 2.37 (0.02) | 6.158x |
+| 12 | Balanced match | 3.06 (0.27) | 17.04 (0.15) | 0.179x |
+| 12 | Brace expansion | 3.89 (0.09) | 34.09 (0.63) | 0.114x |
+| 12 | Steady geometric mean | | | 0.767x |
+
+The trace dropped from 14,122 to 87 `readlink` calls and from 2,046 to
+38 `statx` calls with path caching. On CPU 2, 20,000 cached requires took
+182.13 ms initially, 3.66 ms with path reuse and 2.53 ms with the small
+repeated-request branch. Node timings vary on short batches, particularly
+on CPU 12. Repeat with `--scale 5` before attributing small changes to code.
+Both cores remain below target. Profile string and array operations inside
+the two libraries next.

@@ -2,12 +2,12 @@
 
 import argparse
 import os
-from pathlib import Path
 import shutil
 import statistics
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,10 +38,11 @@ def compare(folder, binaries, runs, scale):
     for case, count in CASES.items():
         samples = {binary: [] for binary in binaries}
         expected = None
+        iterations = max(1, int(count * scale))
         for index in range(runs):
-            for binary in binaries[::1 if index % 2 == 0 else -1]:
-                result, elapsed = sample(binary, folder, case,
-                                         max(1, int(count * scale)))
+            order = binaries if index % 2 == 0 else reversed(binaries)
+            for binary in order:
+                result, elapsed = sample(binary, folder, case, iterations)
                 if expected is None:
                     expected = result
                 if result != expected:
@@ -67,11 +68,15 @@ def main():
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
     parser.add_argument("--shojs", default=ROOT / "target/release/shojs")
     args = parser.parse_args()
+    if args.runs < 1 or args.scale <= 0:
+        parser.error("runs and scale must be positive")
     os.sched_setaffinity(0, {args.cpu})
     print("cpu", args.cpu, subprocess.check_output(["node", "-v"], text=True))
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp) / "packages"
-        shutil.copytree(ROOT / "scripts/packages", folder)
+        folder.mkdir()
+        for name in ("package.json", "package-lock.json", "workload.mjs"):
+            shutil.copyfile(ROOT / "scripts/packages" / name, folder / name)
         subprocess.run(["npm", "ci", "--ignore-scripts", "--prefer-offline",
                         "--no-audit", "--no-fund"], cwd=folder, check=True)
         compare(folder, ["node", str(Path(args.shojs).resolve())],
