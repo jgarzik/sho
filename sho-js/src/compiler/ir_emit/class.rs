@@ -367,7 +367,6 @@ impl<'a> ModuleCompiler<'a> {
 
         let mut fc = FuncCompiler::new(
             self,
-            fn_idx,
             FuncCompileFlags {
                 is_strict: true,
                 has_direct_eval,

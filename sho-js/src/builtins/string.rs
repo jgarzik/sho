@@ -42,6 +42,7 @@ pub(super) fn install_string_builtins(rt: &mut Runtime, global: GcRef) {
             StringFn::ProtoCodePointAt,
             StringFn::ProtoConcat,
             StringFn::ProtoSlice,
+            StringFn::ProtoSubstr,
             StringFn::ProtoSubstring,
             StringFn::ProtoIndexOf,
             StringFn::ProtoLastIndexOf,
@@ -254,7 +255,7 @@ pub(super) fn call_string_native(
                 None => JsValue::UNDEFINED,
             })
         }
-        StringFn::ProtoSlice => {
+        StringFn::ProtoSlice | StringFn::ProtoSubstr => {
             let s_val = coerce_to_string_val(rt, this_arg)?;
             rt.root_push(s_val)?;
             let s_ref = s_val.as_string_ref().unwrap();
@@ -270,7 +271,11 @@ pub(super) fn call_string_native(
                 to_integer_or_infinity(rt.to_number(arg(1))?) as isize
             };
             let a = normalize_idx(start, len);
-            let b = normalize_idx(end, len);
+            let b = if matches!(func, StringFn::ProtoSubstr) {
+                a.saturating_add(end.max(0) as usize).min(len as usize)
+            } else {
+                normalize_idx(end, len)
+            };
             let slice_str = rt.heap.get_string(s_ref).slice_u16(a, b);
             Ok(rt.alloc_string(slice_str))
         }

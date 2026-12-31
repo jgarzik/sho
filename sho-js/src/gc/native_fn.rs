@@ -197,6 +197,7 @@ define_builtin_enum! {
         ProtoCodePointAt => ("codePointAt", 1, false),
         ProtoConcat => ("concat", 1, false),
         ProtoSlice => ("slice", 2, false),
+        ProtoSubstr => ("substr", 2, false),
         ProtoSubstring => ("substring", 2, false),
         ProtoIndexOf => ("indexOf", 1, false),
         ProtoLastIndexOf => ("lastIndexOf", 1, false),

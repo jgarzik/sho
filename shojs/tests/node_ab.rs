@@ -2521,3 +2521,64 @@ try { require('alias/async'); } catch (e) { console.log(e.code); }
         Some("true\ntrue\nERR_REQUIRE_ASYNC_MODULE\n"),
     );
 }
+
+#[test]
+fn ab_named_function_expressions_keep_the_original_closure() {
+    let tmp = TempDir::new("self");
+    let script = tmp.path().join("self.cjs");
+    fs::write(
+        &script,
+        r#"
+function make(x) {
+  return function named(n) {
+    return n ? named(n - 1) : [named, named.options + x];
+  };
+}
+const a = make(3), b = make(8);
+a.options = 5;
+b.options = 7;
+console.log(a(1)[0] === a, b(1)[0] === b, a(0)[1], b(0)[1]);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true 8 15\n"));
+}
+
+#[test]
+fn ab_legacy_string_escapes_follow_strictness() {
+    let tmp = TempDir::new("escapes");
+    let script = tmp.path().join("test.cjs");
+    fs::write(
+        &script,
+        r#"
+console.log('\033'.charCodeAt(0), '\400', '\378'.charCodeAt(0), '\8\9');
+for (const src of ['"\\123"; "use strict";','"use strict"; return "\\123" + 1;',
+                   '"use strict"; "\\033"', '"use strict"; "\\9"', '`\\123`']) {
+  try { Function(src); } catch(e) { console.log(e.name); }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("27  0 31 89\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\nSyntaxError\n"),
+    );
+}
+
+#[test]
+fn ab_substr_uses_utf16_start_and_length() {
+    let tmp = TempDir::new("substr");
+    let script = tmp.path().join("test.cjs");
+    fs::write(
+        &script,
+        r#"
+console.log('v20.1'.substr(0,4), 'ab😀c'.substr(-3,2),
+  'xyz'.substr(-Infinity,1), 'abc'.substr(1,Infinity));
+console.log('x'.substr(0,-1).length, 'hi'.substr(1));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("v20. 😀 x bc\n0 i\n"));
+}

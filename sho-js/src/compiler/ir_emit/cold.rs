@@ -484,6 +484,12 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
 
     pub(super) fn emit_ir_function(&mut self, func: &FuncNode, want: ValRepr) -> CompileResult<()> {
         self.with_dst_slot(want, |this, dst_slot| {
+            // Give each named expression its own immutable self binding.
+            // Its identity and properties must survive recursive calls.
+            let name = func.name.as_ref().filter(|_| !func.is_method);
+            if let Some(name) = name {
+                this.push_scope(vec![(name.clone(), true)]);
+            }
             let env_snap = this.all_envs_snapshot();
             let direct_snap = this.all_direct_fns_snapshot();
             let child = this.mc.compile_nested_function_full(
@@ -504,6 +510,10 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             this.emit_closure_env_for(child);
             this.emit_abs_slot(dst_slot);
             this.body.call(f_mk);
+            if let Some(name) = name {
+                this.emit_var_init(name, dst_slot)?;
+                this.pop_scope();
+            }
             Ok(())
         })
     }

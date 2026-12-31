@@ -1078,16 +1078,13 @@ impl<'a> Parser<'a> {
         let mut is_strict = parent_strict;
         let mut body_has_use_strict = false;
         let mut in_prologue = true;
+        let mut legacy = false;
         let mut err = None;
         while !matches!(self.cur_kind(), TokenKind::RBrace | TokenKind::Eof) {
-            if in_prologue && matches!(self.cur_kind(), TokenKind::Str(s) if s == "use strict") {
+            if self.strict_directive(&mut in_prologue, &mut legacy) {
                 is_strict = true;
                 body_has_use_strict = true;
                 self.strict = true;
-            } else if in_prologue && matches!(self.cur_kind(), TokenKind::Str(_)) {
-                // Other directive prologue strings keep `in_prologue = true`.
-            } else {
-                in_prologue = false;
             }
             if let Some(acc_ref) = acc.as_deref_mut() {
                 // Parse one statement at a time, harvest captures/private-refs/
