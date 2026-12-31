@@ -103,7 +103,60 @@
       this.asymmetricKeyType = asymmetricKeyType;
       this._raw = Buffer.from(rawBytes);
     }
-    export() { return Buffer.from(this._raw); }
+    export(options) {
+      if (this.asymmetricKeyType !== 'ec') return Buffer.from(this._raw);
+      const pub = this.type === 'public';
+      if (options?.type !== (pub ? 'spki' : 'pkcs8') || options.cipher) {
+        throw new Error('Unsupported EC key export');
+      }
+      if (options.format === 'der') return Buffer.from(this._raw);
+      if (options.format !== 'pem') throw new Error('Unsupported EC key format');
+      const label = pub ? 'PUBLIC KEY' : 'PRIVATE KEY';
+      const lines = this._raw.toString('base64').match(/.{1,64}/g);
+      return '-----BEGIN ' + label + '-----\n' + lines.join('\n') +
+        '\n-----END ' + label + '-----\n';
+    }
+  }
+
+  function checkEcDigest(algorithm) {
+    if (algorithm != null && String(algorithm).toLowerCase() !== 'sha256') {
+      throw new Error('Only P-256 with SHA256 is supported');
+    }
+  }
+
+  function signatureStream(algorithm, signing) {
+    checkEcDigest(algorithm);
+    const { Writable } = internal.loadBuiltin('stream');
+    let chunks = [];
+    const stream = new Writable({
+      write(chunk, encoding, done) {
+        this.update(chunk, encoding);
+        done();
+      },
+    });
+    function finish() {
+      if (!chunks) throw new Error('Signature already finalized');
+      const data = Buffer.concat(chunks);
+      chunks = null;
+      return data;
+    }
+    stream.update = function(data, encoding) {
+      if (!chunks) throw new Error('Signature already finalized');
+      chunks.push(toBufCopy(data, encoding));
+      return this;
+    };
+    if (signing) {
+      stream.sign = function(key, encoding) {
+        const sig = cryptoModule.sign(algorithm, finish(), key);
+        return encoding ? sig.toString(encoding) : sig;
+      };
+    } else {
+      stream.verify = function(key, signature, encoding) {
+        const sig = toBufCopy(signature, encoding);
+        return cryptoModule.verify(algorithm, finish(), key, sig);
+      };
+    }
+    return stream;
   }
 
   const cryptoModule = {
@@ -190,8 +243,18 @@
         try { cb(null, cryptoModule.scryptSync(pass, salt, keylen, opts)); } catch (e) { cb(e); }
       });
     },
-    generateKeyPairSync(type) {
-      const kind = type === 'ed25519' ? 0 : type === 'x25519' ? 1 : -1;
+    createSign: alg => signatureStream(alg, true),
+    createVerify: alg => signatureStream(alg, false),
+    createPublicKey(input) {
+      const bytes = input?.format === 'der' && input.type === 'spki'
+        ? input.key : input;
+      const imported = b.cryptoKeygen(3, toBuf(bytes));
+      return new KeyObject('public', 'ec', imported.publicKey);
+    },
+    generateKeyPairSync(type, options) {
+      const ec = type === 'ec' &&
+        ['P-256', 'prime256v1'].includes(options?.namedCurve);
+      const kind = type === 'ed25519' ? 0 : type === 'x25519' ? 1 : ec ? 2 : -1;
       if (kind === -1) throw new Error(`Unsupported key pair type: ${type}`);
       const kp = b.cryptoKeygen(kind);
       return {
@@ -199,11 +262,27 @@
         privateKey: new KeyObject('private', type, kp.privateKey),
       };
     },
-    sign(_alg, data, key) {
+    sign(algorithm, data, key) {
+      if (key instanceof KeyObject && key.asymmetricKeyType === 'ec') {
+        checkEcDigest(algorithm);
+        return Buffer.from(b.cryptoSign(2, key._raw, toBuf(data)));
+      }
       const priv = key instanceof KeyObject ? key._raw : toBuf(key);
       return Buffer.from(b.cryptoSign(0, priv, toBuf(data)));
     },
-    verify(_alg, data, key, sig) {
+    verify(algorithm, data, key, sig) {
+      if (key?.key instanceof KeyObject) {
+        if (key.dsaEncoding && key.dsaEncoding !== 'der') {
+          throw new Error('Unsupported signature encoding');
+        }
+        key = key.key;
+      }
+      if (typeof key === 'string' ||
+          (key instanceof KeyObject && key.asymmetricKeyType === 'ec')) {
+        checkEcDigest(algorithm);
+        const spki = typeof key === 'string' ? Buffer.from(key) : key._raw;
+        return b.cryptoVerify(2, spki, toBuf(data), toBuf(sig));
+      }
       const pub = key instanceof KeyObject ? key._raw : toBuf(key);
       return b.cryptoVerify(0, pub, toBuf(data), toBuf(sig));
     },

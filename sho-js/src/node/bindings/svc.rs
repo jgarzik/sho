@@ -378,8 +378,12 @@ pub(super) fn b_crypto_keygen(
     args: &[JsValue],
     _: bool,
 ) -> JsResult<JsValue> {
-    let kind = arg_u32(rt, args, 0, 0)? as u8; // 0=ed25519, 1=x25519
-    let out = call_svc(rt, SVC_CRYPTO_KEYGEN, &[kind])?;
+    let kind = arg_u32(rt, args, 0, 0)? as u8;
+    let mut request = vec![kind];
+    if let Some(bytes) = args.get(1) {
+        request.extend_from_slice(&extract_bytes(rt, *bytes)?);
+    }
+    let out = call_svc(rt, SVC_CRYPTO_KEYGEN, &request)?;
     let mut rd = WireReader::new(&out);
     let priv_bytes = rd
         .read_len32_bytes()

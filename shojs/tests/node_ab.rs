@@ -3701,3 +3701,57 @@ console.log(String(run));
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_ec_registry_signatures_interoperate_with_node() {
+    let tmp = TempDir::new("ec_signatures");
+    let script = tmp.path().join("ec.cjs");
+    fs::write(
+        &script,
+        r#"
+const crypto = require('node:crypto');
+const {publicKey, privateKey} = crypto.generateKeyPairSync('ec', {
+  namedCurve: 'P-256',
+});
+const data = Buffer.from('pkg@1.0.0:sha512-example');
+const pem = publicKey.export({type:'spki',format:'pem'});
+const sig = crypto.sign('sha256', data, privateKey);
+const imported = crypto.createPublicKey(pem);
+if (!crypto.verify(undefined, data, imported, sig)) throw Error('import');
+if (!crypto.verify(undefined, data, {key:imported}, sig)) throw Error('wrapper');
+try { crypto.createPublicKey('bad'); throw Error('bad key accepted'); }
+catch (e) { if (e.message === 'bad key accepted') throw e; }
+const signed = crypto.createSign('sha256').update(data).sign(privateKey);
+if (!crypto.verify('sha256', data, publicKey, signed)) throw Error('sign');
+console.log(crypto.verify('sha256', data, publicKey, sig));
+console.log(crypto.verify('sha256', Buffer.from('other'), publicKey, sig));
+const {key, signature} = process.argv[2] ? JSON.parse(process.argv[2])
+  : {key:pem, signature:sig.toString('base64')};
+const verifier = crypto.createVerify('SHA256');
+verifier.write(data);
+verifier.end();
+console.log(verifier.verify(key, signature, 'base64'));
+console.log(JSON.stringify({key:pem, signature:sig.toString('base64')}));
+"#,
+    )
+    .unwrap();
+    let mut previous = String::new();
+    for bin in [Some(shojs_bin()), system_node(), Some(shojs_bin())]
+        .into_iter()
+        .flatten()
+    {
+        let output = run_bin(bin, &["ec.cjs", &previous], Some(tmp.path()));
+        assert!(
+            output.status.success(),
+            "{bin}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        previous = text
+            .strip_prefix("true\nfalse\ntrue\n")
+            .expect("valid signatures accepted and changed data rejected")
+            .trim()
+            .to_owned();
+        assert!(previous.contains("BEGIN PUBLIC KEY"));
+    }
+}
