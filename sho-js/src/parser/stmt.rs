@@ -1490,6 +1490,7 @@ impl<'a> Parser<'a> {
                 }
             };
             let fn_name = match &key {
+                _ if is_ctor => name.clone(),
                 PropKey::Ident(s) | PropKey::Private(s) => Some(s.clone()),
                 PropKey::Str(s) => Some(s.to_rust_string_lossy()),
                 _ => None,

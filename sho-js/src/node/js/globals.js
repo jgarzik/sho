@@ -1499,14 +1499,19 @@
         for (const v of val) items.push(render(v));
         return `Set(${val.size}) { ${items.join(', ')} }`;
       }
+      // Inspection must not invoke a user-supplied constructor getter.
+      const proto = Object.getPrototypeOf(val);
+      const ctor = proto && Object.getOwnPropertyDescriptor(proto, 'constructor');
+      const name = typeof ctor?.value === 'function' && ctor.value.name;
+      const prefix = name && name !== 'Object' ? name + ' ' : '';
       const keys = Object.keys(val);
-      if (keys.length === 0) return '{}';
+      if (keys.length === 0) return prefix + '{}';
       const parts = keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : inspectValue(k, 0, seen)}: ${render(val[k])}`);
-      const flat = '{ ' + parts.join(', ') + ' }';
+      const flat = prefix + '{ ' + parts.join(', ') + ' }';
       const indent = '  '.repeat(seen.size - 1);
       if (flat.length + indent.length <= 80 && !flat.includes('\n')) return flat;
       const pad = indent + '  ';
-      return '{\n' + pad + parts.join(',\n' + pad) + '\n' + indent + '}';
+      return prefix + '{\n' + pad + parts.join(',\n' + pad) + '\n' + indent + '}';
     } finally {
       seen.delete(val);
     }

@@ -3366,3 +3366,41 @@ console.log(require('node:util').inspect(err));
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("[Error: message]\n"));
 }
+
+#[test]
+fn ab_explicit_constructor_uses_class_name() {
+    let tmp = TempDir::new("constructor_name");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+class Package { constructor() {} }
+const Derived = class Entry extends Package { constructor() { super(); } };
+class Renamed { constructor() {} static name = 'command'; }
+console.log(new Package().constructor.name, new Derived().constructor.name);
+console.log(Renamed.name, (class { constructor() {} }).name === '');
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("Package Entry\ncommand true\n"));
+}
+
+#[test]
+fn ab_inspect_names_package_result_instances() {
+    let tmp = TempDir::new("inspect_class");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { inspect } = require('node:util');
+class Result { constructor() { this.raw = 'foo'; } }
+const result = new Result();
+Object.defineProperty(result, 'constructor', {
+  get() { throw new Error('unexpected getter'); }
+});
+console.log(inspect(result), inspect(new (class Empty {})()));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("Result { raw: 'foo' } Empty {}\n"));
+}
