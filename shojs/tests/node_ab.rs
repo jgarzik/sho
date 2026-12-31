@@ -3604,3 +3604,37 @@ console.log(inspect({[inspect.custom]() { return {text} }}));
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_date_parse_short_numeric_inputs() {
+    let tmp = TempDir::new("date_numeric");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+for (const value of [0,1,12,13,31,32,49,50,99,100,999,'00','0000']) {
+  console.log(Date.parse(value));
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
+
+#[test]
+fn ab_inspect_colored_strings_and_long_arrays() {
+    let tmp = TempDir::new("inspect_arrays");
+    let script = tmp.path().join("inspect.cjs");
+    fs::write(
+        &script,
+        r#"
+const {inspect} = require('node:util');
+console.log(inspect(['a','b'], {colors:true}));
+const row = {name: 'example', email: 'example@example.com', other: 'other'};
+console.log(inspect([row, row]));
+console.log(inspect(['first','second'], {breakLength:10}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}

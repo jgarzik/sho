@@ -1442,6 +1442,17 @@
   // Formatting & full `console`
   // -------------------------------------------------------------------------
   const inspectCustom = Symbol.for('nodejs.util.inspect.custom');
+  function inspectCollection(open, close, parts, depth, opts) {
+    if (!parts.length) return open + close;
+    const flat = open + ' ' + parts.join(', ') + ' ' + close;
+    const width = opts.colors ? flat.replace(/\x1b\[\d+m/g, '').length : flat.length;
+    const indent = '  '.repeat(depth);
+    if (width + indent.length <= (opts.breakLength ?? 80) && !flat.includes('\n')) {
+      return flat;
+    }
+    const pad = indent + '  ';
+    return open + '\n' + pad + parts.join(',\n' + pad) + '\n' + indent + close;
+  }
   function inspectValue(val, depth = 2, seen = new Set(), opts = {}) {
     if (val === null) return 'null';
     const t = typeof val;
@@ -1463,7 +1474,8 @@
             return '\\x' + hex.padStart(2, '0');
         }
       });
-      return "'" + escaped + "'";
+      const quoted = "'" + escaped + "'";
+      return opts.colors ? '\x1b[32m' + quoted + '\x1b[39m' : quoted;
     }
     if (seen.has(val)) return '[Circular]';
     if (opts.customInspect !== false) {
@@ -1502,7 +1514,7 @@
     try {
       if (Array.isArray(val)) {
         const items = val.map(render);
-        return `[ ${items.join(', ')} ]`;
+        return inspectCollection('[', ']', items, seen.size - 1, opts);
       }
       if (val instanceof Map) {
         const items = [];
@@ -1522,11 +1534,7 @@
       const keys = Object.keys(val);
       if (keys.length === 0) return prefix + '{}';
       const parts = keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : inspectValue(k, 0, seen)}: ${render(val[k])}`);
-      const flat = prefix + '{ ' + parts.join(', ') + ' }';
-      const indent = '  '.repeat(seen.size - 1);
-      if (flat.length + indent.length <= 80 && !flat.includes('\n')) return flat;
-      const pad = indent + '  ';
-      return prefix + '{\n' + pad + parts.join(',\n' + pad) + '\n' + indent + '}';
+      return inspectCollection(prefix + '{', '}', parts, seen.size - 1, opts);
     } finally {
       seen.delete(val);
     }
