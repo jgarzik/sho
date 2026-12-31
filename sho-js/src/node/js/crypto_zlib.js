@@ -304,12 +304,35 @@
     return bytes && bytes[0] === 0x1f ? 1 : 3;
   }
 
+  // Bound aggregate storage for synchronous adapters independently
+  // of the per-reply broker limit. Streaming transforms drain as they go.
+  function syncOutputLimit(value) {
+    const limit = 64 * 1024 * 1024;
+    if (value === undefined || Number.isNaN(value)) return limit;
+    if (typeof value !== 'number') {
+      const err = new TypeError('maxOutputLength must be a number');
+      err.code = 'ERR_INVALID_ARG_TYPE';
+      throw err;
+    }
+    if (value < 1 || !Number.isSafeInteger(value)) {
+      const err = new RangeError('Invalid maxOutputLength');
+      err.code = 'ERR_OUT_OF_RANGE';
+      throw err;
+    }
+    return Math.min(value, limit);
+  }
+
   function streamClass(mode) {
+    // Deflate can expand over 1000-fold. Bound each inflate reply
+    // independently so a valid archive can span several broker frames.
+    const inflate = mode === AUTO_UNZIP || (mode & 1) === 1;
+    const slice = inflate ? 8192 : 1024 * 1024;
     const { Transform } = internal.loadBuiltin('stream');
     return class extends Transform {
       constructor(opts = {}) {
         super({ destroy(err, cb) { this.close(); cb(err); } });
         const level = opts.level === undefined ? 6 : opts.level;
+        this._maxOutput = syncOutputLimit(opts.maxOutputLength);
         let id = mode === AUTO_UNZIP ? null : b.zlibOpen(mode, level);
         this._handle = {
           close() {
@@ -341,7 +364,24 @@
           if (flag !== 0 && flag !== 4) {
             throw new RangeError('unsupported zlib flush mode');
           }
-          return this._handle.feed(chunk, flag === 4);
+          const parts = [];
+          let total = 0;
+          let off = 0;
+          do {
+            const end = Math.min(off + slice, chunk.length);
+            const final = flag === 4 && end === chunk.length;
+            const part = this._handle.feed(chunk.subarray(off, end), final);
+            total += part.length;
+            if (total > this._maxOutput) {
+              const err = new RangeError('zlib output exceeds safety limit');
+              err.code = 'ERR_BUFFER_TOO_LARGE';
+              throw err;
+            }
+            if (part.length) parts.push(part);
+            off = end;
+          } while (off < chunk.length);
+          if (!parts.length) return Buffer.alloc(0);
+          return parts.length === 1 ? parts[0] : Buffer.concat(parts, total);
         } finally {
           this._handle.close();
         }
@@ -350,8 +390,6 @@
       _transform(chunk, _enc, cb) {
         try {
           const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          // Limit IPC frame size when inflating a single large input.
-          const slice = 1024 * 1024;
           for (let off = 0; off < input.length; off += slice) {
             const part = input.subarray(off, off + slice);
             const out = this._handle.feed(part, false);

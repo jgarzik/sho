@@ -3783,3 +3783,38 @@ close().then(() => close()).then(() => {
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("finish\nclosed\nonetwo\n"));
 }
+
+#[test]
+fn ab_zlib_stream_can_expand_more_than_one_broker_reply() {
+    use std::io::Write;
+
+    let tmp = TempDir::new("large_zlib");
+    let out = fs::File::create(tmp.path().join("data.gz")).unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+    for _ in 0..1024 {
+        gzip.write_all(&[65; 16384]).unwrap();
+    }
+    gzip.finish().unwrap();
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const z = require('node:zlib');
+const packed = require('node:fs').readFileSync('data.gz');
+const stream = new z.Gunzip();
+const result = stream._processChunk(packed, z.constants.Z_FINISH);
+console.log(result.length, result[0], result[result.length-1]);
+for (const maxOutputLength of [0, '1', 128]) {
+  try {
+    new z.Gunzip({maxOutputLength})._processChunk(packed, z.constants.Z_FINISH);
+  } catch (err) { console.log(err.code); }
+}
+"#,
+    )
+    .unwrap();
+    let expected = concat!(
+        "16777216 65 65\nERR_OUT_OF_RANGE\n",
+        "ERR_INVALID_ARG_TYPE\nERR_BUFFER_TOO_LARGE\n",
+    );
+    assert_ab_file(&script, &[], 0, Some(expected));
+}
