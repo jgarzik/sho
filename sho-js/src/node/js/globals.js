@@ -72,9 +72,6 @@
     getMaxListeners() {
       return this._maxListeners === undefined ? EventEmitter.defaultMaxListeners : this._maxListeners;
     }
-    on(type, listener) {
-      return this.addListener(type, listener);
-    }
     addListener(type, listener) {
       if (typeof listener !== 'function') throw new TypeError('The "listener" argument must be of type Function');
       let ev = this._events;
@@ -150,9 +147,6 @@
       }
       wrapped.listener = listener;
       return this.prependListener(type, wrapped);
-    }
-    off(type, listener) {
-      return this.removeListener(type, listener);
     }
     removeListener(type, listener) {
       const ev = this._events;
@@ -280,6 +274,12 @@
       return true;
     }
   }
+  Object.defineProperty(EventEmitter.prototype, 'on', {
+    value: EventEmitter.prototype.addListener, writable: true, configurable: true,
+  });
+  Object.defineProperty(EventEmitter.prototype, 'off', {
+    value: EventEmitter.prototype.removeListener, writable: true, configurable: true,
+  });
   EventEmitter.defaultMaxListeners = 10;
   EventEmitter.EventEmitter = EventEmitter;
   internal.EventEmitter = EventEmitter;
@@ -1665,6 +1665,47 @@
     return b.resolveModule(String(request), parentDir || b.cwd(), false);
   }
 
+  // The runtime records script transitions, without source coordinates.
+  class CallSite {
+    constructor(file) { this.file = file; }
+    getFileName() { return this.file; }
+    getScriptNameOrSourceURL() { return this.file; }
+    getFunctionName() { return null; }
+    getMethodName() { return null; }
+    getTypeName() { return null; }
+    getLineNumber() { return null; }
+    getColumnNumber() { return null; }
+    isToplevel() { return true; }
+    isConstructor() { return false; }
+    isEval() { return false; }
+    isNative() { return false; }
+    toString() { return this.file; }
+  }
+
+  b.setNodeHook('captureStackTrace', function captureStackTrace(target, omit) {
+    const active = b.captureStackFiles(omit);
+    if (!active.length && CjsModule._main) active.push(CjsModule._main.filename);
+    const files = active.slice(0, Math.max(0, Error.stackTraceLimit));
+    let formatted = false;
+    let stack;
+    Object.defineProperty(target, 'stack', {
+      configurable: true,
+      get() {
+        if (!formatted) {
+          const sites = files.map(file => new CallSite(file));
+          const prepare = Error.prepareStackTrace;
+          stack = typeof prepare === 'function'
+            ? prepare(target, sites)
+            : Error.prototype.toString.call(target) +
+              sites.map(site => '\n    at ' + site).join('');
+          formatted = true;
+        }
+        return stack;
+      },
+      set(value) { stack = value; formatted = true; },
+    });
+  });
+
   class CjsModule {
     constructor(id, parent) {
       this.id = id;
@@ -1676,10 +1717,24 @@
       this.children = [];
       this.paths = [];
     }
+    load(filename) {
+      this.filename = filename;
+      this.path = posixDirname(filename);
+      const ext = filename.slice(filename.lastIndexOf('.'));
+      const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
+      loader(this, filename);
+      this.loaded = true;
+    }
+    _compile(source, filename) {
+      const fn = b.compileCjsWrapper(source, filename);
+      const req = makeRequireFunction(this);
+      return fn.call(this.exports, this.exports, req, this, filename, this.path);
+    }
     require(id) {
       return loadCjsModule(id, this, false);
     }
   }
+  const defaultRequire = CjsModule.prototype.require;
   CjsModule._cache = Object.create(null);
   CjsModule._extensions = Object.create(null);
   CjsModule._resolveFilename = function _resolveFilename(request, parent) {
@@ -1699,13 +1754,11 @@
     let lastId = paths;
     let lastPath;
     function require(id) {
+      if (mod.require !== defaultRequire) return mod.require(id);
       if (id === lastId && mod.path === dir) {
         const cached = CjsModule._cache[lastPath];
         if (cached !== undefined) return cached.exports;
       }
-      return lookup(id);
-    }
-    function lookup(id) {
       if (typeof id !== 'string' || mod.path !== dir) {
         return loadCjsModule(id, mod, false);
       }
@@ -1737,13 +1790,14 @@
     return makeRequireFunction(dummy);
   };
 
-  CjsModule._extensions['.js'] = function loadJs(mod, filename) {
+  function readSource(filename) {
     const bytes = b.fsReadFileSync(filename);
-    const src = b.decodeBytes(bytes, 0, bytes.length, 'utf8');
-    const fn = b.compileCjsWrapper(src, filename);
-    const req = makeRequireFunction(mod);
-    fn.call(mod.exports, mod.exports, req, mod, filename, mod.path);
-  };
+    return b.decodeBytes(bytes, 0, bytes.length, 'utf8');
+  }
+  function loadJs(mod, filename) {
+    mod._compile(readSource(filename), filename);
+  }
+  CjsModule._extensions['.js'] = loadJs;
   CjsModule._extensions['.cjs'] = CjsModule._extensions['.js'];
   CjsModule._extensions['.ts'] = CjsModule._extensions['.js'];
   CjsModule._extensions['.cts'] = CjsModule._extensions['.js'];
@@ -1794,7 +1848,9 @@
       const dot = resolved.lastIndexOf('.');
       const ext = dot !== -1 ? resolved.slice(dot) : '.js';
       const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
-      loader(mod, resolved);
+      // Keep one less active frame per level of a deep require chain.
+      if (loader === loadJs) mod._compile(readSource(resolved), resolved);
+      else loader(mod, resolved);
       mod.loaded = true;
     } catch (err) {
       delete CjsModule._cache[resolved];
@@ -1845,6 +1901,7 @@
   });
   b.setNodeHook('adoptMainModule', (mod, req) => {
     Object.setPrototypeOf(mod, CjsModule.prototype);
+    if (mod.require === req) delete mod.require;
     CjsModule._main = mod;
     CjsModule._cache[mod.filename] = mod;
     const realReq = makeRequireFunction(mod);
@@ -1860,9 +1917,7 @@
     mod.id = '.';
     CjsModule._main = mod;
     CjsModule._cache[resolved] = mod;
-    const fn = b.compileCjsWrapper(src, resolved);
-    const req = makeRequireFunction(mod);
-    fn.call(mod.exports, mod.exports, req, mod, resolved, mod.path);
+    mod._compile(src, resolved);
     mod.loaded = true;
     return mod.exports;
   });

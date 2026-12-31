@@ -1468,6 +1468,24 @@
     request: httpsRequest,
     get: httpsGet,
   };
+  internal.registerBuiltin('http2', () => {
+    const constants = Object.create(null);
+    for (const [code, reason] of Object.entries(STATUS_CODES)) {
+      constants['HTTP_STATUS_' + reason.toUpperCase().replace(/ /g, '_')] = +code;
+    }
+    for (const method of METHODS) constants['HTTP2_METHOD_' + method] = method;
+    for (const header of [
+      ':authority', ':method', ':path', ':scheme', ':status', ':protocol',
+      'accept', 'accept-encoding', 'accept-language', 'authorization',
+      'cache-control', 'content-encoding', 'content-length', 'content-type',
+      'cookie', 'date', 'etag', 'expect', 'host', 'location', 'origin',
+      'range', 'referer', 'server', 'set-cookie', 'user-agent', 'vary',
+    ]) {
+      const key = header.replace(/^:/, '').replace(/-/g, '_').toUpperCase();
+      constants['HTTP2_HEADER_' + key] = header;
+    }
+    return { constants };
+  });
   internal.registerBuiltin('http', () => httpModule);
   internal.registerBuiltin('https', () => httpsModule);
 });

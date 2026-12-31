@@ -4,6 +4,12 @@
   const g = globalThis;
   const Buffer = g.Buffer;
 
+  internal.registerBuiltin('v8', () => ({
+    getHeapStatistics() {
+      return { heap_size_limit: internal.boot.memoryLimit };
+    },
+  }));
+
   // -------------------------------------------------------------------------
   // node:os
   // -------------------------------------------------------------------------
@@ -386,6 +392,7 @@
         this._triggerAsyncId = b.asyncExecId();
       }
       this._destroyed = false;
+      emitHook('init', this._asyncId, type, this._triggerAsyncId, this);
     }
 
     static bind(fn, type, thisArg) {
@@ -417,7 +424,12 @@
       const prevRes = activeAsyncResource;
       activeAsyncResource = this;
       try {
-        return fn.apply(thisArg, args);
+        emitHook('before', this._asyncId);
+        try {
+          return fn.apply(thisArg, args);
+        } finally {
+          emitHook('after', this._asyncId);
+        }
       } finally {
         activeAsyncResource = prevRes;
         b.asyncScopeSwap(prev[0], prev[1], prev[2]);
@@ -425,7 +437,10 @@
     }
 
     emitDestroy() {
+      if (this._destroyed) return this;
       this._destroyed = true;
+      const id = this._asyncId;
+      if (hooks.size) b.nextTick(() => emitHook('destroy', id));
       return this;
     }
 
@@ -453,12 +468,29 @@
     return res;
   }
 
-  function createHook() {
-    const err = new Error(
-      'async_hooks.createHook() is not implemented in shojs; use AsyncLocalStorage or AsyncResource'
-    );
-    err.code = 'ERR_NOT_IMPLEMENTED';
-    throw err;
+  const hooks = new Set();
+
+  function emitHook(event, ...args) {
+    // Changes made during dispatch take effect on the next event.
+    for (const hook of [...hooks]) hook[event]?.(...args);
+  }
+
+  function createHook(callbacks) {
+    const hook = {
+      enable() { hooks.add(hook); return hook; },
+      disable() { hooks.delete(hook); return hook; },
+    };
+    for (const name of ['init', 'before', 'after', 'destroy', 'promiseResolve']) {
+      const fn = callbacks[name];
+      if (fn === undefined) continue;
+      if (typeof fn !== 'function') {
+        const err = new TypeError(name + ' must be a function');
+        err.code = 'ERR_ASYNC_CALLBACK';
+        throw err;
+      }
+      hook[name] = fn;
+    }
+    return hook;
   }
 
   const asyncHooksExports = {

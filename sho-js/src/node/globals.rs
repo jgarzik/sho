@@ -174,6 +174,37 @@ const _: () = {
 pub(super) fn install_lazy_globals(rt: &mut Runtime) -> JsResult<()> {
     let global_obj = rt.global_obj;
     let mut rt = rt.shadow_scope();
+    // Error is a core intrinsic, so capture can precede any lazy Node global.
+    let error = rt.interner.intern("Error");
+    let ctor = rt
+        .get_property_sym(JsValue::from_object(global_obj), error)?
+        .as_object_ref()
+        .expect("Error intrinsic");
+    let host = rt.register_host_fn(|rt, this, args, _| {
+        ensure_node_globals_loaded(rt)?;
+        let capture = node_state(rt)
+            .and_then(|n| n.root("captureStackTrace"))
+            .ok_or_else(|| {
+                rt.throw_type_error("Missing stack capture hook");
+                crate::value::JsThrow
+            })?;
+        rt.call_value(capture, this, args)
+    });
+    let capture = rt.alloc_host_fn("captureStackTrace", host, 2, false);
+    let key = rt.interner.intern("captureStackTrace");
+    rt.define_own_data_property(
+        ctor,
+        key,
+        JsValue::from_object(capture),
+        PropertyAttrs::METHOD_DEFAULT,
+    );
+    let limit = rt.interner.intern("stackTraceLimit");
+    rt.define_own_data_property(
+        ctor,
+        limit,
+        JsValue::from_number(10.0),
+        PropertyAttrs::DATA_DEFAULT,
+    );
     for (idx, &name) in LAZY_NODE_GLOBALS.iter().enumerate() {
         let g_id = rt.register_host_fn(LAZY_GLOBAL_GETTERS[idx]);
         let s_id = rt.register_host_fn(LAZY_GLOBAL_SETTERS[idx]);

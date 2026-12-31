@@ -427,6 +427,12 @@ sharing wire contracts from a single source of truth:
     `require(esm)` interop and identifies itself in `process.versions.shojs`.
     The version selects package compatibility paths. It does not guarantee
     complete coverage of Node APIs or support for native addons.
+  - Supports CommonJS compilation hooks, module subclasses and lazy
+    stack formatting. Call sites describe active module transitions.
+    Source coordinates and individual frames inside a module are unavailable.
+    Async hooks observe explicit `AsyncResource` lifecycles. The `v8` module
+    exposes the configured runtime memory budget as `heap_size_limit`.
+    The `http2` module supplies header, method and status constants only.
   - Resolves package maps with runtime-local conditions. The fallible
     `try_resolve_module` hook propagates Node errors during linking and
     rejects dynamic imports. Other hosts can use `on_resolve_module`.
