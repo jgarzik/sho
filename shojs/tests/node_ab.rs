@@ -3716,6 +3716,10 @@ const {publicKey, privateKey} = crypto.generateKeyPairSync('ec', {
 const data = Buffer.from('pkg@1.0.0:sha512-example');
 const pem = publicKey.export({type:'spki',format:'pem'});
 const sig = crypto.sign('sha256', data, privateKey);
+const payload = publicKey.export({type:'spki',format:'der'}).toString('base64');
+const flat = '-----BEGIN PUBLIC KEY-----\n' + payload +
+  '\n-----END PUBLIC KEY-----';
+if (!crypto.verify('sha256', data, flat, sig)) throw Error('single line');
 const imported = crypto.createPublicKey(pem);
 if (!crypto.verify(undefined, data, imported, sig)) throw Error('import');
 if (!crypto.verify(undefined, data, {key:imported}, sig)) throw Error('wrapper');

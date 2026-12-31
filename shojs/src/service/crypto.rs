@@ -354,14 +354,19 @@ fn run_stream_cipher<S: KeyIvInit + StreamCipher>(
 }
 
 fn ec_public_key(bytes: &[u8]) -> Result<EcPublic, ServiceError> {
-    if bytes.starts_with(b"-----BEGIN") {
-        let pem =
-            std::str::from_utf8(bytes).map_err(|_| ServiceError::new("invalid public key PEM"))?;
-        EcPublic::from_public_key_pem(pem)
+    // Registry PEM can contain a single unwrapped base64 line.
+    let spki;
+    let der = if bytes.starts_with(b"-----BEGIN PUBLIC KEY-----") {
+        let mut input = bytes;
+        spki = rustls_pemfile::public_keys(&mut input)
+            .next()
+            .and_then(Result::ok)
+            .ok_or_else(|| ServiceError::new("invalid public key PEM"))?;
+        spki.as_ref()
     } else {
-        EcPublic::from_public_key_der(bytes)
-    }
-    .map_err(|_| ServiceError::new("invalid P-256 public key"))
+        bytes
+    };
+    EcPublic::from_public_key_der(der).map_err(|_| ServiceError::new("invalid P-256 public key"))
 }
 
 pub(super) fn handle_crypto_keygen(body: &[u8], out: &mut Vec<u8>) -> Result<(), ServiceError> {
