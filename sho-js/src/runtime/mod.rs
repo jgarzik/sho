@@ -1795,6 +1795,7 @@ impl Runtime {
             needs_outer_env: env.is_some(),
             is_immutable_self_fn: false,
             lazy_idx: u32::MAX,
+            arrow_span: None,
             name_sym,
             name_str,
         };

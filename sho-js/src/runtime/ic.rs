@@ -55,6 +55,7 @@ pub struct CompiledFuncMeta {
     pub is_immutable_self_fn: bool,
     /// Index into `CompiledScript::lazy_funcs`, or `u32::MAX` if eagerly compiled.
     pub lazy_idx: u32,
+    pub arrow_span: Option<(u32, u32)>,
     pub name_sym: SymId,
     pub name_str: GcRef,
 }

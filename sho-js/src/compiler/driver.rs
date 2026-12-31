@@ -11,6 +11,12 @@ use crate::value::{GcRef, JsResult, JsThrow, JsValue, SymId};
 
 use super::{CompiledProgram, EnvVarInfo, ModuleCompiler, compile_program_to_wasm};
 
+impl CompiledProgram {
+    fn needs_source(&self) -> bool {
+        !self.lazy_funcs.is_empty() || self.funcs.iter().any(|f| f.arrow_span.is_some())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn compile_module_to_wasm(
     rt: &mut Runtime,
@@ -190,6 +196,7 @@ fn instantiate_and_run_compiled(
                 needs_outer_env: m.needs_outer_env,
                 is_immutable_self_fn: m.is_immutable_self_fn,
                 lazy_idx: m.lazy_idx,
+                arrow_span: m.arrow_span,
                 name_sym,
                 name_str,
             }
@@ -250,11 +257,6 @@ fn instantiate_and_run_compiled(
             sid
         })
         .collect();
-    let lazy_source = if compiled.lazy_funcs.is_empty() {
-        None
-    } else {
-        lazy_source
-    };
     let wasm_bytes = code_size.min(u32::MAX as usize) as u32;
     let (hotness, tier_up_threshold) = if single_func_only {
         (u32::MAX, u32::MAX)
@@ -375,7 +377,7 @@ fn eval_script_source_inner(
             return Err(JsThrow);
         }
     };
-    let lazy_source = if compiled.lazy_funcs.is_empty() {
+    let lazy_source = if !compiled.needs_source() {
         None
     } else {
         Some(std::rc::Rc::<str>::from(src))
@@ -503,6 +505,7 @@ pub fn delazify_function(
     let mod_id = inst.mod_id;
     let table_slots = inst.table_slots;
 
+    let child_lazy_source = compiled.needs_source().then_some(src);
     let funcs: Vec<CompiledFuncMeta> = compiled
         .funcs
         .into_iter()
@@ -534,6 +537,7 @@ pub fn delazify_function(
                 needs_outer_env: m.needs_outer_env,
                 is_immutable_self_fn: m.is_immutable_self_fn,
                 lazy_idx: m.lazy_idx,
+                arrow_span: m.arrow_span,
                 name_sym,
                 name_str,
             }
@@ -582,11 +586,6 @@ pub fn delazify_function(
         uses_new_target: funcs[0].uses_new_target,
     };
 
-    let child_lazy_source = if compiled.lazy_funcs.is_empty() {
-        None
-    } else {
-        Some(src)
-    };
     let wasm_bytes = code_size.min(u32::MAX as usize) as u32;
     let tier_up_threshold = compute_tier_up_threshold(funcs.len(), code_size);
     rt.inc_unoptimized_scripts();
@@ -825,7 +824,7 @@ pub fn eval_direct_source(
         }
     };
 
-    let lazy_source = if compiled.lazy_funcs.is_empty() {
+    let lazy_source = if !compiled.needs_source() {
         None
     } else {
         Some(std::rc::Rc::<str>::from(src))
@@ -887,6 +886,7 @@ pub fn compile_and_instantiate_module(
     let mod_id = inst.mod_id;
     let table_slots = inst.table_slots;
 
+    let needs_source = compiled.needs_source();
     let funcs: Vec<CompiledFuncMeta> = compiled
         .funcs
         .into_iter()
@@ -918,6 +918,7 @@ pub fn compile_and_instantiate_module(
                 needs_outer_env: m.needs_outer_env,
                 is_immutable_self_fn: m.is_immutable_self_fn,
                 lazy_idx: m.lazy_idx,
+                arrow_span: m.arrow_span,
                 name_sym,
                 name_str,
             }
@@ -993,11 +994,7 @@ pub fn compile_and_instantiate_module(
             hotness: 0,
             tier_up_threshold,
             wasm_bytes,
-            lazy_source: if compiled.lazy_funcs.is_empty() {
-                None
-            } else {
-                source
-            },
+            lazy_source: if !needs_source { None } else { source },
             lazy_funcs: compiled.lazy_funcs,
             is_delazified: false,
             native_code: inst.native_code,

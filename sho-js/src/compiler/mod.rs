@@ -91,6 +91,7 @@ pub struct PendingFuncMeta {
     pub fast_export_idx: u32,
     /// Index into `CompiledProgram::lazy_funcs`, or `u32::MAX` if eagerly compiled.
     pub lazy_idx: u32,
+    pub arrow_span: Option<(u32, u32)>,
     pub name: String,
 }
 
@@ -111,6 +112,7 @@ impl PendingFuncMeta {
             export_idx,
             fast_export_idx: u32::MAX,
             lazy_idx: u32::MAX,
+            arrow_span: None,
             name: String::new(),
         }
     }
@@ -640,6 +642,7 @@ impl<'a> ModuleCompiler<'a> {
         let export_idx = self.wasm.export_count();
         let fn_idx = self.reserve_func(PendingFuncMeta {
             arity,
+            arrow_span: func.arrow_span(),
             is_arrow: func.is_arrow,
             is_constructor: is_constructor && !func.is_generator && !func.is_async,
             is_strict: func.is_strict,
@@ -765,6 +768,7 @@ impl<'a> ModuleCompiler<'a> {
             let lazy_idx = self.lazy_funcs.len() as u32;
             let fn_idx = self.reserve_func(PendingFuncMeta {
                 arity,
+                arrow_span: func.arrow_span(),
                 is_arrow: func.is_arrow,
                 is_constructor: is_constructor && !func.is_generator && !func.is_async,
                 is_strict: func.is_strict,
@@ -838,6 +842,7 @@ impl<'a> ModuleCompiler<'a> {
                 .map_or((0xFF, u32::MAX), |(k, _)| (*k, export_idx + 1));
             let fn_idx = self.reserve_func(PendingFuncMeta {
                 arity,
+                arrow_span: func.arrow_span(),
                 is_arrow: func.is_arrow,
                 is_constructor: is_constructor && !func.is_generator && !func.is_async,
                 is_strict: func.is_strict,

@@ -3682,3 +3682,22 @@ try {
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("spawn\nclose 0\n"));
 }
+
+#[test]
+fn ab_block_arrow_source_preserves_parameters_and_comments() {
+    let tmp = TempDir::new("arrow_source");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const run = (c) => { /* keep me */ return c + 1 };
+console.log(String(run));
+run(1);
+console.log(String(run));
+for (let i=0; i<5000; i++) run(i);
+console.log(String(run));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
