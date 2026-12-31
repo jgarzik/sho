@@ -3755,3 +3755,27 @@ console.log(JSON.stringify({key:pem, signature:sig.toString('base64')}));
         assert!(previous.contains("BEGIN PUBLIC KEY"));
     }
 }
+
+#[test]
+fn ab_write_stream_close_waits_for_pending_data_and_can_repeat() {
+    let tmp = TempDir::new("stream_close");
+    let script = tmp.path().join("close.cjs");
+    fs::write(
+        &script,
+        r#"
+const fs = require('node:fs');
+const {promisify} = require('node:util');
+const file = fs.createWriteStream('out');
+file.on('finish', () => console.log('finish'));
+file.on('close', () => console.log('closed'));
+file.write('one');
+file.write('two');
+const close = promisify(file.close).bind(file);
+close().then(() => close()).then(() => {
+  console.log(fs.readFileSync('out','utf8'));
+});
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("finish\nclosed\nonetwo\n"));
+}

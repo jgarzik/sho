@@ -552,6 +552,15 @@
         cb(err);
       },
     });
+    stream.close = function close(cb) {
+      // Finalization owns the fd until all queued writes have drained.
+      if (this.writableFinished || this.destroyed) {
+        if (typeof cb === 'function') b.nextTick(cb);
+        return;
+      }
+      if (typeof cb === 'function') this.once('close', cb);
+      if (!this.writableEnded) this.end();
+    };
     stream.path = toPathStr(p);
     g.process.nextTick(() => {
       if (stream.destroyed || openState !== 'opening') return;
