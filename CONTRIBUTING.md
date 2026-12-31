@@ -137,6 +137,22 @@ fixtures and npm workspace subprojects. A failed Node baseline, timeout,
 nonzero exit, missing plan or different assertion counts fails the check.
 The upstream suites are independent of the offline workspace tests.
 
+The npm CLI symlink test looks for a file named `node` in the directory
+containing `process.execPath`. To isolate that filename assumption, rerun
+with a temporary copy of the same executable. Leave `PATH` unchanged so
+the baseline still uses Node.
+
+```sh
+(
+  set -e
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  cp target/release/shojs "$tmp/node"
+  nice python3 scripts/check_node_suites.py /path/to/checkouts cli \
+    --shojs "$tmp/node"
+)
+```
+
 ## Engineering rules
 
 - **Target `>= x86-64-v3` with native OS I/O.** Do not add cross-architecture
