@@ -1779,6 +1779,18 @@
   }
   const defaultRequire = CjsModule.prototype.require;
   const defaultCompile = CjsModule.prototype._compile;
+  CjsModule.Module = CjsModule;
+  CjsModule._nodeModulePaths = function _nodeModulePaths(from) {
+    if (typeof from !== 'string') throw new TypeError('Expected a path');
+    let dir = posixNormalize(from.startsWith('/') ? from : b.cwd() + '/' + from);
+    const paths = [];
+    while (dir !== '/') {
+      if (!dir.endsWith('/node_modules')) paths.push(dir + '/node_modules');
+      dir = posixDirname(dir);
+    }
+    paths.push('/node_modules');
+    return paths;
+  };
   CjsModule._cache = Object.create(null);
   CjsModule._extensions = Object.create(null);
   CjsModule._resolveFilename = function _resolveFilename(request, parent) {

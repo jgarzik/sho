@@ -3404,3 +3404,29 @@ console.log(inspect(result), inspect(new (class Empty {})()));
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("Result { raw: 'foo' } Empty {}\n"));
 }
+
+#[test]
+fn ab_module_constructor_and_package_search_paths() {
+    let tmp = TempDir::new("module_paths");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { Module } = require('node:module');
+const mod = new Module(__filename, module);
+console.log(mod instanceof require('module'), mod.parent === module);
+console.log(Module._nodeModulePaths('/pkg/node_modules/lib/../lib').join(' '));
+console.log(Module._nodeModulePaths('/').join(' '));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "true true\n/pkg/node_modules/lib/node_modules /pkg/node_modules ",
+            "/node_modules\n/node_modules\n"
+        )),
+    );
+}
