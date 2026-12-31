@@ -3009,3 +3009,93 @@ console.log(Number.isSafeInteger(limit), limit > 0);
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("true true\n"));
 }
+
+#[test]
+fn ab_process_env_data_descriptors_update_the_environment() {
+    let tmp = TempDir::new("env");
+    let script = tmp.path().join("env.cjs");
+    fs::write(
+        &script,
+        r#"
+const env = process.env;
+Object.defineProperty(env, 'HOME', {
+  value: '/mock', enumerable: true, configurable: true, writable: true,
+});
+console.log(env.HOME, require('os').homedir());
+try { Object.defineProperty(env, 'X', {value: 1}); }
+catch (err) { console.log(err.code); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("/mock /mock\nERR_INVALID_OBJECT_DEFINE_PROPERTY\n"),
+    );
+}
+
+#[test]
+fn ab_legacy_url_parse_returns_url_instance() {
+    let tmp = TempDir::new("legacy-url");
+    let script = tmp.path().join("url.cjs");
+    fs::write(
+        &script,
+        r#"
+const url = require('node:url');
+const parsed = url.parse('https://example.org/api?q=value', true);
+console.log(parsed instanceof url.Url, parsed.query.q, parsed.format());
+const relative = new url.Url();
+console.log(relative.parse('/abc') === relative, relative.format());
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true value https://example.org/api?q=value\ntrue /abc\n"),
+    );
+}
+
+#[test]
+fn ab_http_outgoing_message_can_initialize_request_subclasses() {
+    let tmp = TempDir::new("outgoing");
+    let script = tmp.path().join("request.cjs");
+    fs::write(
+        &script,
+        r#"
+const http = require('http');
+function Request() { http.OutgoingMessage.call(this); }
+require('util').inherits(Request, http.ClientRequest);
+const req = new Request();
+req.setHeader('X-Foo', 'test');
+console.log(req instanceof http.OutgoingMessage, req.getHeaders()['x-foo']);
+req.removeHeader('x-foo');
+console.log(req.hasHeader('X-Foo'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true test\nfalse\n"));
+}
+
+#[test]
+fn ab_generic_descriptor_keeps_class_getter_and_setter() {
+    let tmp = TempDir::new("accessor");
+    let script = tmp.path().join("accessor.cjs");
+    fs::write(
+        &script,
+        r#"
+class Request {
+  get url() { return this._url; }
+  set url(value) { this._url = value; }
+}
+Object.defineProperties(Request.prototype, {url: {enumerable: true}});
+const req = new Request();
+req.url = 'path';
+console.log(req.url, req._url, Object.keys(Request.prototype).join());
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("path path url\n"));
+}

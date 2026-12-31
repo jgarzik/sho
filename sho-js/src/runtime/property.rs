@@ -2266,7 +2266,10 @@ impl Runtime {
             }
         }
 
-        if has_get || has_set {
+        if has_get
+            || has_set
+            || (!has_value && !has_writable && existing.is_some_and(|p| p.attrs.is_accessor()))
+        {
             let saved_sp = self.shadow.sp();
             let getter = if has_get {
                 let g = self.get_property_sym(desc, SYM_GET)?;

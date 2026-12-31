@@ -962,7 +962,19 @@
   proc.execPath = argvList[0] || 'shojs';
   proc.execArgv = Array.isArray(boot.execArgv) ? boot.execArgv.slice() : [];
   internal.sandboxArgv = Array.isArray(boot.sandboxArgv) ? boot.sandboxArgv.slice() : [];
-  proc.env = b.createEnvProxy();
+  proc.env = new Proxy(b.createEnvProxy(), {
+    defineProperty(target, key, desc) {
+      // Descriptors must update the same string store as assignments.
+      if (!('value' in desc) || !desc.enumerable ||
+          !desc.configurable || !desc.writable) {
+        const err = new TypeError('Invalid process.env property descriptor');
+        err.code = 'ERR_INVALID_OBJECT_DEFINE_PROPERTY';
+        throw err;
+      }
+      target[key] = desc.value;
+      return true;
+    },
+  });
   proc.getuid = () => getOsInfo().uid;
   proc.getgid = () => getOsInfo().gid;
   proc.platform = 'linux';

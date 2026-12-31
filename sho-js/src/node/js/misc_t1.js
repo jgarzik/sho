@@ -116,7 +116,24 @@
       const encoded = abs.split('/').map((s) => encodeURIComponent(s)).join('/');
       return new g.URL('file://' + encoded);
     }
+    class Url {
+      constructor() {
+        for (const key of [
+          'protocol', 'slashes', 'auth', 'host', 'port', 'hostname', 'hash',
+          'search', 'query', 'pathname', 'path', 'href',
+        ]) this[key] = null;
+      }
+      parse(input, parseQueryString) {
+        return Object.assign(this, parseFields(input, parseQueryString));
+      }
+      format() { return format(this); }
+      resolve(to) { return resolve(this.format(), to); }
+    }
     function parse(urlStr, parseQueryString = false) {
+      if (urlStr instanceof Url) return urlStr;
+      return new Url().parse(urlStr, parseQueryString);
+    }
+    function parseFields(urlStr, parseQueryString) {
       let u;
       try { u = new g.URL(String(urlStr)); } catch (_) {
         const qsIdx = String(urlStr).indexOf('?');
@@ -153,7 +170,7 @@
       return `${proto}${slashes}${host}${pathname}${search}${hash}`;
     }
     function resolve(from, to) { return new g.URL(to, from).href; }
-    return { URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath, pathToFileURL, parse, format, resolve, domainToASCII: (s) => String(s), domainToUnicode: (s) => String(s) };
+    return { Url, URL: g.URL, URLSearchParams: g.URLSearchParams, fileURLToPath, pathToFileURL, parse, format, resolve, domainToASCII: (s) => String(s), domainToUnicode: (s) => String(s) };
   });
 
   // -------------------------------------------------------------------------

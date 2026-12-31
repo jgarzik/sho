@@ -246,92 +246,101 @@
     }
   }
 
-  class ServerResponse extends Writable {
+  // Legacy HTTP wrappers initialize an existing request with .call().
+  function OutgoingMessage() {
+    this._events = null;
+    this._maxListeners = undefined;
+    internal.initWritable(this);
+    this._hdrs = null;
+    this._hdrOrder = null;
+    this._fastPairs = null;
+    this._fastFlags = 0;
+  }
+  Object.setPrototypeOf(OutgoingMessage.prototype, Writable.prototype);
+  Object.setPrototypeOf(OutgoingMessage, Writable);
+  OutgoingMessage.prototype._ensureHdrs = function _ensureHdrs() {
+    if (this._hdrs !== null) return;
+    const hdrs = Object.create(null);
+    const order = [];
+    const fp = this._fastPairs;
+    if (fp !== null) {
+      for (let i = 0; i < fp.length; i += 2) {
+        const origName = String(fp[i]);
+        const lk = origName.toLowerCase();
+        if (hdrs[lk] === undefined) order.push(lk);
+        hdrs[lk] = [origName, fp[i + 1]];
+      }
+      this._fastPairs = null;
+      this._fastFlags = 0;
+    }
+    this._hdrs = hdrs;
+    this._hdrOrder = order;
+  };
+  OutgoingMessage.prototype.setHeader = function setHeader(name, value) {
+    this._ensureHdrs();
+    validateHeaderToken(name, value);
+    const origName = String(name);
+    const lk = origName.toLowerCase();
+    if (this._hdrs[lk] === undefined) this._hdrOrder.push(lk);
+    this._hdrs[lk] = [origName, value];
+    return this;
+  };
+  OutgoingMessage.prototype.getHeader = function getHeader(name) {
+    if (this._hdrs === null) {
+      if (this._fastPairs === null) return undefined;
+      this._ensureHdrs();
+    }
+    const e = this._hdrs[String(name).toLowerCase()];
+    return e ? e[1] : undefined;
+  };
+  OutgoingMessage.prototype.hasHeader = function hasHeader(name) {
+    if (this._hdrs === null) {
+      if (this._fastPairs === null) return false;
+      this._ensureHdrs();
+    }
+    return this._hdrs[String(name).toLowerCase()] !== undefined;
+  };
+  OutgoingMessage.prototype.removeHeader = function removeHeader(name) {
+    if (this._hdrs === null) {
+      if (this._fastPairs === null) return;
+      this._ensureHdrs();
+    }
+    const lk = String(name).toLowerCase();
+    if (this._hdrs[lk] !== undefined) {
+      delete this._hdrs[lk];
+      const idx = this._hdrOrder.indexOf(lk);
+      if (idx !== -1) this._hdrOrder.splice(idx, 1);
+    }
+  };
+  OutgoingMessage.prototype.getHeaders = function getHeaders() {
+    const out = Object.create(null);
+    if (this._hdrs === null) {
+      const fp = this._fastPairs;
+      if (fp !== null) {
+        for (let i = 0; i < fp.length; i += 2) {
+          out[String(fp[i]).toLowerCase()] = fp[i + 1];
+        }
+      }
+      return out;
+    }
+    for (let i = 0; i < this._hdrOrder.length; i++) {
+      const lk = this._hdrOrder[i];
+      const e = this._hdrs[lk];
+      if (e !== undefined) out[lk] = e[1];
+    }
+    return out;
+  };
+
+  class ServerResponse extends OutgoingMessage {
     constructor(socket, keepAlive) {
       super();
       this.socket = socket;
       this.statusCode = 200;
       this.statusMessage = undefined;
       this.headersSent = false;
-      this._hdrs = null;
-      this._hdrOrder = null;
-      this._fastPairs = null;
-      this._fastFlags = 0;
       this._keepAlive = keepAlive;
       this._chunked = false;
       this._socketCorked = false;
-    }
-    _ensureHdrs() {
-      if (this._hdrs !== null) return;
-      const hdrs = Object.create(null);
-      const order = [];
-      const fp = this._fastPairs;
-      if (fp !== null) {
-        for (let i = 0; i < fp.length; i += 2) {
-          const origName = String(fp[i]);
-          const lk = origName.toLowerCase();
-          if (hdrs[lk] === undefined) order.push(lk);
-          hdrs[lk] = [origName, fp[i + 1]];
-        }
-        this._fastPairs = null;
-        this._fastFlags = 0;
-      }
-      this._hdrs = hdrs;
-      this._hdrOrder = order;
-    }
-    setHeader(name, value) {
-      this._ensureHdrs();
-      validateHeaderToken(name, value);
-      const origName = String(name);
-      const lk = origName.toLowerCase();
-      if (this._hdrs[lk] === undefined) this._hdrOrder.push(lk);
-      this._hdrs[lk] = [origName, value];
-      return this;
-    }
-    getHeader(name) {
-      if (this._hdrs === null) {
-        if (this._fastPairs === null) return undefined;
-        this._ensureHdrs();
-      }
-      const e = this._hdrs[String(name).toLowerCase()];
-      return e ? e[1] : undefined;
-    }
-    hasHeader(name) {
-      if (this._hdrs === null) {
-        if (this._fastPairs === null) return false;
-        this._ensureHdrs();
-      }
-      return this._hdrs[String(name).toLowerCase()] !== undefined;
-    }
-    removeHeader(name) {
-      if (this._hdrs === null) {
-        if (this._fastPairs === null) return;
-        this._ensureHdrs();
-      }
-      const lk = String(name).toLowerCase();
-      if (this._hdrs[lk] !== undefined) {
-        delete this._hdrs[lk];
-        const idx = this._hdrOrder.indexOf(lk);
-        if (idx !== -1) this._hdrOrder.splice(idx, 1);
-      }
-    }
-    getHeaders() {
-      const out = Object.create(null);
-      if (this._hdrs === null) {
-        const fp = this._fastPairs;
-        if (fp !== null) {
-          for (let i = 0; i < fp.length; i += 2) {
-            out[String(fp[i]).toLowerCase()] = fp[i + 1];
-          }
-        }
-        return out;
-      }
-      for (let i = 0; i < this._hdrOrder.length; i++) {
-        const lk = this._hdrOrder[i];
-        const e = this._hdrs[lk];
-        if (e !== undefined) out[lk] = e[1];
-      }
-      return out;
     }
     writeHead(statusCode, statusMessage, headers) {
       if (typeof statusMessage === 'object' && statusMessage !== null) {
@@ -891,7 +900,7 @@
   const globalHttpAgent = new Agent();
   const globalHttpsAgent = new Agent();
 
-  class ClientRequest extends Writable {
+  class ClientRequest extends OutgoingMessage {
     constructor(opts, isHttps, cb) {
       super();
       const rawMethod = opts.method;
@@ -919,10 +928,6 @@
       this._family = opts.family;
       this._autoSelectFamily = opts.autoSelectFamily;
       this._lookup = opts.lookup;
-      this._hdrs = null;
-      this._hdrOrder = null;
-      this._fastPairs = null;
-      this._fastFlags = 0;
       if (opts.headers) {
         const fp = b.httpCollectHeaders(opts.headers);
         if (fp !== null) {
@@ -982,52 +987,6 @@
       this._exResKeepAlive = false;
       this._exSettled = false;
       if (typeof cb === 'function') this.once('response', cb);
-    }
-    _ensureHdrs() {
-      if (this._hdrs !== null) return;
-      const hdrs = Object.create(null);
-      const order = [];
-      const fp = this._fastPairs;
-      if (fp !== null) {
-        for (let i = 0; i < fp.length; i += 2) {
-          const origName = String(fp[i]);
-          const lk = origName.toLowerCase();
-          if (hdrs[lk] === undefined) order.push(lk);
-          hdrs[lk] = [origName, fp[i + 1]];
-        }
-        this._fastPairs = null;
-        this._fastFlags = 0;
-      }
-      this._hdrs = hdrs;
-      this._hdrOrder = order;
-    }
-    setHeader(name, value) {
-      this._ensureHdrs();
-      validateHeaderToken(name, value);
-      const origName = String(name);
-      const lk = origName.toLowerCase();
-      if (this._hdrs[lk] === undefined) this._hdrOrder.push(lk);
-      this._hdrs[lk] = [origName, value];
-    }
-    getHeader(name) {
-      if (this._hdrs === null) {
-        if (this._fastPairs === null) return undefined;
-        this._ensureHdrs();
-      }
-      const e = this._hdrs[String(name).toLowerCase()];
-      return e ? e[1] : undefined;
-    }
-    removeHeader(name) {
-      if (this._hdrs === null) {
-        if (this._fastPairs === null) return;
-        this._ensureHdrs();
-      }
-      const lk = String(name).toLowerCase();
-      if (this._hdrs[lk] !== undefined) {
-        delete this._hdrs[lk];
-        const idx = this._hdrOrder.indexOf(lk);
-        if (idx !== -1) this._hdrOrder.splice(idx, 1);
-      }
     }
     _write(chunk, encoding, cb) {
       const buf = Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk, encoding || 'utf8');
@@ -1456,7 +1415,7 @@
   };
 
   const httpModule = {
-    METHODS, STATUS_CODES, IncomingMessage, ServerResponse, ClientRequest,
+    METHODS, STATUS_CODES, IncomingMessage, OutgoingMessage, ServerResponse, ClientRequest,
     Server: HttpServer, Agent, globalAgent: globalHttpAgent,
     createServer: (opts, cb) => new HttpServer(opts, cb),
     request: httpRequest,
