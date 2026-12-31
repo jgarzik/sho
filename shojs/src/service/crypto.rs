@@ -44,6 +44,26 @@ fn normalize_hash_alg(alg: &str) -> String {
 pub(super) fn handle_crypto_hash(body: &[u8], out: &mut Vec<u8>) -> Result<(), ServiceError> {
     let mut r = SliceReader::new(body);
     let alg = normalize_hash_alg(r.read_len8_str()?);
+    if matches!(alg.as_str(), "shake128" | "shake256") {
+        use shake::{ExtendableOutput, Shake128, Shake256, Update};
+        let len = r.read_u32()? as usize;
+        if len > super::MAX_SVC_REPLY_BYTES.saturating_sub(out.len()) {
+            return Err(ServiceError::new("digest exceeds service reply limit"));
+        }
+        let start = out.len();
+        out.resize(start + len, 0);
+        let data = r.read_rest();
+        if alg == "shake128" {
+            Shake128::default()
+                .chain(data)
+                .finalize_xof_into(&mut out[start..]);
+        } else {
+            Shake256::default()
+                .chain(data)
+                .finalize_xof_into(&mut out[start..]);
+        }
+        return Ok(());
+    }
     let data = r.read_rest();
     match alg.as_str() {
         "md5" => out.extend_from_slice(&Md5::digest(data)),

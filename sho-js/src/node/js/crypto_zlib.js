@@ -14,21 +14,40 @@
   }
 
   class Hash {
-    constructor(alg) { this._alg = String(alg); this._chunks = []; this._finalized = false; }
+    constructor(alg, options) {
+      this._alg = String(alg);
+      this._chunks = [];
+      this._finalized = false;
+      const name = this._alg.toLowerCase().replace('-', '');
+      if (name === 'shake128' || name === 'shake256') {
+        const size = options?.outputLength;
+        if (size !== undefined && typeof size !== 'number') {
+          const err = new TypeError('outputLength must be a number');
+          err.code = 'ERR_INVALID_ARG_TYPE';
+          throw err;
+        }
+        if (size !== undefined && (size >>> 0) !== size) {
+          const err = new RangeError('outputLength must be a uint32');
+          err.code = 'ERR_OUT_OF_RANGE';
+          throw err;
+        }
+        this._outputLength = size;
+      }
+    }
     update(data, enc) {
       if (this._finalized) throw new Error('Digest already called');
       this._chunks.push(toBufCopy(data, enc));
       return this;
     }
-    copy() {
-      const h = new Hash(this._alg);
+    copy(options) {
+      const h = new Hash(this._alg, options);
       h._chunks = this._chunks.slice();
       return h;
     }
     digest(enc) {
       this._finalized = true;
       const input = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks);
-      const u8 = b.cryptoHash(this._alg, input);
+      const u8 = b.cryptoHash(this._alg, input, this._outputLength);
       return enc ? b.decodeBytes(u8, 0, u8.length, enc) : wrapBuf(u8);
     }
   }
@@ -92,9 +111,9 @@
     get subtle() { return g.crypto.subtle; },
     getRandomValues(arr) { return g.crypto.getRandomValues(arr); },
     randomUUID() { return g.crypto.randomUUID(); },
-    getHashes: () => ['md5', 'sha1', 'sha256', 'sha384', 'sha512'],
+    getHashes: () => ['md5', 'sha1', 'sha256', 'sha384', 'sha512', 'shake128', 'shake256'],
     getCiphers: () => ['aes-128-gcm', 'aes-256-gcm', 'chacha20-poly1305', 'aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc', 'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr'],
-    createHash: (alg) => new Hash(alg),
+    createHash: (alg, options) => new Hash(alg, options),
     hash: (alg, data, outEnc = 'hex') => new Hash(alg).update(data).digest(outEnc === 'buffer' ? undefined : outEnc),
     createHmac: (alg, key) => new Hmac(alg, key),
     createCipheriv: (alg, key, iv) => new CipherBase(true, alg, key, iv),

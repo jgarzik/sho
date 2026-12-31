@@ -3561,3 +3561,29 @@ console.log(list.join(','), list === other);
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("png,jpg true\n"));
 }
+
+#[test]
+fn ab_shake_hashes_use_configurable_output_lengths() {
+    let tmp = TempDir::new("shake");
+    let script = tmp.path().join("hash.cjs");
+    fs::write(
+        &script,
+        r#"
+const crypto = require('node:crypto');
+for (const alg of ['shake128', 'shake256']) {
+  console.log(crypto.getHashes().includes(alg));
+  console.log(crypto.createHash(alg).update('abc').digest('hex'));
+  for (const outputLength of [0, 16, 48]) {
+    const h = crypto.createHash(alg, {outputLength}).update('a');
+    console.log(h.update('bc').digest('base64'));
+  }
+  for (const outputLength of [-1, 1.5, '16']) {
+    try { crypto.createHash(alg, {outputLength}) }
+    catch (e) { console.log(e.code) }
+  }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}
