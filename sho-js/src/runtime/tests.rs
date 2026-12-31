@@ -689,6 +689,7 @@ fn delazified_script_uses_library_tier_up_weight() {
         import_ns_names: Vec::new(),
         module_meta: None,
         module_specifier: None,
+        module_entry: None,
         hotness: 0,
         tier_up_threshold: 262_144,
         wasm_bytes: 2048,

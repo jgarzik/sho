@@ -1703,16 +1703,20 @@
     return b.resolveModule(String(request), parentDir || b.cwd(), false);
   }
 
-  // The runtime records script transitions, without source coordinates.
+  // A site represents a module transition, anchored at module entry.
   class CallSite {
-    constructor(file) { this.file = file; }
+    constructor([file, line, column]) {
+      this.file = file;
+      this.line = line;
+      this.column = column;
+    }
     getFileName() { return this.file; }
     getScriptNameOrSourceURL() { return this.file; }
     getFunctionName() { return null; }
     getMethodName() { return null; }
     getTypeName() { return null; }
-    getLineNumber() { return null; }
-    getColumnNumber() { return null; }
+    getLineNumber() { return this.line; }
+    getColumnNumber() { return this.column; }
     isToplevel() { return true; }
     isConstructor() { return false; }
     isEval() { return false; }
@@ -1725,7 +1729,7 @@
   const stackDescriptor = Object.getOwnPropertyDescriptor;
   b.setNodeHook('captureStackTrace', function captureStackTrace(target, omit) {
     const active = b.captureStackFiles(omit);
-    if (!active.length && CjsModule._main) active.push(CjsModule._main.filename);
+    if (!active.length && CjsModule._main) active.push([CjsModule._main.filename, null, null]);
     // Avoid invoking user-defined limit getters during construction.
     const limit = stackDescriptor(stackError, 'stackTraceLimit')?.value;
     const files = active.slice(0, typeof limit === 'number' ? Math.max(0, limit) : 0);

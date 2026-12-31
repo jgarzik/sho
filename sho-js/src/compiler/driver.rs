@@ -53,6 +53,7 @@ struct ScriptModuleContext {
     import_ns_names: Vec<String>,
     module_meta: Option<GcRef>,
     module_specifier: Option<String>,
+    module_entry: Option<(u32, u32)>,
 }
 
 fn compute_tier_up_threshold(num_funcs: usize, wasm_bytes: usize) -> u32 {
@@ -288,6 +289,7 @@ fn instantiate_and_run_compiled(
             import_ns_names: mod_ctx.import_ns_names,
             module_meta: mod_ctx.module_meta,
             module_specifier: mod_ctx.module_specifier,
+            module_entry: mod_ctx.module_entry,
             hotness,
             tier_up_threshold,
             wasm_bytes,
@@ -388,6 +390,9 @@ fn eval_script_source_inner(
         global_this,
         None,
         ScriptModuleContext {
+            module_entry: module_specifier
+                .as_ref()
+                .and_then(|_| CompiledScript::cjs_entry(src)),
             module_specifier,
             ..ScriptModuleContext::default()
         },
@@ -427,6 +432,7 @@ pub fn delazify_function(
             import_ns_names: parent.import_ns_names.clone(),
             module_meta: parent.module_meta,
             module_specifier: parent.module_specifier.clone(),
+            module_entry: parent.module_entry,
         };
         (src, entry, mod_ctx)
     };
@@ -610,6 +616,7 @@ pub fn delazify_function(
             import_ns_names: mod_ctx.import_ns_names,
             module_meta: mod_ctx.module_meta,
             module_specifier: mod_ctx.module_specifier,
+            module_entry: mod_ctx.module_entry,
             hotness: 0,
             tier_up_threshold,
             wasm_bytes,
@@ -684,6 +691,7 @@ pub fn eval_direct_source(
                 import_ns_names,
                 module_meta: meta_obj,
                 module_specifier: Some(specifier),
+                module_entry: None,
             }
         })
         .unwrap_or_default();
@@ -981,6 +989,7 @@ pub fn compile_and_instantiate_module(
             import_ns_names: ns_imports.iter().map(|i| i.local_name.clone()).collect(),
             module_meta: meta_obj,
             module_specifier: Some(specifier.to_owned()),
+            module_entry: source.as_deref().map(CompiledScript::module_entry),
             hotness: 0,
             tier_up_threshold,
             wasm_bytes,

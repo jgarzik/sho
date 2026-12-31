@@ -39,11 +39,11 @@ pub(super) fn b_capture_stack_files(
     let mut files = Vec::new();
     for index in (0..rt.active_scripts.len()).rev() {
         let id = rt.active_scripts[index] as usize;
-        let Some(name) = rt
+        let Some((name, entry)) = rt
             .scripts
             .get(id)
             .and_then(Option::as_ref)
-            .and_then(|script| script.module_specifier.clone())
+            .and_then(|s| Some((s.module_specifier.clone()?, s.module_entry)))
         else {
             continue;
         };
@@ -58,7 +58,15 @@ pub(super) fn b_capture_stack_files(
         }
         let file = rt.alloc_string(name);
         rt.root(file)?;
-        files.push(file);
+        let (line, column) = entry.map_or((JsValue::NULL, JsValue::NULL), |(l, c)| {
+            (
+                JsValue::from_number(l as f64),
+                JsValue::from_number(c as f64),
+            )
+        });
+        let site = rt.alloc_array(vec![file, line, column]);
+        rt.root(site)?;
+        files.push(site);
     }
     Ok(rt.alloc_array(files))
 }

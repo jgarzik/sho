@@ -68,6 +68,9 @@ pub(crate) fn run_script_tier0(
                 import_namespaces: Vec::new(),
                 import_ns_names: Vec::new(),
                 module_meta: None,
+                module_entry: module_specifier
+                    .as_ref()
+                    .and_then(|_| CompiledScript::cjs_entry(src)),
                 module_specifier,
                 hotness: u32::MAX,
                 tier_up_threshold: u32::MAX,
@@ -159,6 +162,7 @@ pub(crate) fn run_direct_tier0(
                 import_ns_names: Vec::new(),
                 module_meta: None,
                 module_specifier: None,
+                module_entry: None,
                 hotness: u32::MAX,
                 tier_up_threshold: u32::MAX,
                 wasm_bytes: 0,

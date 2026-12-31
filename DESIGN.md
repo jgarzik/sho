@@ -429,7 +429,8 @@ sharing wire contracts from a single source of truth:
     complete coverage of Node APIs or support for native addons.
   - Supports CommonJS compilation hooks, module subclasses and lazy
     stack formatting. Call sites describe active module transitions.
-    Source coordinates and individual frames inside a module are unavailable.
+    Coordinates refer to the first non-whitespace character of the module.
+    Individual call sites and their instruction positions remain unavailable.
     Async hooks observe explicit `AsyncResource` lifecycles. The `v8` module
     exposes the configured runtime memory budget as `heap_size_limit`.
     The `http2` module supplies header, method and status constants only.

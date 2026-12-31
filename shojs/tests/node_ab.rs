@@ -3430,3 +3430,21 @@ console.log(Module._nodeModulePaths('/').join(' '));
         )),
     );
 }
+
+#[test]
+fn ab_stack_sites_locate_module_entry_after_leading_whitespace() {
+    let tmp = TempDir::new("entry_position");
+    let script = tmp.path().join("check.cjs");
+    fs::write(tmp.path().join("entry.cjs"), "\n\n  new Error('x').stack;").unwrap();
+    fs::write(
+        &script,
+        r#"
+Error.prepareStackTrace = (_, [site]) => {
+  console.log(site.getLineNumber(), site.getColumnNumber());
+};
+require('./entry.cjs');
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("3 3\n"));
+}

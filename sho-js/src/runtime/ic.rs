@@ -331,6 +331,8 @@ pub struct CompiledScript {
     pub module_meta: Option<GcRef>,
     /// Canonical module specifier for lexical dynamic `import()` resolution.
     pub module_specifier: Option<String>,
+    /// First non-whitespace location in the original module (one-based).
+    pub module_entry: Option<(u32, u32)>,
     /// Invocation counter for dynamic Tier-1 -> Cranelift Tier-2 promotion
     /// (`u32::MAX` once promoted or already Cranelift AOT).
     pub hotness: u32,
@@ -906,5 +908,32 @@ impl super::Runtime {
         for _ in 0..unloaded_unopt {
             self.dec_unoptimized_scripts();
         }
+    }
+}
+
+impl CompiledScript {
+    pub(crate) fn module_entry(source: &str) -> (u32, u32) {
+        let (mut line, mut column) = (1, 1);
+        let mut previous_cr = false;
+        for c in source.chars() {
+            match c {
+                '\n' if previous_cr => {}
+                '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+                    line += 1;
+                    column = 1;
+                }
+                c if c.is_whitespace() || c == '\u{feff}' => column += 1,
+                _ => break,
+            }
+            previous_cr = c == '\r';
+        }
+        (line, column)
+    }
+
+    pub(crate) fn cjs_entry(wrapped: &str) -> Option<(u32, u32)> {
+        // The synthetic CommonJS function header occupies one line.
+        wrapped
+            .split_once('\n')
+            .map(|(_, src)| Self::module_entry(src))
     }
 }
