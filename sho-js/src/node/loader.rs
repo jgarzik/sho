@@ -446,12 +446,22 @@ fn resolve_package_entry(
     subpath: &str,
     conds: &[String],
     is_esm: bool,
+    local_request: Option<(&str, &str)>,
 ) -> Result<Option<String>, ResolveError> {
     let pkg_json_path = format!("{pkg_dir}/package.json");
     if let Some(text) = read_text_file(rt, &pkg_json_path) {
         match resolve_pkg_json_target(rt, &text, subpath, conds, true) {
             PkgTarget::ExportsMatch(target) => {
-                return resolve_mapped_file(rt, pkg_dir, &target).map(Some);
+                let path = resolve_mapped_file(rt, pkg_dir, &target)?;
+                // Cache only direct, non-symlinked exports. Ancestor
+                // lookups must notice a nearer package installed later.
+                if let Some((parent, request)) = local_request
+                    && path == normalize_posix_path(&format!("{pkg_dir}/{target}"))
+                    && let Some(node) = crate::node::node_state_mut(rt)
+                {
+                    node.last_export = Some((parent.to_owned(), request.to_owned(), path.clone()));
+                }
+                return Ok(Some(path));
             }
             PkgTarget::NotExported => return Err(not_exported(pkg_dir, subpath)),
             PkgTarget::Main(target) => {
@@ -698,6 +708,17 @@ pub fn resolve_module(
     parent_dir: &str,
     is_esm: bool,
 ) -> Result<String, ResolveError> {
+    // CJS resolution still tests file existence, even on a hot manifest.
+    // Conditions and capabilities are fixed for this NodeState.
+    if !is_esm
+        && let Some((parent, name, path)) =
+            crate::node::node_state(rt).and_then(|node| node.last_export.as_ref())
+        && parent == parent_dir
+        && name == request
+        && path_is_file(rt, path)
+    {
+        return Ok(path.clone());
+    }
     resolve_module_inner(rt, request, parent_dir, is_esm, 0)
 }
 
@@ -785,13 +806,14 @@ fn resolve_module_inner(
     }
 
     let mut cur = base_dir;
-    for _ in 0..64 {
+    for level in 0..64 {
         let pkg_dir = if cur == "/" {
             format!("/node_modules/{pkg_name}")
         } else {
             format!("{cur}/node_modules/{pkg_name}")
         };
-        if let Some(found) = resolve_package_entry(rt, &pkg_dir, &subpath, &conds, is_esm)? {
+        let local = (!is_esm && level == 0).then_some((cur.as_str(), request));
+        if let Some(found) = resolve_package_entry(rt, &pkg_dir, &subpath, &conds, is_esm, local)? {
             return Ok(found);
         }
         if cur == "/" || cur == "." {
@@ -855,7 +877,19 @@ pub fn resolve_node_esm_specifier(
         return Ok(resolve_module(rt, raw_spec, &base_dir, true).unwrap_or(joined));
     }
 
-    resolve_module(rt, raw_spec, &base_dir, true).map_err(|err| esm_resolution_error(rt, err))
+    // A loaded namespace remains importable after the source disappears.
+    let key = (base_dir, spec);
+    if let Some(path) = crate::node::node_state(rt).and_then(|node| node.esm_paths.get(&key))
+        && rt.module_records.contains_key(path)
+    {
+        return Ok(path.clone());
+    }
+    let resolved =
+        resolve_module(rt, raw_spec, &key.0, true).map_err(|err| esm_resolution_error(rt, err))?;
+    if let Some(node) = crate::node::node_state_mut(rt) {
+        node.esm_paths.insert(key, resolved.clone());
+    }
+    Ok(resolved)
 }
 
 fn esm_resolution_error(rt: &mut Runtime, err: ResolveError) -> JsThrow {

@@ -1677,8 +1677,20 @@
   });
 
   function makeRequireFunction(mod) {
+    // A loaded module survives unlink. Always consult the public cache
+    // so deletion forces a new resolution and failed loads can be retried.
+    const paths = Object.create(null);
+    const dir = mod && mod.path;
     function require(id) {
-      return loadCjsModule(id, mod, false);
+      if (typeof id !== 'string' || !mod || mod.path !== dir) {
+        return loadCjsModule(id, mod, false);
+      }
+      const path = paths[id];
+      if (path !== undefined) {
+        const cached = CjsModule._cache[path];
+        if (cached !== undefined) return cached.exports;
+      }
+      return loadCjsModule(id, mod, false, paths);
     }
     require.resolve = function resolve(id) {
       return resolveCjsFilename(id, mod ? mod.path : b.cwd());
@@ -1721,11 +1733,12 @@
     mod.exports = wasmInst.exports;
   };
 
-  function loadCjsModule(request, parent, isMain) {
+  function loadCjsModule(request, parent, isMain, paths) {
     const resolved = resolveCjsFilename(request, parent ? parent.path : b.cwd());
     if (resolved.startsWith('node:')) {
       return internal.loadBuiltin(resolved);
     }
+    if (paths) paths[request] = resolved;
     if (Object.prototype.hasOwnProperty.call(CjsModule._cache, resolved)) {
       return CjsModule._cache[resolved].exports;
     }

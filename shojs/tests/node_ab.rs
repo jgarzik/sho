@@ -2420,3 +2420,67 @@ for (const name of ['mapped/private/x', 'mapped/blocked', 'mapped/invalid',
         )),
     );
 }
+
+#[test]
+fn ab_cached_require_tracks_module_eviction() {
+    let tmp = TempDir::new("package-cache");
+    let root = tmp.path();
+    let pkg = root.join("node_modules/cacheable");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("package.json"), r#"{"exports":"./entry.cjs"}"#).unwrap();
+    fs::write(pkg.join("entry.cjs"), "module.exports = {}").unwrap();
+    let script = root.join("main.cjs");
+    fs::write(
+        &script,
+        r#"
+const fs = require('node:fs');
+const path = require.resolve('cacheable');
+const first = require('cacheable');
+// Leave Node's transient main-module stat cache before changing files.
+setImmediate(() => {
+  fs.unlinkSync(path);
+  console.log(require('cacheable') === first);
+  try { require.resolve('cacheable'); } catch (e) { console.log(e.code); }
+  delete require.cache[path];
+  try { require('cacheable'); } catch (e) { console.log(e.code); }
+  fs.writeFileSync(path, 'module.exports = 17');
+  console.log(require('cacheable'));
+  fs.writeFileSync(path, 'module.exports = {}');
+});
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND\n17\n"),
+    );
+}
+
+#[test]
+fn ab_repeated_dynamic_import_preserves_namespace_after_unlink() {
+    let tmp = TempDir::new("esm-cache");
+    let root = tmp.path();
+    let pkg = root.join("node_modules/cacheable");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("package.json"), r#"{"exports":"./entry.mjs"}"#).unwrap();
+    fs::write(pkg.join("entry.mjs"), "export default 11").unwrap();
+    let script = root.join("main.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from 'node:fs';
+const a = await import('cacheable');
+const path = './node_modules/cacheable/entry.mjs';
+fs.unlinkSync(path);
+try {
+  console.log(a === await import('cacheable'), a.default);
+} finally {
+  fs.writeFileSync(path, 'export default 11');
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true 11\n"));
+}
