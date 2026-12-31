@@ -963,10 +963,16 @@
   proc.execArgv = Array.isArray(boot.execArgv) ? boot.execArgv.slice() : [];
   internal.sandboxArgv = Array.isArray(boot.sandboxArgv) ? boot.sandboxArgv.slice() : [];
   proc.env = b.createEnvProxy();
+  proc.getuid = () => getOsInfo().uid;
+  proc.getgid = () => getOsInfo().gid;
   proc.platform = 'linux';
   proc.arch = 'x64';
-  proc.version = 'v22.0.0';
-  proc.versions = { node: '22.0.0', shojs: '0.1.0', v8: '0.0.0', modules: '127' };
+  // Node 22.12 enabled synchronous require(esm) and module.exports interop.
+  proc.versions = {
+    node: '22.12.0', shojs: '0.1.0', v8: '0.0.0', modules: '127'
+  };
+  proc.version = 'v' + proc.versions.node;
+  proc.features = { require_module: true };
   proc.release = { name: 'node' };
   proc.stdout = makeStdioWritable(1);
   proc.stderr = makeStdioWritable(2);
@@ -1430,7 +1436,7 @@
     if (t === 'boolean' || t === 'number') return Object.is(val, -0) ? '-0' : String(val);
     if (t === 'bigint') return `${val}n`;
     if (t === 'symbol') return val.toString();
-    if (t === 'string') return depth < 0 ? val : `'${val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+    if (t === 'string') return `'${val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
     if (t === 'function') return `[Function: ${val.name || '(anonymous)'}]`;
     if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
     if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
@@ -1463,7 +1469,11 @@
       const keys = Object.keys(val);
       if (keys.length === 0) return '{}';
       const parts = keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : inspectValue(k, 0, seen)}: ${inspectValue(val[k], depth - 1, seen)}`);
-      return `{ ${parts.join(', ')} }`;
+      const flat = '{ ' + parts.join(', ') + ' }';
+      const indent = '  '.repeat(seen.size - 1);
+      if (flat.length + indent.length <= 80 && !flat.includes('\n')) return flat;
+      const pad = indent + '  ';
+      return '{\n' + pad + parts.join(',\n' + pad) + '\n' + indent + '}';
     } finally {
       seen.delete(val);
     }
@@ -1509,6 +1519,11 @@
       this._timers = new Map();
       this._counts = new Map();
       this._indent = 0;
+      for (const key of Object.getOwnPropertyNames(Console.prototype)) {
+        if (key !== 'constructor' && !key.startsWith('_')) {
+          this[key] = this[key].bind(this);
+        }
+      }
     }
     _write(stream, text) {
       const pad = this._indent > 0 ? '  '.repeat(this._indent) : '';

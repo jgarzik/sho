@@ -2523,6 +2523,50 @@ try { require('alias/async'); } catch (e) { console.log(e.code); }
 }
 
 #[test]
+fn ab_process_identity_and_legacy_constants() {
+    let tmp = TempDir::new("identity");
+    let script = tmp.path().join("identity.cjs");
+    fs::write(
+        &script,
+        r#"
+const user = require('os').userInfo();
+console.log(process.getuid() === user.uid, process.getgid() === user.gid);
+const c = require('constants');
+console.log(c.hasOwnProperty('O_RDONLY'), c.O_RDONLY, c.ENOENT, c.SIGINT, c === require('node:constants'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true\ntrue 0 2 2 true\n"));
+}
+
+#[test]
+fn ab_detached_console_formats_nested_arguments() {
+    let tmp = TempDir::new("inspect");
+    let script = tmp.path().join("log.cjs");
+    fs::write(
+        &script,
+        r#"
+const log = console.log;
+log('parsed', {foo: 'bar', argv: {
+  remain: ['file'], cooked: ['--foo', 'bar', '--', 'file'],
+  original: ['--foo=bar', '--', 'file']
+}});
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "parsed {\n  foo: 'bar',\n  argv: {\n    remain: [ 'file' ],\n",
+            "    cooked: [ '--foo', 'bar', '--', 'file' ],\n",
+            "    original: [ '--foo=bar', '--', 'file' ]\n  }\n}\n"
+        )),
+    );
+}
+
+#[test]
 fn ab_named_function_expressions_keep_the_original_closure() {
     let tmp = TempDir::new("self");
     let script = tmp.path().join("self.cjs");
@@ -2614,4 +2658,45 @@ catch (e) { console.log(e.name); }
             "ci-job\n3 1 2\n6\nTypeError\nundefined\n"
         )),
     );
+}
+
+#[test]
+fn ab_version_metadata_matches_synchronous_module_support() {
+    let tmp = TempDir::new("version");
+    let script = tmp.path().join("version.cjs");
+    fs::write(
+        &script,
+        r#"
+const [major, minor] = process.versions.node.split('.').map(Number);
+console.log(process.version === 'v' + process.versions.node,
+  major > 22 || (major === 22 && minor >= 12) || (major === 20 && minor >= 19),
+  process.features.require_module);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true true\n"));
+}
+
+#[test]
+fn ab_numeric_open_flags_use_linux_values() {
+    let tmp = TempDir::new("flags");
+    let script = tmp.path().join("flags.cjs");
+    fs::write(
+        &script,
+        r#"
+const fs = require('node:fs');
+const c = fs.constants;
+const fd = fs.openSync('test', c.O_CREAT | c.O_EXCL | c.O_WRONLY);
+fs.writeSync(fd, Buffer.from('hello'));
+fs.closeSync(fd);
+const r = fs.openSync('test', c.O_RDONLY);
+const buf = Buffer.alloc(5);
+fs.readSync(r, buf, 0, 5, 0);
+fs.closeSync(r);
+fs.unlinkSync('test');
+console.log(buf.toString(), c.O_WRONLY, c.O_CREAT, c.O_EXCL);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("hello 1 64 128\n"));
 }
