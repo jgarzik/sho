@@ -3539,3 +3539,25 @@ catch (e) { console.log(e.message) }
         Some("true\nstring item0\nstring 2\n{\"items\":[\"item0\",null]}\ncaught\n"),
     );
 }
+
+#[test]
+fn ab_json_module_attributes_on_static_imports_and_exports() {
+    let tmp = TempDir::new("json_module");
+    let script = tmp.path().join("check.mjs");
+    fs::write(tmp.path().join("list.json"), r#"["png","jpg"]"#).unwrap();
+    fs::write(
+        tmp.path().join("relay.mjs"),
+        "export { default as list } from './list.json' with { 'type': 'json', };",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        r#"
+import list from './list.json' with {type: 'json'};
+import {list as other} from './relay.mjs';
+console.log(list.join(','), list === other);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("png,jpg true\n"));
+}
