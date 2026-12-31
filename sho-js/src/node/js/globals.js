@@ -1680,9 +1680,18 @@
     // A loaded module survives unlink. Always consult the public cache
     // so deletion forces a new resolution and failed loads can be retried.
     const paths = Object.create(null);
-    const dir = mod && mod.path;
+    const dir = mod.path;
+    let lastId = paths;
+    let lastPath;
     function require(id) {
-      if (typeof id !== 'string' || !mod || mod.path !== dir) {
+      if (id === lastId && mod.path === dir) {
+        const cached = CjsModule._cache[lastPath];
+        if (cached !== undefined) return cached.exports;
+      }
+      return lookup(id);
+    }
+    function lookup(id) {
+      if (typeof id !== 'string' || mod.path !== dir) {
         return loadCjsModule(id, mod, false);
       }
       const path = paths[id];
@@ -1690,7 +1699,12 @@
         const cached = CjsModule._cache[path];
         if (cached !== undefined) return cached.exports;
       }
-      return loadCjsModule(id, mod, false, paths);
+      const value = loadCjsModule(id, mod, false, paths);
+      if (paths[id] !== undefined) {
+        lastPath = paths[id];
+        lastId = id;
+      }
+      return value;
     }
     require.resolve = function resolve(id) {
       return resolveCjsFilename(id, mod ? mod.path : b.cwd());
