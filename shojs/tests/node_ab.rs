@@ -3818,3 +3818,21 @@ for (const maxOutputLength of [0, '1', 128]) {
     );
     assert_ab_file(&script, &[], 0, Some(expected));
 }
+
+#[test]
+fn ab_invalid_url_errors_expose_input_separately() {
+    let tmp = TempDir::new("invalid_url");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+for (const input of ['//example.org', 'https://[bad', 'http://host:abc']) {
+  try { new URL(input) }
+  catch (e) { console.log(e.message, e.code, e.input === input) }
+}
+"#,
+    )
+    .unwrap();
+    let line = "Invalid URL ERR_INVALID_URL true\n";
+    assert_ab_file(&script, &[], 0, Some(&line.repeat(3)));
+}
