@@ -423,6 +423,10 @@ sharing wire contracts from a single source of truth:
     test_runner}.rs`, `sandbox.rs`, `code_cache.rs` (HMAC-SHA256 disk cache),
     `tls_provider.rs`, and inline `service/` (`HostServiceBroker` over
     `OP_IPC_CALL`).
+  - Reports a Node 22.12.0 compatibility target for synchronous
+    `require(esm)` interop and identifies itself in `process.versions.shojs`.
+    The version selects package compatibility paths. It does not guarantee
+    complete coverage of Node APIs or support for native addons.
   - Resolves package maps with runtime-local conditions. The fallible
     `try_resolve_module` hook propagates Node errors during linking and
     rejects dynamic imports. Other hosts can use `on_resolve_module`.
