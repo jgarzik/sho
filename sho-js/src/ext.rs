@@ -128,6 +128,9 @@ pub struct HostClassOps {
 /// Host ES module specifier resolver hook: `(rt, referrer, specifier) -> resolved`.
 pub type HostResolveModuleHook = fn(&mut Runtime, Option<&str>, &str) -> String;
 
+/// Host resolver capable of throwing a JS exception during linking.
+pub type TryResolveModuleHook = fn(&mut Runtime, Option<&str>, &str) -> JsResult<String>;
+
 /// Host script-entry interceptor hook: `(rt, source) -> Ok(Some(val)) | Ok(None)`.
 pub type HostRunScriptEntryHook = fn(&mut Runtime, &str) -> JsResult<Option<JsValue>>;
 
@@ -167,6 +170,8 @@ pub struct HostRuntimeHooks {
     pub on_uncaught_error: Option<fn(&mut Runtime, JsValue)>,
     /// Resolves an ES module specifier via host rules (e.g. Node ESM resolution).
     pub on_resolve_module: Option<HostResolveModuleHook>,
+    /// Takes precedence over the infallible resolver when installed.
+    pub try_resolve_module: Option<TryResolveModuleHook>,
     /// Loads a host-backed ES/CJS/JSON/WASM module record into `rt`.
     pub on_load_module: Option<fn(&mut Runtime, &str) -> JsResult<bool>>,
     /// Exposes `file://` URLs plus `filename`/`dirname` on `import.meta` for

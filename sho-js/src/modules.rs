@@ -443,15 +443,18 @@ fn collect_var_names_in_stmt(stmt: &Stmt, out: &mut Vec<String>) {
     }
 }
 
-fn resolve_spec(rt: &mut Runtime, referrer: Option<&str>, spec: &str) -> String {
+fn resolve_spec(rt: &mut Runtime, referrer: Option<&str>, spec: &str) -> JsResult<String> {
+    if let Some(resolve) = rt.host_hooks.try_resolve_module {
+        return resolve(rt, referrer, spec);
+    }
     if let Some(resolve) = rt.host_hooks.on_resolve_module {
-        resolve(rt, referrer, spec)
+        Ok(resolve(rt, referrer, spec))
     } else {
-        resolve_specifier(referrer, spec)
+        Ok(resolve_specifier(referrer, spec))
     }
 }
 
-fn collect_module_deps(rt: &mut Runtime, spec: &str, prog: &Program) -> Vec<String> {
+fn collect_module_deps(rt: &mut Runtime, spec: &str, prog: &Program) -> JsResult<Vec<String>> {
     let mut deps = Vec::new();
     let mut seen = HashSet::default();
     for stmt in &prog.body {
@@ -465,13 +468,13 @@ fn collect_module_deps(rt: &mut Runtime, spec: &str, prog: &Program) -> Vec<Stri
             _ => None,
         };
         if let Some(raw) = raw_src {
-            let resolved = resolve_spec(rt, Some(spec), raw);
+            let resolved = resolve_spec(rt, Some(spec), raw)?;
             if seen.insert(resolved.clone()) {
                 deps.push(resolved);
             }
         }
     }
-    deps
+    Ok(deps)
 }
 
 fn parse_graph(
@@ -510,7 +513,7 @@ fn parse_graph(
             return Err(JsThrow);
         }
     };
-    let deps = collect_module_deps(rt, spec, &prog);
+    let deps = collect_module_deps(rt, spec, &prog)?;
     parsed.insert(spec.to_owned(), prog);
     order.push(spec.to_owned());
     for dep in deps {
@@ -719,7 +722,7 @@ fn link_new_modules_inner(
         let mut imp_map: HashMap<String, (String, Option<String>)> = HashMap::default();
         for stmt in &prog.body {
             if let Stmt::ImportDecl { specifiers, source } = stmt {
-                let dep = resolve_spec(rt, Some(spec), source);
+                let dep = resolve_spec(rt, Some(spec), source)?;
                 for sp in specifiers {
                     match sp {
                         ImportSpecifier::Default(local) => {
@@ -836,7 +839,7 @@ fn link_new_modules_inner(
                     specifiers,
                     source: Some(src),
                 } => {
-                    let dep = resolve_spec(rt, Some(spec), src);
+                    let dep = resolve_spec(rt, Some(spec), src)?;
                     for sp in specifiers {
                         if !export_seen.insert(sp.exported.clone()) {
                             rt.throw_syntax_error(&format!("Duplicate export '{}'", sp.exported));
@@ -907,14 +910,14 @@ fn link_new_modules_inner(
                         rt.throw_syntax_error(&format!("Duplicate export '{a}'"));
                         return Err(JsThrow);
                     }
-                    let dep = resolve_spec(rt, Some(spec), source);
+                    let dep = resolve_spec(rt, Some(spec), source)?;
                     exports.push((a.clone(), ModuleExportTarget::Namespace { module: dep }));
                 }
                 Stmt::ExportAll {
                     alias: None,
                     source,
                 } => {
-                    let dep = resolve_spec(rt, Some(spec), source);
+                    let dep = resolve_spec(rt, Some(spec), source)?;
                     star_exports.push(dep);
                 }
                 _ => {}
@@ -940,14 +943,11 @@ fn link_new_modules_inner(
         }
         // Root `env` and `meta_ref` across GC-triggering allocations until inserted into
         // `rt.module_records`.
-        let saved = rt.shadow.sp();
-        rt.root_push(JsValue::from_object(env))?;
-        // Allocate `import.meta` (`{ url, filename, dirname }` in Node mode).
-        let meta_ref = rt.alloc_object_with_proto(None);
-        if rt.root_push(JsValue::from_object(meta_ref)).is_err() {
-            rt.shadow.pop_to(saved);
-            return Err(JsThrow);
-        }
+        let mut scope = rt.shadow_scope();
+        scope.root(JsValue::from_object(env))?;
+        let meta_ref = scope.alloc_object_with_proto(None);
+        scope.root(JsValue::from_object(meta_ref))?;
+        let rt = &mut *scope;
         let url_sym = rt.interner.intern("url");
         let use_file_urls = rt.host_hooks.import_meta_file_urls && spec.starts_with('/');
         let url_str = if use_file_urls {
@@ -974,7 +974,7 @@ fn link_new_modules_inner(
             install_import_meta_resolve(rt, meta_ref, url_val)?;
         }
 
-        let deps = collect_module_deps(rt, spec, prog);
+        let deps = collect_module_deps(rt, spec, prog)?;
         rt.module_records.insert(
             spec.clone(),
             ModuleRecord {
@@ -993,7 +993,6 @@ fn link_new_modules_inner(
                 eval_promise: None,
             },
         );
-        rt.shadow.pop_to(saved);
         inserted_specs.push(spec.clone());
         local_tables.insert(spec.clone(), locals);
         import_maps.insert(spec.clone(), imp_map);
@@ -1011,7 +1010,7 @@ fn link_new_modules_inner(
             let Stmt::ImportDecl { specifiers, source } = stmt else {
                 continue;
             };
-            let dep = resolve_spec(rt, Some(spec), source);
+            let dep = resolve_spec(rt, Some(spec), source)?;
             for sp in specifiers {
                 match sp {
                     ImportSpecifier::Default(local) => {
@@ -1606,7 +1605,7 @@ fn check_graph_top_level_await(
                 ),
             ));
         }
-        let deps = collect_module_deps(rt, spec, &prog);
+        let deps = collect_module_deps(rt, spec, &prog)?;
         for dep in deps {
             check_graph_top_level_await(rt, &dep, visited)?;
         }
@@ -1798,11 +1797,20 @@ pub fn dynamic_import(
         .or_else(|| rt.module_stack.last().map(String::as_str))
         .or(rt.script_base_spec.as_deref())
         .map(str::to_owned);
-    let resolved = resolve_spec(rt, referrer_owned.as_deref(), raw_specifier);
     let promise_ref = rt.alloc_promise(rt.intrinsics.promise_proto);
     let promise_val = JsValue::from_object(promise_ref);
     let saved = rt.shadow.sp();
     rt.root_push(promise_val)?;
+    let resolved = match resolve_spec(rt, referrer_owned.as_deref(), raw_specifier) {
+        Ok(path) => path,
+        Err(JsThrow) => {
+            let exc = rt.pending_exception;
+            rt.pending_exception = JsValue::UNDEFINED;
+            rt.reject_promise(promise_ref, exc);
+            rt.shadow.pop_to(saved);
+            return Ok(promise_val);
+        }
+    };
     let mut parsed = HashMap::default();
     let mut order = Vec::new();
     let eval_start = (|| -> JsResult<Option<GcRef>> {
@@ -1870,4 +1878,26 @@ pub fn dynamic_import(
     }
     rt.shadow.pop_to(saved);
     Ok(promise_val)
+}
+
+#[test]
+fn failed_link_resolution_releases_temporary_roots() {
+    let mut rt = Runtime::default();
+    let mut parsed = HashMap::default();
+    let prog = parse_module_with_lazy("import 'dep';", rt.lazy_parse_config).unwrap();
+    parsed.insert("entry".to_owned(), prog);
+    rt.host_hooks.try_resolve_module = Some(|rt, _, spec| {
+        rt.host_hooks.try_resolve_module = Some(|rt, _, _| {
+            Err(throw_module_coded_error(
+                rt,
+                "ERR_TEST",
+                "resolution failed",
+            ))
+        });
+        Ok(spec.to_owned())
+    });
+    let saved = rt.shadow.sp();
+    assert!(link_new_modules(&mut rt, &parsed, &["entry".to_owned()]).is_err());
+    assert_eq!(rt.shadow.sp(), saved);
+    assert!(!rt.module_records.contains_key("entry"));
 }

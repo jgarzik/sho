@@ -2317,3 +2317,207 @@ main().catch((err) => { console.error(err); process.exit(1); });
         r#"{"parentExecArgvHasDenyNet":true,"m1":{"preloaded":"yes","netDenied":true,"hasDenyNet":true},"m2":{"preloaded":null,"netDenied":true,"hasDenyNet":true}}"#
     );
 }
+
+#[test]
+fn ab_package_self_reference_and_sync_conditions() {
+    let tmp = TempDir::new("package-self");
+    let root = tmp.path();
+    let nested = root.join("src");
+    let other = root.join("node_modules/@demo/app");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("index.js"), "module.exports = 'other'").unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"@demo/app","exports":{
+          ".":{"module-sync":"./sync.mjs","default":"./fallback.cjs"},
+          "./feature":{"require":"./c.cjs","import":"./i.mjs"}
+        }}"#,
+    )
+    .unwrap();
+    for (file, body) in [
+        ("sync.mjs", "export const value = 'sync'"),
+        ("fallback.cjs", "exports.value = 'fallback'"),
+        ("c.cjs", "module.exports = 'cjs'"),
+        ("i.mjs", "export default 'esm'"),
+    ] {
+        fs::write(root.join(file), body).unwrap();
+    }
+    let script = nested.join("main.mjs");
+    fs::write(
+        &script,
+        r#"
+import { createRequire } from 'node:module';
+import { value } from '@demo/app';
+import feature from '@demo/app/feature';
+const require = createRequire(import.meta.url);
+console.log(value, require('@demo/app').value, feature,
+            require('@demo/app/feature'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("sync sync esm cjs\n"));
+
+    fs::write(nested.join("package.json"), "{}").unwrap();
+    fs::write(&script, "import x from '@demo/app'; console.log(x)").unwrap();
+    assert_ab_file(&script, &[], 0, Some("other\n"));
+}
+
+#[test]
+fn ab_package_private_imports_and_export_errors() {
+    let tmp = TempDir::new("package-map");
+    let root = tmp.path();
+    let pkg = root.join("node_modules/mapped");
+    fs::create_dir_all(pkg.join("private")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r##"{"imports":{"#local":"./local.mjs"}}"##,
+    )
+    .unwrap();
+    fs::write(root.join("local.mjs"), "export default 42").unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"exports":{
+        "./*":"./*.js","./private/*":null,
+        "./invalid":"index.js","./missing":"./index",
+        "./blocked":{"node":null,"default":"./index.js"},
+        "./traversal":"./private/../index.js"
+    }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("private/x.js"), "module.exports = 1").unwrap();
+    fs::write(pkg.join("index.js"), "module.exports = 2").unwrap();
+    let script = root.join("main.mjs");
+    fs::write(
+        &script,
+        r#"
+import { createRequire } from 'node:module';
+import local from '#local';
+const require = createRequire(import.meta.url);
+try {
+  console.log(local, import.meta.resolve('#local').endsWith('/local.mjs'));
+} catch (e) { console.log(e.code); }
+for (const name of ['mapped/private/x', 'mapped/blocked', 'mapped/invalid',
+                    'mapped/traversal', 'mapped/missing']) {
+  try { console.log(require(name)); } catch (e) { console.log(e.code); }
+  try { await import(name); console.log('loaded'); }
+  catch (e) { console.log(e.code); }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "42 true\n",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED\nERR_PACKAGE_PATH_NOT_EXPORTED\n",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED\nERR_PACKAGE_PATH_NOT_EXPORTED\n",
+            "ERR_INVALID_PACKAGE_TARGET\nERR_INVALID_PACKAGE_TARGET\n",
+            "ERR_INVALID_PACKAGE_TARGET\nERR_INVALID_PACKAGE_TARGET\n",
+            "MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\n"
+        )),
+    );
+}
+
+#[test]
+fn ab_cached_require_tracks_module_eviction() {
+    let tmp = TempDir::new("package-cache");
+    let root = tmp.path();
+    let pkg = root.join("node_modules/cacheable");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("package.json"), r#"{"exports":"./entry.cjs"}"#).unwrap();
+    fs::write(pkg.join("entry.cjs"), "module.exports = {}").unwrap();
+    let script = root.join("main.cjs");
+    fs::write(
+        &script,
+        r#"
+const fs = require('node:fs');
+const path = require.resolve('cacheable');
+const first = require('cacheable');
+// Leave Node's transient main-module stat cache before changing files.
+setImmediate(() => {
+  fs.unlinkSync(path);
+  console.log(require('cacheable') === first);
+  try { require.resolve('cacheable'); } catch (e) { console.log(e.code); }
+  delete require.cache[path];
+  try { require('cacheable'); } catch (e) { console.log(e.code); }
+  fs.writeFileSync(path, 'module.exports = 17');
+  console.log(require('cacheable'));
+  fs.writeFileSync(path, 'module.exports = {}');
+});
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND\n17\n"),
+    );
+}
+
+#[test]
+fn ab_repeated_dynamic_import_preserves_namespace_after_unlink() {
+    let tmp = TempDir::new("esm-cache");
+    let root = tmp.path();
+    let pkg = root.join("node_modules/cacheable");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("package.json"), r#"{"exports":"./entry.mjs"}"#).unwrap();
+    fs::write(pkg.join("entry.mjs"), "export default 11").unwrap();
+    let script = root.join("main.mjs");
+    fs::write(
+        &script,
+        r#"
+import fs from 'node:fs';
+const a = await import('cacheable');
+const path = './node_modules/cacheable/entry.mjs';
+fs.unlinkSync(path);
+try {
+  console.log(a === await import('cacheable'), a.default);
+} finally {
+  fs.writeFileSync(path, 'export default 11');
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true 11\n"));
+}
+
+#[test]
+fn ab_package_symlinks_share_identity_and_sync_rejects_async_graphs() {
+    let tmp = TempDir::new("package-link");
+    let root = tmp.path();
+    let modules = root.join("node_modules");
+    let package = modules.join("original");
+    fs::create_dir_all(&package).unwrap();
+    std::os::unix::fs::symlink(&package, modules.join("alias")).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"exports":{
+          ".":"./entry.cjs",
+          "./async":{"module-sync":"./async.mjs","default":"./entry.cjs"}
+        }}"#,
+    )
+    .unwrap();
+    fs::write(package.join("entry.cjs"), "module.exports = {}").unwrap();
+    fs::write(package.join("async.mjs"), "export default await 13").unwrap();
+    let script = root.join("main.cjs");
+    fs::write(
+        &script,
+        r#"
+const first = require('original');
+console.log(first === require('alias'));
+console.log(require.resolve('original') === require.resolve('alias'));
+try { require('alias/async'); } catch (e) { console.log(e.code); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\ntrue\nERR_REQUIRE_ASYNC_MODULE\n"),
+    );
+}

@@ -249,6 +249,8 @@ pub struct NodeState {
     ipc: WorkerIpcState,
     bootstrap: BootstrapState,
     event_loop: EventLoopState,
+    pub(crate) esm_paths: FxHashMap<(String, String), String>,
+    pub(crate) last_export: Option<(String, String, String)>,
 }
 
 impl NodeState {
@@ -264,6 +266,8 @@ impl NodeState {
             ipc: WorkerIpcState::default(),
             bootstrap: BootstrapState::default(),
             event_loop: EventLoopState::new(),
+            esm_paths: FxHashMap::default(),
+            last_export: None,
         }
     }
 
