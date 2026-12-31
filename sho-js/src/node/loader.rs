@@ -417,7 +417,14 @@ fn not_exported(dir: &str, subpath: &str) -> ResolveError {
 
 fn resolve_mapped_file(rt: &Runtime, dir: &str, target: &str) -> Result<String, ResolveError> {
     let joined = normalize_posix_path(&format!("{dir}/{target}"));
-    if !target.starts_with("./") || !is_within_dir(dir, &joined) {
+    // Check before normalization so dot segments cannot disappear.
+    let valid = target.strip_prefix("./").is_some_and(|rel| {
+        rel.split(['/', '\\']).all(|segment| {
+            let decoded = percent_decode(segment);
+            !matches!(decoded.as_str(), "." | "..") && !decoded.eq_ignore_ascii_case("node_modules")
+        })
+    });
+    if !valid || !is_within_dir(dir, &joined) {
         return Err(ResolveError {
             code: "ERR_INVALID_PACKAGE_TARGET",
             message: format!("Invalid package target '{target}'"),
@@ -444,35 +451,9 @@ fn resolve_package_entry(
     if let Some(text) = read_text_file(rt, &pkg_json_path) {
         match resolve_pkg_json_target(rt, &text, subpath, conds, true) {
             PkgTarget::ExportsMatch(target) => {
-                let rel = target.strip_prefix("./").unwrap_or(&target);
-                let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
-                if !is_within_dir(pkg_dir, &joined) {
-                    return Err(ResolveError {
-                        code: "ERR_INVALID_PACKAGE_TARGET",
-                        message: format!("Invalid package target '{target}'"),
-                    });
-                }
-                if let Some(hit) = try_file(rt, &joined, is_esm) {
-                    return Ok(Some(hit));
-                }
-                let idx = format!("{joined}/index");
-                if is_within_dir(pkg_dir, &idx)
-                    && let Some(hit) = try_file(rt, &idx, is_esm)
-                {
-                    return Ok(Some(hit));
-                }
-                return Ok(None);
+                return resolve_mapped_file(rt, pkg_dir, &target).map(Some);
             }
-            PkgTarget::NotExported => {
-                // Enforce `package.json` `"exports"` encapsulation: do NOT fall
-                // through to arbitrary files inside the package.
-                return Err(ResolveError {
-                    code: "ERR_PACKAGE_PATH_NOT_EXPORTED",
-                    message: format!(
-                        "Package subpath '{subpath}' is not defined by \"exports\" in {pkg_json_path}"
-                    ),
-                });
-            }
+            PkgTarget::NotExported => return Err(not_exported(pkg_dir, subpath)),
             PkgTarget::Main(target) => {
                 let rel = target.strip_prefix("./").unwrap_or(&target);
                 let joined = normalize_posix_path(&format!("{pkg_dir}/{rel}"));
@@ -610,7 +591,7 @@ fn match_exports_field(
         if rt.has_own_property(r, sym_sub)
             && let Ok(target) = rt.get_property_sym(val, sym_sub)
         {
-            return match_condition_target(rt, target, conditions, 0);
+            return match_condition_target(rt, target, conditions, 0).flatten();
         }
         // Wildcard pattern match (`./*` or `#*`): prefer the most specific key
         // (longest prefix before `*`, tie-breaking by longest total key),
@@ -621,50 +602,57 @@ fn match_exports_field(
             if let Some((prefix, suffix)) = ks.split_once('*')
                 && subpath.starts_with(prefix)
                 && subpath.ends_with(suffix)
-                && subpath.len() >= prefix.len() + suffix.len()
+                && subpath.len() > prefix.len() + suffix.len()
             {
                 let star = subpath[prefix.len()..subpath.len() - suffix.len()].to_owned();
                 wildcard_matches.push((prefix.len(), ks.len(), ks, star));
             }
         }
-        wildcard_matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, _, ks, star) in wildcard_matches {
-            let sym_k = rt.interner.intern(&ks);
-            if let Ok(target) = rt.get_property_sym(val, sym_k)
-                && let Some(resolved) = match_condition_target(rt, target, conditions, 0)
-            {
-                return Some(resolved.replace('*', &star));
-            }
-        }
-        return None;
+        // A blocked specific pattern must never expose a broader match.
+        let (_, _, key, star) = wildcard_matches
+            .into_iter()
+            .max_by_key(|(prefix, len, ..)| (*prefix, *len))?;
+        let sym = rt.interner.intern(&key);
+        let target = rt.get_property_sym(val, sym).ok()?;
+        return match_condition_target(rt, target, conditions, 0)
+            .flatten()
+            .map(|path| path.replace('*', &star));
     }
     if subpath == "." {
-        return match_condition_target(rt, val, conditions, 0);
+        return match_condition_target(rt, val, conditions, 0).flatten();
     }
     None
 }
 
+// No matching condition permits fallback. An explicit null stops it.
 fn match_condition_target(
     rt: &mut Runtime,
     val: JsValue,
     conditions: &[String],
     depth: usize,
-) -> Option<String> {
+) -> Option<Option<String>> {
+    if val.is_null() {
+        return Some(None);
+    }
     if depth >= MAX_CONDITION_DEPTH {
         return None;
     }
     if val.is_string() {
-        return rt.to_string_rust(val).ok();
+        return Some(rt.to_string_rust(val).ok());
     }
     let r = val.as_object_ref()?;
     if let ObjectKind::Array(elems) = &rt.heap.get_object(r).kind {
         let elems = elems.to_vec();
+        let mut result = elems.is_empty().then_some(None);
         for e in elems {
             if let Some(hit) = match_condition_target(rt, e, conditions, depth + 1) {
-                return Some(hit);
+                result = Some(hit);
+                if result.as_ref().is_some_and(Option::is_some) {
+                    break;
+                }
             }
         }
-        return None;
+        return result;
     }
     let keys = rt.own_enumerable_keys(r).ok()?;
     for k in keys {
@@ -742,43 +730,14 @@ fn resolve_module_inner(
     };
     let conds = build_conditions(rt, is_esm);
 
-    // 1. Package `#imports` (walks ancestor `package.json` with strict `is_within_dir` confinement).
     if spec.starts_with('#') {
-        let mut cur = base_dir.clone();
-        for _ in 0..64 {
-            let pkg_path = if cur == "/" {
-                "/package.json".to_owned()
-            } else {
-                format!("{cur}/package.json")
-            };
-            if let Some(text) = read_text_file(rt, &pkg_path) {
-                if let Some(target) = resolve_pkg_imports_target(rt, &text, &spec, &conds) {
-                    if target.starts_with("./")
-                        || target.starts_with("../")
-                        || target.starts_with('/')
-                    {
-                        let rel = target.strip_prefix("./").unwrap_or(&target);
-                        let joined = normalize_posix_path(&format!("{cur}/{rel}"));
-                        if !is_within_dir(&cur, &joined) {
-                            return Err(ResolveError {
-                                code: "ERR_INVALID_PACKAGE_TARGET",
-                                message: format!("Invalid package import target '{target}'"),
-                            });
-                        }
-                        if let Some(hit) = try_file(rt, &joined, is_esm) {
-                            return Ok(hit);
-                        }
-                    } else {
-                        // Package `#imports` can remap to a bare dependency or built-in.
-                        return resolve_module_inner(rt, &target, &cur, is_esm, depth + 1);
-                    }
-                }
-                break;
+        if let Some((dir, text)) = package_scope(rt, &base_dir)
+            && let Some(target) = resolve_pkg_imports_target(rt, &text, &spec, &conds)
+        {
+            if target.starts_with('.') || target.starts_with('/') {
+                return resolve_mapped_file(rt, dir, &target);
             }
-            if cur == "/" || cur == "." {
-                break;
-            }
-            cur = dirname_posix(&cur).to_owned();
+            return resolve_module_inner(rt, &target, dir, is_esm, depth + 1);
         }
         return Err(ResolveError {
             code: "ERR_PACKAGE_IMPORT_NOT_DEFINED",
@@ -852,19 +811,19 @@ pub fn resolve_node_esm_specifier(
     rt: &mut Runtime,
     referrer: Option<&str>,
     raw_spec: &str,
-) -> String {
+) -> JsResult<String> {
     if raw_spec.starts_with("node:") {
-        return raw_spec.to_owned();
+        return Ok(raw_spec.to_owned());
     }
     if is_builtin_module(raw_spec) {
-        return format!("node:{raw_spec}");
+        return Ok(format!("node:{raw_spec}"));
     }
     let spec = strip_file_url(raw_spec);
     let ref_path = referrer.map(strip_file_url);
 
     // Pre-registered in-memory module sources keep their exact specifier.
     if rt.module_sources.contains_key(&spec) || rt.module_records.contains_key(&spec) {
-        return spec;
+        return Ok(spec);
     }
 
     let base_dir = ref_path
@@ -885,18 +844,27 @@ pub fn resolve_node_esm_specifier(
             normalize_posix_path(&format!("{base_dir}/{spec}"))
         };
         if rt.module_sources.contains_key(&joined) || rt.module_records.contains_key(&joined) {
-            return joined;
+            return Ok(joined);
         }
         for ext in [".mjs", ".js", ".mts", ".ts"] {
             let cand = format!("{joined}{ext}");
             if rt.module_sources.contains_key(&cand) || rt.module_records.contains_key(&cand) {
-                return cand;
+                return Ok(cand);
             }
         }
-        return resolve_module(rt, raw_spec, &base_dir, true).unwrap_or(joined);
+        return Ok(resolve_module(rt, raw_spec, &base_dir, true).unwrap_or(joined));
     }
 
-    resolve_module(rt, raw_spec, &base_dir, true).unwrap_or(spec)
+    resolve_module(rt, raw_spec, &base_dir, true).map_err(|err| esm_resolution_error(rt, err))
+}
+
+fn esm_resolution_error(rt: &mut Runtime, err: ResolveError) -> JsThrow {
+    let code = if err.code == "MODULE_NOT_FOUND" {
+        "ERR_MODULE_NOT_FOUND"
+    } else {
+        err.code
+    };
+    throw_coded_error(rt, rt.intrinsics.error_proto, "Error", code, &err.message)
 }
 
 /// Synthesizes an already-evaluated `ModuleRecord` from a JS value (used for
@@ -1182,7 +1150,11 @@ pub fn import_meta_resolve_node(
             .map(|n| n.cwd().to_owned())
             .unwrap_or_else(|| "/".to_owned())
     };
-    let (spec_path, suffix) = split_url_suffix(specifier);
+    let (spec_path, suffix) = if specifier.starts_with('#') {
+        (specifier, "")
+    } else {
+        split_url_suffix(specifier)
+    };
     if spec_path.starts_with("file://") {
         let norm = normalize_posix_path(&strip_file_url(spec_path));
         return Ok(format!(
@@ -1219,14 +1191,6 @@ pub fn import_meta_resolve_node(
                 ))
             }
         }
-        Err(err) => {
-            let code = if err.code == "MODULE_NOT_FOUND" {
-                "ERR_MODULE_NOT_FOUND"
-            } else {
-                err.code
-            };
-            let proto = rt.intrinsics.error_proto;
-            Err(throw_coded_error(rt, proto, "Error", code, &err.message))
-        }
+        Err(err) => Err(esm_resolution_error(rt, err)),
     }
 }

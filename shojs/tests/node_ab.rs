@@ -2362,3 +2362,61 @@ console.log(value, require('@demo/app').value, feature,
     fs::write(&script, "import x from '@demo/app'; console.log(x)").unwrap();
     assert_ab_file(&script, &[], 0, Some("other\n"));
 }
+
+#[test]
+fn ab_package_private_imports_and_export_errors() {
+    let tmp = TempDir::new("package-map");
+    let root = tmp.path();
+    let pkg = root.join("node_modules/mapped");
+    fs::create_dir_all(pkg.join("private")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r##"{"imports":{"#local":"./local.mjs"}}"##,
+    )
+    .unwrap();
+    fs::write(root.join("local.mjs"), "export default 42").unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"exports":{
+        "./*":"./*.js","./private/*":null,
+        "./invalid":"index.js","./missing":"./index",
+        "./blocked":{"node":null,"default":"./index.js"},
+        "./traversal":"./private/../index.js"
+    }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("private/x.js"), "module.exports = 1").unwrap();
+    fs::write(pkg.join("index.js"), "module.exports = 2").unwrap();
+    let script = root.join("main.mjs");
+    fs::write(
+        &script,
+        r#"
+import { createRequire } from 'node:module';
+import local from '#local';
+const require = createRequire(import.meta.url);
+try {
+  console.log(local, import.meta.resolve('#local').endsWith('/local.mjs'));
+} catch (e) { console.log(e.code); }
+for (const name of ['mapped/private/x', 'mapped/blocked', 'mapped/invalid',
+                    'mapped/traversal', 'mapped/missing']) {
+  try { console.log(require(name)); } catch (e) { console.log(e.code); }
+  try { await import(name); console.log('loaded'); }
+  catch (e) { console.log(e.code); }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "42 true\n",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED\nERR_PACKAGE_PATH_NOT_EXPORTED\n",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED\nERR_PACKAGE_PATH_NOT_EXPORTED\n",
+            "ERR_INVALID_PACKAGE_TARGET\nERR_INVALID_PACKAGE_TARGET\n",
+            "ERR_INVALID_PACKAGE_TARGET\nERR_INVALID_PACKAGE_TARGET\n",
+            "MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\n"
+        )),
+    );
+}

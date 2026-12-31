@@ -88,7 +88,7 @@ pub fn install_node_host(rt: &mut Runtime, boot: NodeBootConfig) -> JsResult<()>
     rt.host_hooks.on_unhandled_rejection = Some(record_node_unhandled_rejection);
     rt.host_hooks.on_rejection_handled = Some(clear_node_unhandled_rejection);
     rt.host_hooks.on_uncaught_error = Some(record_node_uncaught_error);
-    rt.host_hooks.on_resolve_module = Some(resolve_node_esm_specifier);
+    rt.host_hooks.try_resolve_module = Some(resolve_node_esm_specifier);
     rt.host_hooks.on_load_module = Some(load_node_esm_or_synthetic);
     rt.host_hooks.import_meta_file_urls = true;
     rt.host_hooks.on_import_meta_resolve = Some(import_meta_resolve_node);
