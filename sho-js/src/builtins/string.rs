@@ -13,6 +13,8 @@ pub(super) fn install_global_uri_fns(rt: &mut Runtime, global: GcRef) {
         rt,
         global,
         &[
+            StringFn::Escape,
+            StringFn::Unescape,
             StringFn::EncodeURI,
             StringFn::EncodeURIComponent,
             StringFn::DecodeURI,
@@ -559,6 +561,8 @@ pub(super) fn call_string_native(
             Ok(JsValue::from_object(rt.heap.alloc_object(obj)))
         }
         StringFn::IterProtoNext => string_iterator_next(rt, this_arg),
+        StringFn::Escape => legacy_escape(rt, arg(0)),
+        StringFn::Unescape => legacy_unescape(rt, arg(0)),
         StringFn::EncodeURI => uri_encode(rt, arg(0), true),
         StringFn::EncodeURIComponent => uri_encode(rt, arg(0), false),
         StringFn::DecodeURI => uri_decode(rt, arg(0), true),
@@ -709,6 +713,50 @@ fn is_uri_reserved_or_hash(b: u8) -> bool {
         b,
         b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
     )
+}
+
+// Annex B escape operates on UTF-16 units, including isolated surrogates.
+fn legacy_escape(rt: &mut Runtime, value: JsValue) -> JsResult<JsValue> {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for unit in rt.to_js_string(value)?.to_utf16_vec() {
+        if let Ok(byte) = u8::try_from(unit) {
+            if byte.is_ascii_alphanumeric() || b"@*_+-./".contains(&byte) {
+                out.push(char::from(byte));
+            } else {
+                write!(out, "%{byte:02X}").unwrap();
+            }
+        } else {
+            write!(out, "%u{unit:04X}").unwrap();
+        }
+    }
+    Ok(rt.alloc_string(out))
+}
+
+fn legacy_unescape(rt: &mut Runtime, value: JsValue) -> JsResult<JsValue> {
+    let units = rt.to_js_string(value)?.to_utf16_vec();
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        if let Some(byte) = decode_pct_byte(&units, i) {
+            out.push(u16::from(byte));
+            i += 3;
+        } else if units[i] == u16::from(b'%')
+            && units.get(i + 1) == Some(&u16::from(b'u'))
+            && let Some(digits) = units.get(i + 2..i + 6)
+            && let Some(unit) = digits.iter().try_fold(0u16, |acc, &c| {
+                Some((acc << 4) | u16::from(hex_nibble_u16(c)?))
+            })
+        {
+            out.push(unit);
+            i += 6;
+        } else {
+            out.push(units[i]);
+            i += 1;
+        }
+    }
+    Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(out)))
 }
 
 fn uri_encode(rt: &mut Runtime, val: JsValue, include_reserved: bool) -> JsResult<JsValue> {

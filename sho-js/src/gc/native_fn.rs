@@ -226,6 +226,8 @@ define_builtin_enum! {
         ProtoToString => ("toString", 0, false),
         ProtoIterator => ("[Symbol.iterator]", 0, false),
         IterProtoNext => ("next", 0, false),
+        Escape => ("escape", 1, false),
+        Unescape => ("unescape", 1, false),
         EncodeURI => ("encodeURI", 1, false),
         EncodeURIComponent => ("encodeURIComponent", 1, false),
         DecodeURI => ("decodeURI", 1, false),

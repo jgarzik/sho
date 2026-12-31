@@ -3326,3 +3326,43 @@ fn ab_nested_commonjs_packages_fit_within_call_limit() {
     fs::write(tmp.path().join("42.js"), "console.log('loaded');").unwrap();
     assert_ab_file(&tmp.path().join("0.js"), &[], 0, Some("loaded\n"));
 }
+
+#[test]
+fn ab_legacy_escape_roundtrips_utf16_code_units() {
+    let tmp = TempDir::new("legacy_escape");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const s = 'abc09@*_+-./ !~é☃😀\ud800';
+console.log(escape(s), unescape(escape(s)) === s);
+console.log(unescape('%ZZ%u0ab%41'), escape(null), unescape(42));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "abc09@*_+-./%20%21%7E%E9%u2603%uD83D%uDE00%uD800 true\n",
+            "%ZZ%u0abA null 42\n"
+        )),
+    );
+}
+
+#[test]
+fn ab_inspected_errors_without_stack_use_brackets() {
+    let tmp = TempDir::new("inspect_error");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const err = new Error('message');
+delete err.stack;
+console.log(require('node:util').inspect(err));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("[Error: message]\n"));
+}

@@ -1470,7 +1470,7 @@
         tag === 'AsyncGeneratorFunction' ? tag : 'Function';
       return val.name ? `[${kind}: ${val.name}]` : `[${kind} (anonymous)]`;
     }
-    if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
+    if (val instanceof Error) return val.stack || `[${Error.prototype.toString.call(val)}]`;
     if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
     if (val instanceof RegExp) return val.toString();
     if (Buffer.isBuffer(val)) {
