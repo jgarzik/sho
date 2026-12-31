@@ -190,13 +190,20 @@
     return w;
   }
 
+  class ChildProcess extends EventEmitter {
+    constructor() {
+      super();
+      this.exitCode = null;
+      this.signalCode = null;
+      this.killed = false;
+      this.connected = false;
+      this.spawnfile = null;
+    }
+  }
+
   function spawn(command, args = [], opts = {}) {
     if (!Array.isArray(args)) { opts = args || {}; args = []; }
-    const child = new EventEmitter();
-    child.exitCode = null;
-    child.signalCode = null;
-    child.killed = false;
-    child.pid = undefined;
+    const child = new ChildProcess();
     child.stdin = null;
     child.stdout = null;
     child.stderr = null;
@@ -210,6 +217,7 @@
       argv = args.map(String);
     }
 
+    child.spawnfile = opts.shell ? prog : String(command);
     const stdioModes = normalizeStdio(opts.stdio, false, false);
     let info;
     try {
@@ -390,18 +398,14 @@
       throw err;
     }
 
-    const child = new EventEmitter();
-    child.exitCode = null;
-    child.signalCode = null;
-    child.killed = false;
-    child.pid = undefined;
+    const child = new ChildProcess();
     child.stdin = null;
     child.stdout = null;
     child.stderr = null;
-    child.connected = false;
     child.channel = null;
 
     const execPath = opts.execPath ? String(opts.execPath) : g.process.execPath;
+    child.spawnfile = execPath;
     const rawExecArgv = Array.isArray(opts.execArgv) ? opts.execArgv.map(String) : g.process.execArgv.slice();
     const execArgv = enforceSandboxArgv(rawExecArgv);
     const argv = [...execArgv, modulePath, ...args.map(String)];
@@ -509,6 +513,6 @@
   }
 
   internal.registerBuiltin('child_process', () => ({
-    spawn, spawnSync, execFile, execFileSync, exec, execSync, fork,
+    ChildProcess, spawn, spawnSync, execFile, execFileSync, exec, execSync, fork,
   }));
 });

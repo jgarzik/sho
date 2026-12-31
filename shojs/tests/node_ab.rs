@@ -3163,3 +3163,53 @@ for (const args of [[null, {}], [undefined, null], [1, false]]) {
         Some("true\nTypeError\nTypeError\nTypeError\n"),
     );
 }
+
+#[test]
+fn ab_child_process_supports_interceptors_and_spawn() {
+    let tmp = TempDir::new("child_constructor");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { ChildProcess, spawn } = require('node:child_process');
+const child = new ChildProcess();
+child.on('exit', code => console.log(code, child.killed, child.connected));
+child.emit('exit', 3);
+console.log(child.exitCode, child.signalCode, child.spawnfile);
+const real = spawn('/bin/true');
+console.log(real instanceof ChildProcess);
+real.on('close', code => console.log(code));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("3 false false\nnull null null\ntrue\n0\n"),
+    );
+}
+
+#[test]
+fn ab_inspect_custom_formats_nested_objects() {
+    let tmp = TempDir::new("custom_inspect");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { inspect } = require('node:util');
+const x = { [inspect.custom]() { return { foo: [{ bar: 'ok' }] }; } };
+console.log(inspect({ x }, { depth: null, compact: true }));
+console.log(inspect({ [inspect.custom](depth, opts, fn) {
+  return [depth, opts.colors, fn === inspect].join('/');
+} }));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("{ x: { foo: [ { bar: 'ok' } ] } }\n2/false/true\n"),
+    );
+}

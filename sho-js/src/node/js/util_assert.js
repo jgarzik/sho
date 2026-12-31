@@ -333,9 +333,10 @@
 
   function inspect(val, opts) {
     const depth = opts && opts.depth !== undefined ? opts.depth : 2;
-    return inspectValue(val, depth);
+    return inspectValue(val, depth, new Set(), opts || {});
   }
   inspect.custom = kInspectCustom;
+  internal.inspect = inspect;
 
   function inherits(ctor, superCtor) {
     ctor.super_ = superCtor;

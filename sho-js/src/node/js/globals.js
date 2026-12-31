@@ -1441,7 +1441,8 @@
   // -------------------------------------------------------------------------
   // Formatting & full `console`
   // -------------------------------------------------------------------------
-  function inspectValue(val, depth = 2, seen = new Set()) {
+  const inspectCustom = Symbol.for('nodejs.util.inspect.custom');
+  function inspectValue(val, depth = 2, seen = new Set(), opts = {}) {
     if (val === null) return 'null';
     const t = typeof val;
     if (t === 'undefined') return 'undefined';
@@ -1449,6 +1450,20 @@
     if (t === 'bigint') return `${val}n`;
     if (t === 'symbol') return val.toString();
     if (t === 'string') return `'${val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+    if (seen.has(val)) return '[Circular]';
+    if (opts.customInspect !== false) {
+      const hook = val[inspectCustom];
+      if (typeof hook === 'function' && hook !== internal.inspect) {
+        const options = { colors: false, depth: 2, ...opts };
+        const result = hook.call(val, depth, options, internal.inspect);
+        if (typeof result === 'string') return result;
+        if (result !== val) {
+          seen.add(val);
+          try { return inspectValue(result, depth, seen, opts); }
+          finally { seen.delete(val); }
+        }
+      }
+    }
     if (t === 'function') return `[Function: ${val.name || '(anonymous)'}]`;
     if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
     if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
@@ -1460,27 +1475,28 @@
       const more = val.length > 50 ? ` ... ${val.length - 50} more bytes` : '';
       return `<Buffer ${hex.join(' ')}${more}>`;
     }
-    if (seen.has(val)) return '[Circular]';
     if (depth < 0) return Array.isArray(val) ? '[Array]' : '[Object]';
+    const next = depth === null ? null : depth - 1;
+    const render = item => inspectValue(item, next, seen, opts);
     seen.add(val);
     try {
       if (Array.isArray(val)) {
-        const items = val.map((x) => inspectValue(x, depth - 1, seen));
+        const items = val.map(render);
         return `[ ${items.join(', ')} ]`;
       }
       if (val instanceof Map) {
         const items = [];
-        for (const [k, v] of val) items.push(`${inspectValue(k, depth - 1, seen)} => ${inspectValue(v, depth - 1, seen)}`);
+        for (const [k, v] of val) items.push(`${render(k)} => ${render(v)}`);
         return `Map(${val.size}) { ${items.join(', ')} }`;
       }
       if (val instanceof Set) {
         const items = [];
-        for (const v of val) items.push(inspectValue(v, depth - 1, seen));
+        for (const v of val) items.push(render(v));
         return `Set(${val.size}) { ${items.join(', ')} }`;
       }
       const keys = Object.keys(val);
       if (keys.length === 0) return '{}';
-      const parts = keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : inspectValue(k, 0, seen)}: ${inspectValue(val[k], depth - 1, seen)}`);
+      const parts = keys.map((k) => `${/^[A-Za-z_$][\w$]*$/.test(k) ? k : inspectValue(k, 0, seen)}: ${render(val[k])}`);
       const flat = '{ ' + parts.join(', ') + ' }';
       const indent = '  '.repeat(seen.size - 1);
       if (flat.length + indent.length <= 80 && !flat.includes('\n')) return flat;
