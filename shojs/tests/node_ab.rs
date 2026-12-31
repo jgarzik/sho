@@ -3495,3 +3495,21 @@ try { strip(1); } catch (e) { console.log(e.code); }
         Some("npm  bad\nurl\nred\ntrue\nERR_INVALID_ARG_TYPE\n"),
     );
 }
+
+#[test]
+fn ab_english_collation_orders_package_config_keys() {
+    let tmp = TempDir::new("config_sort");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const keys = ['auth', '1', '_auth', '//host:auth', '@scope', '-x', '.rc'];
+for (const numeric of [true, false]) {
+  console.log(keys.sort(new Intl.Collator('en', { numeric }).compare).join(' '));
+}
+"#,
+    )
+    .unwrap();
+    let order = "_auth -x .rc @scope //host:auth 1 auth\n";
+    assert_ab_file(&script, &[], 0, Some(&order.repeat(2)));
+}
