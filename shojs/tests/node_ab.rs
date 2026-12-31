@@ -3587,3 +3587,20 @@ for (const alg of ['shake128', 'shake256']) {
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_inspect_escapes_control_characters_in_nested_strings() {
+    let tmp = TempDir::new("inspect_controls");
+    let script = tmp.path().join("inspect.cjs");
+    fs::write(
+        &script,
+        r#"
+const {inspect} = require('node:util');
+const text = 'a\x00b\b\t\n\v\f\r\x1b\x7f\x9f';
+console.log(inspect({text}));
+console.log(inspect({[inspect.custom]() { return {text} }}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}

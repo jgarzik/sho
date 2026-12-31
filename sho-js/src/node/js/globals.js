@@ -1449,7 +1449,22 @@
     if (t === 'boolean' || t === 'number') return Object.is(val, -0) ? '-0' : String(val);
     if (t === 'bigint') return `${val}n`;
     if (t === 'symbol') return val.toString();
-    if (t === 'string') return `'${val.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+    if (t === 'string') {
+      const escaped = val.replace(/[\\'\x00-\x1f\x7f-\x9f]/g, ch => {
+        switch (ch) {
+          case '\b': return '\\b';
+          case '\t': return '\\t';
+          case '\n': return '\\n';
+          case '\f': return '\\f';
+          case '\r': return '\\r';
+          case '\\': case "'": return '\\' + ch;
+          default:
+            const hex = ch.charCodeAt(0).toString(16).toUpperCase();
+            return '\\x' + hex.padStart(2, '0');
+        }
+      });
+      return "'" + escaped + "'";
+    }
     if (seen.has(val)) return '[Circular]';
     if (opts.customInspect !== false) {
       const hook = val[inspectCustom];
