@@ -1464,7 +1464,12 @@
         }
       }
     }
-    if (t === 'function') return `[Function: ${val.name || '(anonymous)'}]`;
+    if (t === 'function') {
+      const tag = Object.prototype.toString.call(val).slice(8, -1);
+      const kind = tag === 'AsyncFunction' || tag === 'GeneratorFunction' ||
+        tag === 'AsyncGeneratorFunction' ? tag : 'Function';
+      return val.name ? `[${kind}: ${val.name}]` : `[${kind} (anonymous)]`;
+    }
     if (val instanceof Error) return val.stack || `${val.name}: ${val.message}`;
     if (val instanceof Date) return Number.isNaN(val.getTime()) ? 'Invalid Date' : val.toISOString();
     if (val instanceof RegExp) return val.toString();
@@ -1768,6 +1773,7 @@
     }
   }
   const defaultRequire = CjsModule.prototype.require;
+  const defaultCompile = CjsModule.prototype._compile;
   CjsModule._cache = Object.create(null);
   CjsModule._extensions = Object.create(null);
   CjsModule._resolveFilename = function _resolveFilename(request, parent) {
@@ -1881,9 +1887,21 @@
       const dot = resolved.lastIndexOf('.');
       const ext = dot !== -1 ? resolved.slice(dot) : '.js';
       const loader = CjsModule._extensions[ext] || CjsModule._extensions['.js'];
-      // Keep one less active frame per level of a deep require chain.
-      if (loader === loadJs) mod._compile(readSource(resolved), resolved);
-      else loader(mod, resolved);
+      // Avoid retaining loader and compiler frames through every nested
+      // require. Respect both extension hooks and patched _compile methods.
+      if (loader !== loadJs) {
+        loader(mod, resolved);
+      } else {
+        const compile = mod._compile;
+        const source = readSource(resolved);
+        if (compile === defaultCompile) {
+          const fn = b.compileCjsWrapper(source, resolved);
+          const req = makeRequireFunction(mod);
+          fn.call(mod.exports, mod.exports, req, mod, resolved, mod.path);
+        } else {
+          compile.call(mod, source, resolved);
+        }
+      }
       mod.loaded = true;
     } catch (err) {
       delete CjsModule._cache[resolved];

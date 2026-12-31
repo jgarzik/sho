@@ -3287,3 +3287,42 @@ for (const space of [2.5, -1, Infinity, new Number(1), new String('--'),
     .unwrap();
     assert_ab_file(&script, &[], 0, None);
 }
+
+#[test]
+fn ab_inspect_identifies_async_and_generator_methods() {
+    let tmp = TempDir::new("inspect_methods");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { inspect } = require('node:util');
+class Command {
+  static async completion() {}
+  async exec() {}
+}
+console.log(inspect(Command.completion), inspect(Command.prototype.exec));
+console.log(inspect(function* gen() {}), inspect(async function* iter() {}));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "[AsyncFunction: completion] [AsyncFunction: exec]\n",
+            "[GeneratorFunction: gen] [AsyncGeneratorFunction: iter]\n"
+        )),
+    );
+}
+
+#[test]
+fn ab_nested_commonjs_packages_fit_within_call_limit() {
+    let tmp = TempDir::new("deep_commonjs");
+    for i in 0..42 {
+        let src = format!("module.exports = require('./{}');", i + 1);
+        fs::write(tmp.path().join(format!("{i}.js")), src).unwrap();
+    }
+    fs::write(tmp.path().join("42.js"), "console.log('loaded');").unwrap();
+    assert_ab_file(&tmp.path().join("0.js"), &[], 0, Some("loaded\n"));
+}
