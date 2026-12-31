@@ -301,10 +301,10 @@ pub(super) fn call_object_native(
         ObjectFn::SetPrototypeOf => {
             let target = arg(0);
             let proto = arg(1);
-            let Some(obj_ref) = target.as_object_ref() else {
+            if target.is_nullish() {
                 rt.throw_type_error("Object.setPrototypeOf called on non-object");
                 return Err(JsThrow);
-            };
+            }
             let new_proto = if proto.is_null() {
                 None
             } else if let Some(p) = proto.as_object_ref() {
@@ -312,6 +312,9 @@ pub(super) fn call_object_native(
             } else {
                 rt.throw_type_error("Object prototype may only be an Object or null");
                 return Err(JsThrow);
+            };
+            let Some(obj_ref) = target.as_object_ref() else {
+                return Ok(target);
             };
             if !crate::proxy::mop_set_prototype_of(rt, obj_ref, new_proto)? {
                 rt.throw_type_error("Cannot set prototype of object");

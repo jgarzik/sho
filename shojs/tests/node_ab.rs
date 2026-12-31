@@ -3139,3 +3139,27 @@ for (const [encode, decode] of [
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("true sho\ntrue sho\ntrue sho\n"));
 }
+
+#[test]
+fn ab_set_prototype_validates_proto_and_preserves_primitives() {
+    let tmp = TempDir::new("primitive_proto");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const values = [false, 0, 'token', Symbol(), 1n];
+console.log(values.every(v => Object.setPrototypeOf(v, {}) === v));
+for (const args of [[null, {}], [undefined, null], [1, false]]) {
+  try { Object.setPrototypeOf(...args); }
+  catch (err) { console.log(err.name); }
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some("true\nTypeError\nTypeError\nTypeError\n"),
+    );
+}
