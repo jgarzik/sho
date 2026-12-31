@@ -3269,3 +3269,21 @@ console.log(other.stack === __filename);
         Some("TypeError: oops true\nfalse\nreplacement true undefined\ntrue\n"),
     );
 }
+
+#[test]
+fn ab_json_space_handles_escaped_text_and_utf16_truncation() {
+    let tmp = TempDir::new("json_space");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const input = { a: [1, {}, [], null], missing: undefined, b: 'abc",:[{}]' };
+for (const space of [2.5, -1, Infinity, new Number(1), new String('--'),
+                     '123456789😀', '\t', null]) {
+  console.log(JSON.stringify(JSON.stringify(input, null, space)));
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, None);
+}

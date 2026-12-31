@@ -20,6 +20,83 @@ pub fn stringify(rt: &mut Runtime, val: JsValue) -> JsResult<Option<String>> {
     }
 }
 
+pub(crate) fn stringify_with_space(
+    rt: &mut Runtime,
+    value: JsValue,
+    space: JsValue,
+) -> JsResult<JsValue> {
+    // Coerce boxed values before any user toJSON callbacks run.
+    let primitive = match space.as_object_ref().map(|r| &rt.heap.get_object(r).kind) {
+        Some(ObjectKind::BoxedPrimitive(inner)) => *inner,
+        _ => space,
+    };
+    let gap = if primitive.is_number() {
+        vec![u16::from(b' '); (rt.to_number(space)? as usize).min(10)]
+    } else if primitive.is_string() {
+        let mut units = rt.to_js_string(space)?.to_utf16_vec();
+        units.truncate(10);
+        units
+    } else {
+        Vec::new()
+    };
+    let Some(text) = stringify(rt, value)? else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    if gap.is_empty() {
+        return Ok(rt.alloc_string(text));
+    }
+    Ok(rt.alloc_string(indent_json(&text, &gap)))
+}
+
+// Format only the emitted JSON so getters and toJSON run once and the
+// compact serializer pays no per-member cost. The gap can end in an
+// unpaired surrogate after the required ten-code-unit truncation.
+fn indent_json(text: &str, gap: &[u16]) -> JsString {
+    let mut out = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut indent = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            out.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            if !escaped && ch == '"' {
+                quoted = false;
+            }
+            escaped = !escaped && ch == '\\';
+            continue;
+        }
+        // Outside quoted strings the serializer emits only ASCII.
+        match ch {
+            '[' | '{' => {
+                out.push(ch as u16);
+                if matches!(chars.peek(), Some(']' | '}')) {
+                    out.push(chars.next().unwrap() as u16);
+                    continue;
+                }
+                indent.extend_from_slice(gap);
+            }
+            ']' | '}' => indent.truncate(indent.len() - gap.len()),
+            ',' => out.push(ch as u16),
+            ':' => {
+                out.extend(": ".encode_utf16());
+                continue;
+            }
+            _ => {
+                quoted = ch == '"';
+                out.push(ch as u16);
+                continue;
+            }
+        }
+        out.push(u16::from(b'\n'));
+        out.extend_from_slice(&indent);
+        if matches!(ch, ']' | '}') {
+            out.push(ch as u16);
+        }
+    }
+    JsString::from_utf16(out)
+}
+
 /// Writes an `i64` in base 10 directly into `out` without intermediate heap
 /// allocation.
 #[inline]
