@@ -2661,20 +2661,19 @@ catch (e) { console.log(e.name); }
 }
 
 #[test]
-fn ab_version_metadata_matches_synchronous_module_support() {
-    let tmp = TempDir::new("version");
-    let script = tmp.path().join("version.cjs");
-    fs::write(
-        &script,
-        r#"
-const [major, minor] = process.versions.node.split('.').map(Number);
-console.log(process.version === 'v' + process.versions.node,
-  major > 22 || (major === 22 && minor >= 12) || (major === 20 && minor >= 19),
-  process.features.require_module);
-"#,
-    )
-    .unwrap();
-    assert_ab_file(&script, &[], 0, Some("true true true\n"));
+fn version_metadata_matches_synchronous_module_support() {
+    let out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            "console.log(process.version, process.versions.node,
+                         process.features.require_module,
+                         typeof process.versions.shojs)",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"v22.12.0 22.12.0 true string\n");
 }
 
 #[test]

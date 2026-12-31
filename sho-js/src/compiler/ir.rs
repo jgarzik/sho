@@ -271,7 +271,7 @@ pub(super) enum IrKind<'ast> {
     },
     /// Guarded inline fast path for `Array`/`String`/`Map`/`Set`/`Promise` methods.
     BuiltinCall { kind: BuiltinFastCall<'ast> },
-    /// Flattened multi-link postfix chain (`a.b[c]?.d(e)()` of >= 3 links).
+    /// Flattened multi-link postfix chain (`a.b[c]?.d(e)()` including optional links).
     PostfixChain(&'ast Expr),
     /// Call expression `callee(args)` or `callee?.(args)`.
     Call {
@@ -1250,8 +1250,9 @@ impl<'ast> IrArena<'ast> {
 }
 
 /// Returns `true` when `expr` is a left-associative postfix chain of at least
-/// `min_links` member/call steps (stopping before direct `eval(...)` or
-/// `super.prop(...)` calls whose receiver/scope semantics are special).
+/// `min_links` steps or a shorter chain after an optional link.
+/// Stop before direct `eval(...)` or
+/// `super.prop(...)` calls whose receiver/scope semantics are special.
 fn has_postfix_links(mut expr: &Expr, min_links: usize) -> bool {
     let mut n = 0;
     loop {
