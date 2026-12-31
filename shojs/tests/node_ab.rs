@@ -2913,11 +2913,11 @@ console.log(require('./0'));
 "#,
     )
     .unwrap();
-    for i in 0..15 {
+    for i in 0..28 {
         let src = format!("module.exports = require('./{}');", i + 1);
         fs::write(tmp.path().join(format!("{i}.js")), src).unwrap();
     }
-    fs::write(tmp.path().join("15.js"), "module.exports = 42;").unwrap();
+    fs::write(tmp.path().join("28.js"), "module.exports = 42;").unwrap();
     assert_ab_file(&script, &[], 0, Some("42\n"));
 }
 

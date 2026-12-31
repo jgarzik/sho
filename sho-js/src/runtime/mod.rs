@@ -38,7 +38,7 @@ use crate::intern::{
 };
 use crate::value::{GcRef, GcRoot, JsResult, JsThrow, JsValue, ShapeId, SymId};
 
-pub const MAX_CALL_DEPTH: u32 = 192;
+pub const MAX_CALL_DEPTH: u32 = 240;
 pub(super) const MAX_MICROTASKS_PER_TURN: usize = 100_000;
 pub const MAX_ITER_ELEMS: usize = 1_000_000;
 
