@@ -199,53 +199,77 @@
   // -------------------------------------------------------------------------
   // node:zlib (pure-Rust flate2 over HostServiceBroker)
   // -------------------------------------------------------------------------
-  function makeZlibStream(mode, opts = {}) {
-    const level = opts.level !== undefined ? opts.level : 6;
-    let sessId = b.zlibOpen(mode, level);
-    const closeSess = () => {
-      if (sessId !== 0) {
-        const id = sessId;
-        sessId = 0;
-        try { b.zlibClose(id); } catch (_) {}
+  function streamClass(mode) {
+    const { Transform } = internal.loadBuiltin('stream');
+    return class extends Transform {
+      constructor(opts = {}) {
+        super({ destroy(err, cb) { this.close(); cb(err); } });
+        const level = opts.level === undefined ? 6 : opts.level;
+        let id = b.zlibOpen(mode, level);
+        this._handle = {
+          close() {
+            if (!id) return;
+            const session = id;
+            id = 0;
+            b.zlibClose(session);
+          },
+          feed(chunk, finish) {
+            if (!id) throw new Error('zlib stream closed');
+            const session = id;
+            if (finish) id = 0;
+            return b.zlibFeed(session, finish, chunk);
+          },
+        };
+      }
+
+      close(cb) {
+        this._handle.close();
+        if (cb) g.process.nextTick(cb);
+      }
+
+
+      _processChunk(chunk, flag) {
+        // Synchronous stream adapters can override close between writes.
+        try {
+          if (flag !== 0 && flag !== 4) {
+            throw new RangeError('unsupported zlib flush mode');
+          }
+          return this._handle.feed(chunk, flag === 4);
+        } finally {
+          this._handle.close();
+        }
+      }
+
+      _transform(chunk, _enc, cb) {
+        try {
+          const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          // Limit IPC frame size when inflating a single large input.
+          const slice = 1024 * 1024;
+          for (let off = 0; off < input.length; off += slice) {
+            const part = input.subarray(off, off + slice);
+            const out = this._handle.feed(part, false);
+            if (out.length) this.push(out);
+          }
+        } catch (err) {
+          this.close();
+          cb(err);
+          return;
+        }
+        cb();
+      }
+
+      _flush(cb) {
+        try {
+          const out = this._handle.feed(null, true);
+          if (out.length) this.push(out);
+        } catch (err) {
+          this.close();
+          cb(err);
+          return;
+        }
+        cb();
       }
     };
-    const { Transform } = internal.loadBuiltin('stream');
-    return new Transform({
-      transform(chunk, _enc, cb) {
-        try {
-          if (sessId === 0) { cb(new Error('zlib stream closed')); return; }
-          const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          // Feed in <= 1 MiB slices so single-chunk inflation never overflows IPC frames.
-          const SLICE = 1024 * 1024;
-          for (let off = 0; off < input.length; off += SLICE) {
-            const part = off === 0 && input.length <= SLICE ? input : input.subarray(off, off + SLICE);
-            const out = b.zlibFeed(sessId, false, part);
-            if (out && out.length > 0) this.push(Buffer.from(out));
-          }
-          cb();
-        } catch (err) {
-          closeSess();
-          cb(err);
-        }
-      },
-      flush(cb) {
-        try {
-          if (sessId === 0) { cb(); return; }
-          const id = sessId;
-          sessId = 0;
-          const out = b.zlibFeed(id, true, null);
-          if (out && out.length > 0) this.push(Buffer.from(out));
-          cb();
-        } catch (err) {
-          closeSess();
-          cb(err);
-        }
-      },
-      destroy(err, cb) {
-        closeSess();
-        cb(err);
-      },
-    });
   }
   function makeZlibSync(mode) {
     return (buf, opts = {}) => b.zlibOp(mode, opts.level !== undefined ? opts.level : 6, toBuf(buf));
@@ -259,18 +283,24 @@
       });
     };
   }
-  internal.registerBuiltin('zlib', () => ({
-    constants: {
-      Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: 6,
-    },
-    gzipSync: makeZlibSync(0), gunzipSync: makeZlibSync(1),
-    deflateSync: makeZlibSync(2), inflateSync: makeZlibSync(3),
-    deflateRawSync: makeZlibSync(4), inflateRawSync: makeZlibSync(5),
-    gzip: makeZlibAsync(0), gunzip: makeZlibAsync(1),
-    deflate: makeZlibAsync(2), inflate: makeZlibAsync(3),
-    deflateRaw: makeZlibAsync(4), inflateRaw: makeZlibAsync(5),
-    createGzip: (o) => makeZlibStream(0, o), createGunzip: (o) => makeZlibStream(1, o),
-    createDeflate: (o) => makeZlibStream(2, o), createInflate: (o) => makeZlibStream(3, o),
-    createDeflateRaw: (o) => makeZlibStream(4, o), createInflateRaw: (o) => makeZlibStream(5, o),
-  }));
+  internal.registerBuiltin('zlib', () => {
+    const zlib = {
+      constants: {
+        Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9,
+        Z_DEFAULT_COMPRESSION: 6, Z_NO_FLUSH: 0, Z_FINISH: 4,
+      },
+    };
+    const names = [
+      'Gzip', 'Gunzip', 'Deflate', 'Inflate', 'DeflateRaw', 'InflateRaw',
+    ];
+    names.forEach((name, mode) => {
+      const Stream = streamClass(mode);
+      const fn = name[0].toLowerCase() + name.slice(1);
+      zlib[name] = Stream;
+      zlib['create' + name] = opts => new Stream(opts);
+      zlib[fn] = makeZlibAsync(mode);
+      zlib[fn + 'Sync'] = makeZlibSync(mode);
+    });
+    return zlib;
+  });
 });

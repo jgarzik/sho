@@ -3100,3 +3100,42 @@ console.log(req.url, req._url, Object.keys(Request.prototype).join());
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("path path url\n"));
 }
+
+#[test]
+fn ab_incoming_message_has_empty_trailers_before_end() {
+    let tmp = TempDir::new("incoming_trailers");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const { IncomingMessage } = require('node:http');
+const message = new IncomingMessage(null);
+console.log(Object.keys(message.trailers).length, message.rawTrailers.length);
+console.log(message.trailers !== new IncomingMessage(null).trailers);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("0 0\ntrue\n"));
+}
+
+#[test]
+fn ab_zlib_constructors_and_synchronous_chunks() {
+    let tmp = TempDir::new("zlib_chunks");
+    let script = tmp.path().join("check.cjs");
+    fs::write(
+        &script,
+        r#"
+const z = require('node:zlib');
+for (const [encode, decode] of [
+  ['Gzip', 'Gunzip'], ['Deflate', 'Inflate'], ['DeflateRaw', 'InflateRaw']
+]) {
+  const stream = z['create' + encode]();
+  const packed = stream._processChunk(Buffer.from('sho'), z.constants.Z_FINISH);
+  const result = new z[decode]()._processChunk(packed, z.constants.Z_FINISH);
+  console.log(stream instanceof z[encode], result.toString());
+}
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true sho\ntrue sho\ntrue sho\n"));
+}

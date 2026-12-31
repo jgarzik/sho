@@ -242,6 +242,8 @@
         this.statusCode = null;
         this.statusMessage = null;
       }
+      this.trailers = {};
+      this.rawTrailers = [];
       this.complete = false;
     }
   }
