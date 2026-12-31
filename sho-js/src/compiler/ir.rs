@@ -1265,7 +1265,11 @@ fn has_postfix_links(mut expr: &Expr, min_links: usize) -> bool {
                     return false;
                 }
                 n += 1;
-                if n >= min_links {
+                if n >= min_links
+                    || (n > 1
+                        && (*optional
+                            || matches!(callee.as_ref(), Expr::Member { optional: true, .. })))
+                {
                     return true;
                 }
                 expr = match callee.as_ref() {
@@ -1273,9 +1277,9 @@ fn has_postfix_links(mut expr: &Expr, min_links: usize) -> bool {
                     other => other,
                 };
             }
-            Expr::Member { obj, .. } => {
+            Expr::Member { obj, optional, .. } => {
                 n += 1;
-                if n >= min_links {
+                if n >= min_links || (n > 1 && *optional) {
                     return true;
                 }
                 expr = obj;

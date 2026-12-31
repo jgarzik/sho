@@ -783,52 +783,54 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
             let this_slot = this.alloc_slot();
             let callee_slot = this.alloc_slot();
             this.compile_expr(base, dst_slot)?;
+            // All optional links in this expression share one exit.
+            // An ordinary undefined result must still evaluate the next link.
+            let exit = if this.is_suspendable() {
+                Some(this.new_gen_block())
+            } else {
+                this.body.block_void();
+                this.wasm_depth += 1;
+                None
+            };
             for step in steps {
                 let step_mark = this.save_temps();
+                let guard = |this: &mut Self, value, optional| {
+                    if optional {
+                        this.emit_is_nullish_i32(value);
+                        this.body.if_void();
+                        this.wasm_depth += 1;
+                        this.emit_store_undefined(dst_slot);
+                        if let Some(exit) = exit {
+                            this.emit_gen_goto(exit);
+                        } else {
+                            this.body.br(1);
+                        }
+                        this.body.end();
+                        this.wasm_depth -= 1;
+                    }
+                };
+                this.emit_copy_rel_to_rel(dst_slot, this_slot);
                 match step {
                     PostfixStep::Prop { name, optional } => {
-                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
+                        guard(this, this_slot, optional);
                         let sym = this.mc.intern_sym(name);
-                        if optional {
-                            this.emit_optional_member_guard(this_slot, dst_slot, |this| {
-                                this.emit_get_prop_ic(this_slot, sym, dst_slot);
-                                Ok(())
-                            })?;
-                        } else {
-                            this.emit_get_prop_ic(this_slot, sym, dst_slot);
-                        }
+                        this.emit_get_prop_ic(this_slot, sym, dst_slot);
                     }
                     PostfixStep::Elem { key, optional } => {
-                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
-                        let emit_elem = |this: &mut Self| -> CompileResult<()> {
-                            this.compile_expr(key, callee_slot)?;
-                            this.emit_get_elem_fast(this_slot, callee_slot, dst_slot);
-                            Ok(())
-                        };
-                        if optional {
-                            this.emit_optional_member_guard(this_slot, dst_slot, emit_elem)?;
-                        } else {
-                            emit_elem(this)?;
-                        }
+                        guard(this, this_slot, optional);
+                        this.compile_expr(key, callee_slot)?;
+                        this.emit_get_elem_fast(this_slot, callee_slot, dst_slot);
                     }
                     PostfixStep::Private { name, optional } => {
-                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
-                        let emit_priv = |this: &mut Self| -> CompileResult<()> {
-                            this.emit_var_get(&format!("\0priv:{name}"), callee_slot)?;
-                            let f = this.mc.import_rt(crate::rt_abi::RtFn::PrivateGet);
-                            this.body.local_get(P_RT);
-                            this.emit_abs_slot(this_slot);
-                            this.emit_abs_slot(callee_slot);
-                            this.emit_abs_slot(dst_slot);
-                            this.body.call(f);
-                            this.emit_check_throw();
-                            Ok(())
-                        };
-                        if optional {
-                            this.emit_optional_member_guard(this_slot, dst_slot, emit_priv)?;
-                        } else {
-                            emit_priv(this)?;
-                        }
+                        guard(this, this_slot, optional);
+                        this.emit_var_get(&format!("\0priv:{name}"), callee_slot)?;
+                        let f = this.mc.import_rt(crate::rt_abi::RtFn::PrivateGet);
+                        this.body.local_get(P_RT);
+                        this.emit_abs_slot(this_slot);
+                        this.emit_abs_slot(callee_slot);
+                        this.emit_abs_slot(dst_slot);
+                        this.body.call(f);
+                        this.emit_check_throw();
                     }
                     PostfixStep::MethodCall {
                         prop,
@@ -836,42 +838,38 @@ impl<'a, 'b> FuncCompiler<'a, 'b> {
                         args,
                         call_opt,
                     } => {
-                        this.emit_copy_rel_to_rel(dst_slot, this_slot);
-                        if mem_opt {
-                            this.emit_optional_member_guard(this_slot, dst_slot, |this| {
-                                this.emit_member_get(this_slot, prop, callee_slot)?;
-                                this.emit_invoke_maybe_optional(
-                                    callee_slot,
-                                    this_slot,
-                                    args,
-                                    call_opt,
-                                    dst_slot,
-                                )
-                            })?;
-                        } else {
-                            this.emit_member_get(this_slot, prop, callee_slot)?;
-                            this.emit_invoke_maybe_optional(
-                                callee_slot,
-                                this_slot,
-                                args,
-                                call_opt,
-                                dst_slot,
-                            )?;
-                        }
+                        guard(this, this_slot, mem_opt);
+                        this.emit_member_get(this_slot, prop, callee_slot)?;
+                        guard(this, callee_slot, call_opt);
+                        this.emit_invoke_with_args(
+                            callee_slot,
+                            this_slot,
+                            args,
+                            dst_slot,
+                            InvokeKind::Call,
+                        )?;
                     }
                     PostfixStep::DirectCall { args, call_opt } => {
                         this.emit_copy_rel_to_rel(dst_slot, callee_slot);
                         this.emit_store_undefined(this_slot);
-                        this.emit_invoke_maybe_optional(
+                        guard(this, callee_slot, call_opt);
+                        this.emit_invoke_with_args(
                             callee_slot,
                             this_slot,
                             args,
-                            call_opt,
                             dst_slot,
+                            InvokeKind::Call,
                         )?;
                     }
                 }
                 this.restore_temps(step_mark);
+            }
+            if let Some(exit) = exit {
+                this.emit_gen_goto(exit);
+                this.switch_gen_block(exit);
+            } else {
+                this.body.end();
+                this.wasm_depth -= 1;
             }
             Ok(())
         })

@@ -2582,3 +2582,36 @@ console.log('x'.substr(0,-1).length, 'hi'.substr(1));
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("v20. 😀 x bc\n0 i\n"));
 }
+
+#[test]
+fn ab_optional_chain_skips_remaining_links_only_on_short_circuit() {
+    let tmp = TempDir::new("chain");
+    let script = tmp.path().join("chain.cjs");
+    fs::write(
+        &script,
+        r#"
+function test(obj) {
+  let calls = 0;
+  console.log(obj.name?.toLowerCase().split(' ').join('-'));
+  console.log(obj.f?.(++calls).value, obj.name?.[calls++].length, calls);
+  try { console.log((obj.name?.toLowerCase()).length); }
+  catch (e) { console.log(e.name); }
+}
+test({ name: null });
+test({ name: 'CI JOB', f() { return { value: 3 }; } });
+try { ({}).missing?.x; ({ a: {} }).a?.missing.value; }
+catch (e) { console.log(e.name); }
+(async () => console.log((await Promise.resolve(null))?.x.y))();
+"#,
+    )
+    .unwrap();
+    assert_ab_file(
+        &script,
+        &[],
+        0,
+        Some(concat!(
+            "undefined\nundefined undefined 0\nTypeError\n",
+            "ci-job\n3 1 2\n6\nTypeError\nundefined\n"
+        )),
+    );
+}
