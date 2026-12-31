@@ -539,7 +539,14 @@ pub fn has_top_level_await(source: &str) -> bool {
                 && matches!(toks[i - 1].text(source), "." | "?.");
             if !preceded_by_dot {
                 let text = t.text(source);
-                if text == "function" || text == "class" {
+                // Object methods also introduce an await boundary.
+                let async_method = text == "async"
+                    && depth > 0
+                    && i > 0
+                    && matches!(toks[i - 1].text(source), "{" | ",")
+                    && toks.get(i + 1).is_some_and(|t| t.kind == TokKind::Ident)
+                    && toks.get(i + 2).is_some_and(|t| t.text(source) == "(");
+                if text == "function" || text == "class" || async_method {
                     // Advance to opening `{` of function/class body and skip it.
                     let mut j = i + 1;
                     let mut pdepth = 0usize;

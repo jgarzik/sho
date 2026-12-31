@@ -53,6 +53,7 @@ pub(super) fn install_string_builtins(rt: &mut Runtime, global: GcRef) {
             StringFn::ProtoMatchAll,
             StringFn::ProtoSearch,
             StringFn::ProtoSplit,
+            StringFn::ProtoNormalize,
             StringFn::ProtoTrim,
             StringFn::ProtoTrimStart,
             StringFn::ProtoTrimEnd,
@@ -69,6 +70,14 @@ pub(super) fn install_string_builtins(rt: &mut Runtime, global: GcRef) {
             StringFn::ProtoToString,
         ],
     );
+    for (alias, method) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let key = rt.interner.intern(method);
+        let value = rt
+            .get_property_sym(JsValue::from_object(str_proto), key)
+            .expect("installed string method");
+        let name = rt.interner.intern(alias);
+        rt.define_own_data_property(str_proto, name, value, PropertyAttrs::METHOD_DEFAULT);
+    }
     install_method_alias(
         rt,
         str_proto,
@@ -428,6 +437,24 @@ pub(super) fn call_string_native(
         StringFn::ProtoSplit => {
             crate::regexp_builtins::string_proto_split(rt, this_arg, arg(0), arg(1))
         }
+        StringFn::ProtoNormalize => {
+            if this_arg.is_null() || this_arg.is_undefined() {
+                rt.throw_type_error("String.prototype.normalize requires a receiver");
+                return Err(JsThrow);
+            }
+            let input = rt.to_js_string(this_arg)?;
+            let form = if arg(0).is_undefined() {
+                String::from("NFC")
+            } else {
+                rt.to_string_rust(arg(0))?
+            };
+            if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+                rt.throw_range_error("Invalid normalization form");
+                return Err(JsThrow);
+            }
+            let units = normalize_units(input.to_utf16_vec(), &form);
+            Ok(rt.alloc_string(crate::js_string::JsString::from_utf16(units)))
+        }
         StringFn::ProtoTrim => {
             let s = rt.to_string_rust(this_arg)?;
             Ok(rt.alloc_string(s.trim().to_owned()))
@@ -577,6 +604,35 @@ pub(super) fn call_string_native(
 /// `String` clone on hot `String.prototype.*` methods; otherwise coerces via
 /// `to_string_rust` and allocates a GC string.
 #[inline]
+fn normalize_units(units: Vec<u16>, form: &str) -> Vec<u16> {
+    use unicode_normalization::UnicodeNormalization;
+
+    // Lone surrogates separate scalar runs and survive unchanged.
+    let mut output = Vec::with_capacity(units.len());
+    let mut run = String::new();
+    let flush = |run: &str, output: &mut Vec<u16>| {
+        let normalized: String = match form {
+            "NFD" => run.nfd().collect(),
+            "NFKD" => run.nfkd().collect(),
+            "NFKC" => run.nfkc().collect(),
+            _ => run.nfc().collect(),
+        };
+        output.extend(normalized.encode_utf16());
+    };
+    for scalar in char::decode_utf16(units) {
+        match scalar {
+            Ok(ch) => run.push(ch),
+            Err(err) => {
+                flush(&run, &mut output);
+                run.clear();
+                output.push(err.unpaired_surrogate());
+            }
+        }
+    }
+    flush(&run, &mut output);
+    output
+}
+
 fn coerce_to_string_val(rt: &mut Runtime, val: JsValue) -> JsResult<JsValue> {
     if val.is_string() {
         return Ok(val);

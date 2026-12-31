@@ -2699,3 +2699,109 @@ console.log(buf.toString(), c.O_WRONLY, c.O_CREAT, c.O_EXCL);
     .unwrap();
     assert_ab_file(&script, &[], 0, Some("hello 1 64 128\n"));
 }
+
+#[test]
+fn ab_async_object_method_does_not_turn_commonjs_into_esm() {
+    let tmp = TempDir::new("async-method");
+    let script = tmp.path().join("main.cjs");
+    fs::write(
+        tmp.path().join("plugin.js"),
+        "module.exports = {async finalize(x) { return await x }}",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        "require('./plugin').finalize(42).then(console.log)",
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("42\n"));
+}
+
+#[test]
+fn ab_string_normalize_preserves_unpaired_surrogates() {
+    let tmp = TempDir::new("normalize");
+    let script = tmp.path().join("normalize.cjs");
+    fs::write(
+        &script,
+        r#"
+console.log('e\u0301'.normalize(), 'é'.normalize('NFD').length);
+console.log('ﬃ'.normalize('NFKC'), '①'.normalize('NFKD'));
+console.log('e\ud800\u0301'.normalize().charCodeAt(1));
+try { 'a'.normalize('bad') } catch (e) { console.log(e.name) }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("é 2\nffi 1\n55296\nRangeError\n"));
+}
+
+#[test]
+fn ab_string_trim_aliases_share_function_identity() {
+    let tmp = TempDir::new("trim");
+    let script = tmp.path().join("trim.cjs");
+    fs::write(
+        &script,
+        r#"
+const p = String.prototype;
+console.log(p.trimLeft === p.trimStart, p.trimRight === p.trimEnd);
+console.log(' test '.trimRight().length);
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("true true\n5\n"));
+}
+
+#[test]
+fn nested_callbacks_leave_room_for_error_recovery() {
+    let out = run_bin(
+        shojs_bin(),
+        &[
+            "-e",
+            r#"
+function nest(n) {
+  return n ? [n].map(x => nest(x - 1))[0] : 'done';
+}
+console.log(nest(50));
+try { nest(10000); } catch (e) { console.log(e.name); }
+console.log(nest(2));
+"#,
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"done\nRangeError\ndone\n");
+}
+
+#[test]
+fn ab_from_entries_reads_iterables_and_closes_on_error() {
+    let tmp = TempDir::new("entries");
+    let script = tmp.path().join("entries.cjs");
+    fs::write(
+        &script,
+        r#"
+const sym = Symbol();
+const result = Object.fromEntries(new Map([['__proto__', 42], [sym, 'ok']]));
+console.log(result.__proto__, result[sym], Object.getPrototypeOf(result) === Object.prototype);
+function* bad() { try { yield null; } finally { console.log('closed'); } }
+try { Object.fromEntries(bad()); } catch (e) { console.log(e.name); }
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("42 ok true\nclosed\nTypeError\n"));
+}
+
+#[test]
+fn ab_regexp_split_reuses_long_input_and_preserves_captures() {
+    let tmp = TempDir::new("split");
+    let script = tmp.path().join("split.cjs");
+    fs::write(
+        &script,
+        r#"
+const input = '0'.repeat(100000) + '  end';
+const parts = input.split(/(\s+)/);
+console.log(parts[0].length, parts[1].length, parts[2]);
+console.log('a😀b'.split(/(?:)/u).join('-'));
+"#,
+    )
+    .unwrap();
+    assert_ab_file(&script, &[], 0, Some("100000 2 end\na-😀-b\n"));
+}

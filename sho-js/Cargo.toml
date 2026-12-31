@@ -11,6 +11,7 @@ publish = false
 crate-type = ["rlib"]
 
 [dependencies]
+unicode-normalization = "0"
 sho-abi = { path = "../wasm/abi" }
 sho-gfx = { path = "../wasm/gfx", optional = true }
 sho-http = { path = "../wasm/http" }
