@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "shomado-regexp"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "shomado-unicode",
 ]
 
 [[package]]
 name = "shomado-unicode"
-version = "0.1.0"
+version = "0.6.0"

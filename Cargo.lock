@@ -1333,26 +1333,26 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sho-abi"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "sho-gfx"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "sho-guest"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
 ]
 
 [[package]]
 name = "sho-http"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "sho-js"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1371,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "shojs"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "aead",
  "aes",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "shoken"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-css"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-dom"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-guest",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-font"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-html"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-guest",
@@ -1457,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "shomado-layout"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "sho-abi",
  "sho-gfx",
@@ -1470,14 +1470,14 @@ dependencies = [
 
 [[package]]
 name = "shomado-regexp"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "shomado-unicode",
 ]
 
 [[package]]
 name = "shomado-unicode"
-version = "0.1.0"
+version = "0.6.0"
 
 [[package]]
 name = "signature"
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "websho"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "aead",
  "aes-gcm",

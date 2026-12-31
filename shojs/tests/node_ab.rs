@@ -2653,12 +2653,13 @@ fn version_metadata_matches_synchronous_module_support() {
             "-e",
             "console.log(process.version, process.versions.node,
                          process.features.require_module,
-                         typeof process.versions.shojs)",
+                         process.versions.shojs)",
         ],
         None,
     );
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(out.stdout, b"v22.12.0 22.12.0 true string\n");
+    let expected = concat!("v22.12.0 22.12.0 true ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(out.stdout, expected.as_bytes());
 }
 
 #[test]

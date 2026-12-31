@@ -981,7 +981,7 @@
   proc.arch = 'x64';
   // Node 22.12 enabled synchronous require(esm) and module.exports interop.
   proc.versions = {
-    node: '22.12.0', shojs: '0.1.0', v8: '0.0.0', modules: '127'
+    node: '22.12.0', shojs: boot.version, v8: '0.0.0', modules: '127'
   };
   proc.version = 'v' + proc.versions.node;
   proc.features = { require_module: true };

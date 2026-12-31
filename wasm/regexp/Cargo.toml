@@ -1,6 +1,6 @@
 [package]
 name = "shomado-regexp"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 description = "Sandboxed pure-Rust ES2022 RegExp bytecode engine component for shomado"
 license = "GPL-3.0-only"

@@ -1,6 +1,6 @@
 [package]
 name = "sho-js"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Pure-Rust native x86-64-v3 Cranelift JavaScript engine for shojs and websho"

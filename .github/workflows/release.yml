@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Dry-run version label (e.g. v0.1.0-rc.1); does not publish'
+        description: 'Dry-run version label (e.g. v0.6.0-rc.1); does not publish'
         required: false
-        default: 'v0.1.0-dev.1'
+        default: 'v0.6.0-dev.1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -39,7 +39,7 @@ jobs:
             echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
             echo "is_tag=true" >> "$GITHUB_OUTPUT"
           else
-            echo "version=${{ inputs.version || 'v0.1.0-dev.1' }}" >> "$GITHUB_OUTPUT"
+            echo "version=${{ inputs.version || 'v0.6.0-dev.1' }}" >> "$GITHUB_OUTPUT"
             echo "is_tag=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Install wasm32 target

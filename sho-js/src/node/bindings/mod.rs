@@ -955,6 +955,8 @@ fn b_boot_config(
     let obj = rt.alloc_ordinary_object();
     let r = obj.as_object_ref().unwrap();
     rt.root_push(obj)?;
+    let version = rt.alloc_string(shoken::version());
+    set_prop(rt, r, "version", version);
     let mode_s = rt.alloc_string(boot.mode);
     set_prop(rt, r, "mode", mode_s);
     let entry_v = match boot.entry_path {
