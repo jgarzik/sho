@@ -943,14 +943,11 @@ fn link_new_modules_inner(
         }
         // Root `env` and `meta_ref` across GC-triggering allocations until inserted into
         // `rt.module_records`.
-        let saved = rt.shadow.sp();
-        rt.root_push(JsValue::from_object(env))?;
-        // Allocate `import.meta` (`{ url, filename, dirname }` in Node mode).
-        let meta_ref = rt.alloc_object_with_proto(None);
-        if rt.root_push(JsValue::from_object(meta_ref)).is_err() {
-            rt.shadow.pop_to(saved);
-            return Err(JsThrow);
-        }
+        let mut scope = rt.shadow_scope();
+        scope.root(JsValue::from_object(env))?;
+        let meta_ref = scope.alloc_object_with_proto(None);
+        scope.root(JsValue::from_object(meta_ref))?;
+        let rt = &mut *scope;
         let url_sym = rt.interner.intern("url");
         let use_file_urls = rt.host_hooks.import_meta_file_urls && spec.starts_with('/');
         let url_str = if use_file_urls {
@@ -996,7 +993,6 @@ fn link_new_modules_inner(
                 eval_promise: None,
             },
         );
-        rt.shadow.pop_to(saved);
         inserted_specs.push(spec.clone());
         local_tables.insert(spec.clone(), locals);
         import_maps.insert(spec.clone(), imp_map);
@@ -1882,4 +1878,26 @@ pub fn dynamic_import(
     }
     rt.shadow.pop_to(saved);
     Ok(promise_val)
+}
+
+#[test]
+fn failed_link_resolution_releases_temporary_roots() {
+    let mut rt = Runtime::default();
+    let mut parsed = HashMap::default();
+    let prog = parse_module_with_lazy("import 'dep';", rt.lazy_parse_config).unwrap();
+    parsed.insert("entry".to_owned(), prog);
+    rt.host_hooks.try_resolve_module = Some(|rt, _, spec| {
+        rt.host_hooks.try_resolve_module = Some(|rt, _, _| {
+            Err(throw_module_coded_error(
+                rt,
+                "ERR_TEST",
+                "resolution failed",
+            ))
+        });
+        Ok(spec.to_owned())
+    });
+    let saved = rt.shadow.sp();
+    assert!(link_new_modules(&mut rt, &parsed, &["entry".to_owned()]).is_err());
+    assert_eq!(rt.shadow.sp(), saved);
+    assert!(!rt.module_records.contains_key("entry"));
 }
